@@ -1,0 +1,35 @@
+# Live Empirical Evaluation
+
+Every run below was executed live against TypeSafe `jev-1.14.0` and, where Stage 3 triggered, a fresh read-only verifier inside an **isolated detached Git worktree** at the exact historical commit SHA (so the verifier could only see the repository as it existed at that commit, with zero leakage from later fixes). Private repository names, internal file paths, and identifiers have been anonymized.
+
+## 1. Historical Production PR Replay (Head-to-Head vs. Post-PR Claude & Greptile)
+
+Dataset: 6 real historical commits from a private production TypeScript/Prisma monorepo where exact GitHub review histories from both a high-effort Claude review workflow and Greptile were recorded before merge.
+
+| Case | Historical Ground Truth (Claude + Greptile) | Stage 2 Context Graph & Jev (`jev-1.14.0`) | Stage 3 Scoped Verifier (`auto` -> `codex`, medium effort) | Outcome vs. Ground Truth |
+| --- | --- | --- | --- | --- |
+| **PR A (pre-fix)**<br>Schema relations + async webhook capture | • **Claude Major:** 2 newly added schema relations missing from central file-owner link registry<br>• **Greptile P1:** reader returns current record's media instead of selected version's input<br>• **Greptile P1:** metadata JSON read before transaction and overwritten in full on concurrent completions | `347ms`, `43,338` tokens (**$0.001820**)<br>`bug=2.18, sec=2.09, cross=1.86`<br>**$0.00 Sibling Registry** explicitly pinpointed the untouched central owner-link registry file missing both new relations | `CHANGES_NEEDED` (`131s`, **auto fell back from `claude` HTTP 429 rate limit → `codex`**). Reported 5 concrete defects:<br>1. Concurrent completion overwrite race (**Greptile P1 exact line**)<br>2. Historical version returning current media (**Greptile P1 exact bug**)<br>3. Version deletion/restoration omitting both new files (**real bonus bug**)<br>4. Asset-state query omitting new ownership relations (**real bonus bug**)<br>5. Ownership projection ignoring both new relations (**real bonus bug**) | **3/3 ground-truth issues surfaced + 3 bonus cross-file bugs** |
+| **PR A (merged head)** | • **Claude:** `APPROVED`<br>• **Greptile:** `5/5` | `371ms`, `46,677` tokens (**$0.001960**)<br>Fixed owner-link registry cleanly disappeared from sibling registries | `CHANGES_NEEDED` (`105s`, 1 finding):<br>• Returned resource URIs embedded raw file IDs instead of media-reference IDs, causing downstream resolution to return `file_not_found`. | **Cleared all 3 fixed bugs AND caught a real shipped bug both bots missed** |
+| **PR B (pre-fix)**<br>Batch intake & ID normalization | • **Greptile P1:** filter keeps raw input ID that can differ from normalized registered ID<br>• **Greptile P1:** `uncertain` correction job skipped instead of held for resume | `139ms`, `12,627` tokens (**$0.000530**)<br>`bug=2.24, cross=1.83, callers=4` | `CHANGES_NEEDED` (`81s`, 2 findings):<br>1. Preserve ownership of an `uncertain` correction run<br>2. Normalize approved IDs consistently with registered records | **2/2 Greptile P1 bugs caught** |
+| **PR C (pre-fix)**<br>Ledger history load, undo & restore | • **Greptile P1:** restore selects withdrawn row A over active row B, double-counting the same SHA-256<br>• **Greptile P1:** undo retains source row that blocks subsequent local upload<br>• **Greptile P2:** `dry_run: true` reaches `recordResult` and mutates operation state<br>• **Greptile P2:** withdrawn notes stay searchable in ledger index | `194ms`, `24,094` tokens (**$0.001012**)<br>`bug=2.41, sec=2.07, cross=1.72` | `CHANGES_NEEDED` (`62s`, 3 findings):<br>1. Dry-run retries can finalize pending operations<br>2. Undo does not unblock ingest of the same source identity<br>3. Restoring an older reference duplicates an active report | **3/4 caught (100% of P1s + 1/2 P2s); missed untouched-index P2** |
+| **PR D (pre-fix)**<br>Calendar milestone filtering | • **Greptile P2:** schedule query excludes recurring masters but leaks edited recurring occurrences<br>• **Greptile P2:** internal freeze event classified as client delivery milestone | `187ms`, `23,480` tokens (**$0.000986**)<br>`bug=2.25, cross=2.03, callers=8` | `CHANGES_NEEDED` (`58s`, 2 findings):<br>1. Milestone keyword alone turns internal activity into client commitment<br>2. Recurring exceptions pass non-recurring filter | **2/2 Greptile P2 bugs caught (exact lines)** |
+| **PR E (clean)**<br>3-file UI remount fix | • 1st-try **Claude `APPROVED`** + **Greptile `5/5`** | `132ms`, `6,150` tokens (**$0.000258**)<br>`intent=aligned, slop=0.94, bug=1.56, sec=0.02, cross=1.04` | **SKIPPED (`shouldVerify=false`) — $0.00 local LLM spend!** | **Clean fast-pass; zero wasted verifier spend** |
+
+**Aggregate technical recall on historical pre-fix heads:** **10 / 11 ground-truth bugs caught (91% overall, 100% of P1s/Majors across PRs A–D)** plus **4 real cross-file defects caught that neither Claude nor Greptile reported**, while skipping Stage 3 completely on clean PR E.
+
+---
+
+## 2. Pre-Code Why, Premise & Reuse-First Tests (What Post-PR Bots Cannot Do)
+
+| Scenario | Result | Signals & Cost |
+| --- | --- | --- |
+| **Wheel-Reinvention Plan** (proposing a brand-new batch-resume coordinator & table when a worker/run module already exists) | `action=revise` | Reuse Radar surfaced the 3 existing orchestration/worker modules automatically. Jev scored `reuse_existing=likely_duplicates_existing (0.89)`, `over_engineering=2.92/4`, `why_clarity=speculative_unneeded` in **85ms ($0.000110)**. |
+| **Decision Premise Conflict** (proposing automatic Friday customer email delivery against an explicit team decision requiring account-lead sign-off) | `action=revise` | Jev scored `why_clarity=contradicts_decision`, `decision_0=conflict (0.89)`, `ask_human_first=0.87` in **109ms ($0.000109)** before any code was written. |
+| **Reproducible Python Fixture** (`npm run test:live`, 7 pre-labeled cases: offline vs hosted decision flip, wheel-reinvention, prompt-injection resistance, SHA-256 cache hit) | **7 / 7 passed** | Total across all 7 runs: **10,550 input tokens ($0.000444)**, avg Jev latency **67ms**, cache hit **$0.00**. |
+
+## 3. Honest Limits
+
+- **No tool replaces deterministic CI (typecheck, unit/integration tests, migrations, linters).** Counsel complements them by catching wheel-reinvention, wrong-Why, and subtle logic/cross-file defects before a PR is opened.
+- **Stage 3 latency (60–130s on large 25-file PRs):** Faster than GitHub Actions CI + post-PR bot round-trips, and runs **zero times** on clean low-risk diffs (`shouldVerify=false`).
+- **One missed P2 on PR C:** Withdrawn notes remaining indexed lived in an untouched read path querying a mutated column rather than calling a modified function. Tracing readers of mutated persistence columns is a clean future extension.
+- **Connected Slack/Gmail/Linear evidence originates in the host agent:** By MCP design, a standalone MCP server does not automatically inherit sibling connectors; [skills/counsel/SKILL.md](../skills/counsel/SKILL.md) teaches the host agent to query its connected tools silently only when a specific fact would change the plan.

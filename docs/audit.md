@@ -1,0 +1,47 @@
+# Does the change solve the right problem?
+
+December 5, 2026. The best-supported part of the idea is the comparison between a change and a specific decision that motivated it. Moving an agent review earlier already has several implementations. The open question is how often a short, independently sourced brief changes a consequential decision before the author spends time building the wrong thing.
+
+## How existing tools overlap
+
+| Tool | What the author can actually do | Consequence for this design |
+| --- | --- | --- |
+| Claude Code Review | Several agents inspect a PR alongside surrounding code. Findings are verified, deduplicated and posted with severity. A repository can separately configure how results count toward approval. The open GitHub Action allows a custom prompt and workflow. | Distinguish a defect report, a GitHub approval and a human decision to do the work. They answer different questions. [Managed review](https://code.claude.com/docs/en/code-review) · [Action source](https://github.com/anthropics/claude-code-action) |
+| Greptile | Reviews repository context, accepts custom standards, learns from feedback, integrates with Linear and Jira, and supports local CLI reviews and MCP. Its recipes include RFC feedback. | This is the closest commercial overlap. A fair comparison must give Greptile the same intent evidence, including the linked issue. [CLI](https://www.greptile.com/docs/code-review/greptile-cli) · [Documentation index with integrations and recipes](https://www.greptile.com/docs/llms.txt) |
+| Cursor Bugbot | An agent investigates candidate defects on a PR. Cursor measures whether surfaced findings lead to a resolution and uses experiments to improve that rate. | This is a useful downstream outcome measure. It cannot count a bad feature proposal that was abandoned before a PR existed. [Engineering account](https://cursor.com/blog/building-bugbot) |
+| CodeRabbit CLI | A coding agent can request review of local changes, consume the results, fix issues and repeat before pushing. | The timing and agent feedback loop are established prior art. [CLI and agent integrations](https://docs.coderabbit.ai/cli) |
+| PAL MCP | Its documented workflow carries a discussion through a planner, additional model opinions, code review and precommit. | Closest open-source match to bouncing ideas off a second agent. Benchmark a bounded classifier against a single PAL consultation before paying for repeated consultations. [Project and worked example](https://github.com/BeehiveInnovations/pal-mcp-server) |
+| Superpowers | Task-scoped review compares implementation with specifications and can send the author back to fix scope or correctness. Its design explicitly addresses claims the diff cannot verify. | Closest open-source match to catching clean implementations of the wrong requirement. Review against a flawed specification can still reward the wrong work. [Review design](https://github.com/obra/superpowers/blob/main/docs/superpowers/specs/2026-06-09-sdd-task-scoped-review-dispatch-design.md) |
+| OpenSpec and Spec Kit | Both make agreement on the intended change an artifact that guides implementation. | Reuse an existing spec or decision instead of asking a new agent to invent the rationale. [OpenSpec](https://github.com/Fission-AI/OpenSpec) · [Spec Kit](https://github.com/github/spec-kit) |
+| PR-Agent and reviewdog | PR-Agent exposes programmable PR reviews and improvements. Reviewdog maps tool diagnostics onto changed lines. | A conventional linter or targeted test is usually a better witness for a mechanical defect. Keep that evidence independent of intent assessment. [PR-Agent](https://github.com/The-PR-Agent/pr-agent) · [reviewdog](https://github.com/reviewdog/reviewdog) |
+
+This is a source-based survey of representative implementations. Private product internals and the full GitHub corpus are outside the evidence. I found substantial prior art for every building block. The specific hypothesis worth testing is whether a cheap, source-attributed plan and diff decision catches enough wrong-goal work to justify the interruptions it introduces.
+
+## What the benchmarks establish
+
+- Greptile's vendor benchmark uses 50 PRs across five repositories. Its scoring requires a comment identifying the relevant line and impact. It tests localization of a known bug. Its denominator excludes technically valid features that stakeholders would reject. [Methodology and original PRs](https://www.greptile.com/benchmarks)
+- Cursor reported raising its resolution rate from 52% to over 70% across 40 experiments. The denominator is findings the bot surfaced. Missed defects and rejected proposals need other measures. [Cursor's engineering report](https://cursor.com/blog/building-bugbot)
+- SWE-PRBench compares eight models with human feedback on 350 PRs. The authors report detection of 15–31% of human-flagged issues with diff-only prompts. Richer context degraded results in their configurations. This argues for testing the contribution of each source before stuffing the entire project history into a prompt. [Paper and methodology](https://arxiv.org/abs/2603.26130)
+
+I found no benchmark in this survey that supplies the identical plan and patch with two opposing, attributable stakeholder decisions and scores the expected change in verdict. Nothing here establishes that a Jev result predicts a Claude approval, a Greptile score, technical correctness or avoided subscription cost.
+
+## Findings in the original prototype
+
+| Finding | Effect | Change in the standalone version |
+| --- | --- | --- |
+| The real-commit case expected readiness but accepted escalation when two unrelated scores looked good. The cache case counted as another pass. | The old 7/7 mixes semantic outcomes, a permissive assertion and a storage check. | Record the exact expected action before inference. Include every miss and count cached repetitions separately. |
+| The ledger multiplied assumed avoided reviews by fixed prices. The benchmark did not run those reviewers or observe their bills. | Reported savings had no measured counterfactual. | Report provider input tokens, attempts and cache status. Apply a six-attempt limit per worktree/task. |
+| The collector hard-coded app directories, a file-size policy, schema paths and named reviewers. The default session stored decisions under the prototype's source tree. | A Python library or a different monorepo inherited irrelevant rules and policy forecasts. | Use ordinary Git diffs, operator-selected decisions and optional tracked policy documents. Scope state to the target worktree. |
+| Failed Git reads became empty output. Large diffs could be silently cut down to a prefix for evaluation. Plan round count changed the cache key every time. | A broken comparison or missing tail could look clean. An unchanged plan could cost another request. | Surface Git failures, refuse oversize inputs, and fingerprint the evidence, questions and model. |
+| A caller could label a recorded decision as human-approved. Upstream context was text supplied by the caller. | A persuasive invented rationale could justify the author's own change. | The operator selects the brief and its source excerpts. Findings quote the exact decision. Source authenticity and freshness still need an owner. |
+| Model scores forecast other reviewers' decisions. A second model could be launched on a signal from the first. | No calibration showed that these calls improve either correctness or cost. | Keep the default loop focused on evidence of intent. Preserve normal technical review. |
+
+As a concrete illustration, a repository's merge readiness check evaluates actual published review statuses and scores on the relevant head. A pre-PR classifier has access to neither future result; its job is to catch intent drift, reuse misses, and concrete defects locally before a PR is ever opened.
+
+## Live experiment and limits
+
+The fixture uses a small Python CSV exporter. With offline use required, the live model requested a revision to the hosted proposal and its implementation. With the hosted service required, the same proposal and patch both proceeded. This pair is evidence the supplied decision affected the outcome. The correct local implementation received an unnecessary clarification because the model chose “consistent” with confidence 0.64, just below the provisional 0.65 threshold.
+
+The v0.1 run against Jev 1.14.0 matched **five of six fresh semantic decisions**, using **5,222 provider-reported input tokens**. A seventh invocation returned the previous result from cache. That finding motivated keeping technical verification decoupled and selective in v1.0. See [v1.0 live evaluation](proof.md) · [Reproducible fixture](../test/live.mjs)
+
+For a credible field trial, freeze thresholds and collect held-out proposals across unrelated repositories, including proposals that never reached a PR. Get the request owner to label whether to proceed, revise or ask, using decisions available at the time. Blind the labeler to tool output. Run the coding agent alone, an existing reviewer given exactly the same brief, and Counsel with and without the decision excerpt. Score false approvals, needless interruptions, whether each citation supports its finding, time to resolution and total billed usage including author retries. Keep technical defect recall as a separate outcome. This experiment has yet to be run.

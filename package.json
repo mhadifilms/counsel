@@ -1,0 +1,47 @@
+{
+  "name": "counsel",
+  "version": "1.0.0",
+  "description": "Silent, model-agnostic pre-PR counsel loop: reuse-first discovery, Why/decision alignment via TypeSafe Jev (System One), and selective scoped adversarial verification before opening a PR.",
+  "license": "MIT",
+  "type": "module",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/mhadifilms/counsel.git"
+  },
+  "bin": {
+    "counsel": "./bin/counsel.mjs"
+  },
+  "exports": {
+    ".": "./src/counsel.mjs",
+    "./discover": "./src/discover.mjs",
+    "./jev": "./src/jev.mjs",
+    "./verifier": "./src/verifier.mjs"
+  },
+  "files": [
+    "bin/",
+    "src/",
+    "skills/",
+    "examples/",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "test": "node --test test/counsel.test.mjs",
+    "test:live": "node test/live.mjs"
+  },
+  "keywords": [
+    "counsel",
+    "code-review",
+    "mcp",
+    "pre-pr",
+    "typesafe",
+    "jev",
+    "ai-agents",
+    "ponytail",
+    "claude-code",
+    "codex"
+  ]
+}
