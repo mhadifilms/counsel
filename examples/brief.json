@@ -1,0 +1,8 @@
+{
+  "task": "csv-export",
+  "goal": "Let a researcher export the current table to a local CSV file.",
+  "decisions": [
+    { "source": "Researcher interview, decision 1", "text": "Export must work while the laptop is offline. The dataset must stay on the laptop." },
+    { "source": "Issue 18, acceptance", "text": "Reuse the existing CSV writer. Export the current table including its column names." }
+  ]
+}
