@@ -66,18 +66,18 @@ counsel init
 # 1. Instant $0.00 Reuse-First scan (no API key required)
 counsel discover "export weekly customer report to csv"
 
-# 2. Silent plan self-check BEFORE writing code (requires TYPESAFE_AI_API_KEY)
-export TYPESAFE_AI_API_KEY="ts_..."
-counsel plan \
-  --goal "Export customer table to CSV" \
+# 2. Idea-phase Plan Debate BEFORE writing code (multi-round until AGREED -> locks contract.json)
+counsel debate \
+  --task csv-export \
+  --goal "Export customer table to CSV with headers" \
   --proposal "Call existing csv_writer.write_csv locally" \
   --decision "Researcher interview: Exports must work completely offline"
 
-# 3. Pre-PR diff gate + selective Stage 3 verification + Markdown receipt
-counsel diff --base origin/main --verifier auto --receipt
+# 3. Pre-PR fresh-context audit (auto-loads locked goal + agreed plan, disregards builder chat)
+counsel diff --task csv-export --pre-pr --base origin/main --verifier auto --receipt
 
-# 4. Inspect exact Jev token spend, cache hits, and verifier runs
-counsel budget
+# 4. Inspect exact Jev token spend, debate rounds, cache hits, and locked contract
+counsel budget --task csv-export
 ```
 
 ### MCP Server Configuration (Claude Code, Codex, Cursor, Antigravity)
@@ -96,7 +96,7 @@ counsel budget
 }
 ```
 
-Exposes 4 MCP tools: `counsel_discover`, `counsel_plan`, `counsel_diff`, and `counsel_status`. Pair with [skills/counsel/SKILL.md](skills/counsel/SKILL.md).
+Exposes 5 MCP tools: `counsel_discover`, `counsel_plan`, `counsel_debate`, `counsel_diff`, and `counsel_status`. Pair with [skills/counsel/SKILL.md](skills/counsel/SKILL.md).
 
 ### Optional Cheap Cloud Stage 3 Verifier (Zero Local Subscription Spend)
 

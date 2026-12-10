@@ -13,7 +13,7 @@ import { createHash } from 'node:crypto';
 export const JEV_API_URL = 'https://api.typesafe.ai/v1/systemone';
 export const DEFAULT_JEV_MODEL = 'jev-latest';
 export const JEV_PRICE_PER_MTOK = 0.042;
-export const LONG_CONTEXT_BYTE_THRESHOLD = 140_000;
+export const LONG_CONTEXT_BYTE_THRESHOLD = 75_000;
 export const MAX_REQUEST_BYTES = 750_000;
 
 export class JevError extends Error {
@@ -151,27 +151,38 @@ export async function callJev({
     Authorization: `Bearer ${key}`,
     'Content-Type': 'application/json',
   };
-  const longContext = bytes > LONG_CONTEXT_BYTE_THRESHOLD;
+  let longContext = bytes > LONG_CONTEXT_BYTE_THRESHOLD;
   if (longContext) {
     headers['TypeSafe-Danger-Zone-Long-Context'] = 'true';
   }
 
   const t0 = Date.now();
-  let response;
-  try {
-    response = await fetchImpl(JEV_API_URL, {
-      method: 'POST',
-      headers,
-      body,
-      redirect: 'error',
-      signal: AbortSignal.timeout(timeoutMs),
-    });
-  } catch (err) {
-    throw new JevError(`TypeSafe transport error: ${err?.message ?? String(err)}`, { retryable: true });
+  const postOnce = async () => {
+    try {
+      return await fetchImpl(JEV_API_URL, {
+        method: 'POST',
+        headers,
+        body,
+        redirect: 'error',
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+    } catch (err) {
+      throw new JevError(`TypeSafe transport error: ${err?.message ?? String(err)}`, { retryable: true });
+    }
+  };
+
+  let response = await postOnce();
+  let text = await response.text();
+
+  // Auto-retry with Long Context header if standard 64k-token window was exceeded
+  if (!response.ok && response.status === 400 && !longContext && /max_tokens_exceeded/i.test(text)) {
+    longContext = true;
+    headers['TypeSafe-Danger-Zone-Long-Context'] = 'true';
+    response = await postOnce();
+    text = await response.text();
   }
 
   const latencyMs = Date.now() - t0;
-  const text = await response.text();
   if (!response.ok) {
     throw new JevError(
       `TypeSafe HTTP ${response.status}: ${text.slice(0, 300)}`,

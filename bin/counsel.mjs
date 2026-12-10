@@ -3,11 +3,13 @@
  * counsel CLI & stdio MCP Server (zero dependencies).
  *
  * Commands:
- *   counsel init                              Print setup snippets for Claude Code / Codex / Cursor
+ *   counsel init                              Print setup snippets for Claude Code / Codex / Cursor / T3
  *   counsel discover "<idea>" [--repo .]      Instant $0.00 Ponytail v2 reuse-first scan
  *   counsel plan --goal "..." --proposal "..." [--decision "src: text"] [--interactive] [--task id]
- *   counsel diff [--base origin/main] [--range A..B] [--goal "..."] [--verifier auto|claude|codex|gemini|openai|none] [--receipt]
- *   counsel budget [--task id]                Report exact token usage & call counts
+ *   counsel debate --goal "..." --proposal "..." [--rebuttal "..."] [--max-rounds 3] [--verifier auto] [--task id]
+ *   counsel diff [--pre-pr] [--base origin/main] [--range A..B] [--goal "..."] [--rebuttal "..."]
+ *                [--verifier auto|claude|codex|gemini|openai|none] [--receipt]
+ *   counsel budget [--task id]                Report exact token usage, debate rounds, & locked contract
  *   counsel mcp [--repo .] [--verifier auto]  Run stdio JSON-RPC 2.0 MCP server
  */
 
@@ -16,27 +18,29 @@ import { createInterface } from 'node:readline';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
-import { budget, diff, discover, plan } from '../src/counsel.mjs';
+import { budget, debate, diff, discover, plan } from '../src/counsel.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const PKG_ROOT = resolve(__dirname, '..');
 
 function usage() {
-  console.log(`counsel v1.0.0 — Silent, model-agnostic pre-PR counsel loop (Ponytail v2 + TypeSafe Jev + Scoped Verifier)
+  console.log(`counsel v1.1.0 — Model-agnostic Idea-Phase Plan Debate & Pre-PR Fresh-Context Counsel
 
 Usage:
   counsel init
   counsel discover "<idea or capability>" [--repo .] [--files a,b]
   counsel plan --goal "..." --proposal "..." [--decision "src: text"] [--brief path.json] [--files a,b] [--interactive] [--task id]
-  counsel diff [--mode working|staged] [--base origin/main] [--range A..B] [--goal "..."] [--plan "..."]
-               [--decision "src: text"] [--brief path.json] [--verifier auto|claude|codex|gemini|openai|none]
-               [--interactive] [--deep] [--include-untracked] [--receipt] [--task id]
+  counsel debate --goal "..." --proposal "..." [--rebuttal "..."] [--decision "src: text"] [--brief path.json]
+                 [--files a,b] [--verifier auto|claude|codex|gemini|openai|none] [--max-rounds 3] [--fast-pass] [--reset] [--task id] [--repo .]
+  counsel diff [--pre-pr] [--mode working|staged] [--base origin/main] [--range A..B] [--goal "..."] [--plan "..."]
+               [--rebuttal "..."] [--decision "src: text"] [--brief path.json] [--verifier auto|claude|codex|gemini|openai|none]
+               [--interactive] [--deep] [--include-untracked] [--no-untracked] [--receipt] [--task id] [--repo .]
   counsel budget [--task id] [--repo .]
   counsel mcp [--repo .] [--verifier auto|claude|codex|gemini|openai|none]
 
 Exit codes:
-  0  proceed / clean
-  2  action required (revise, simplify, reuse_existing, clarify, verify, human_review)
+  0  proceed / agreed / clean
+  2  action required (revise, simplify, reuse_existing, clarify, verify, escalate_human, human_review, verify_failed)
   1  invalid usage, git error, or provider error
 `);
 }
@@ -50,7 +54,7 @@ const MCP_TOOLS = [
   {
     name: 'counsel_discover',
     description:
-      'Ponytail v2 Reuse-First Radar ($0.00, local). Run BEFORE designing a solution to discover existing functions, services, jobs, or utilities in the repository that already cover or overlap the requested capability.',
+      'Ponytail v2 Reuse-First Radar ($0.00, local). Run BEFORE designing a solution to discover existing functions, services, jobs, or utilities in the repository that already cover or overlap the requested capability. Always pass `repo` (absolute workspace path) when running via a global MCP server.',
     inputSchema: {
       type: 'object',
       additionalProperties: false,
@@ -58,20 +62,20 @@ const MCP_TOOLS = [
       properties: {
         query: { type: 'string', description: 'Short description or keywords for the capability you plan to build.' },
         targetFiles: { type: 'array', items: { type: 'string' }, description: 'Optional files you expect to touch.' },
-        repo: { type: 'string', description: 'Optional repository path override.' },
+        repo: { type: 'string', description: 'Absolute path to the target Git repository root.' },
       },
     },
   },
   {
     name: 'counsel_plan',
     description:
-      'Silent internal plan self-check BEFORE writing code (~80ms, ~$0.0002). Uses Reuse Radar + TypeSafe Jev to catch wheel-reinvention, over-engineering, and decision conflicts so the agent self-corrects silently without interrupting the user. Set interactionMode="interactive" ONLY when the user explicitly asked to explore or be questioned.',
+      'Fast Stage 1 plan self-check BEFORE writing code (~80ms, ~$0.0002). Uses Reuse Radar + TypeSafe Jev to catch wheel-reinvention, over-engineering, and decision conflicts. For non-trivial changes where you want a fresh-context senior engineer to read repo files and debate your exact plan until agreement, use `counsel_debate`.',
     inputSchema: {
       type: 'object',
       additionalProperties: false,
       required: ['goal', 'proposal'],
       properties: {
-        goal: { type: 'string', description: 'What problem is being solved and for whom.' },
+        goal: { type: 'string', description: 'Verbatim user request / problem being solved.' },
         proposal: { type: 'string', description: 'Concrete minimal plan before editing code.' },
         decisions: {
           type: 'array',
@@ -85,24 +89,55 @@ const MCP_TOOLS = [
         interactionMode: {
           type: 'string',
           enum: ['silent', 'interactive'],
-          description: 'Default "silent" (never blocks unattended runs on routine ambiguity). Use "interactive" only when user invited questions.',
+          description: 'Default "silent". Use "interactive" only when user invited questions.',
         },
         targetFiles: { type: 'array', items: { type: 'string' } },
-        task: { type: 'string', description: 'Stable task/branch ID for caching & call budgets.' },
-        repo: { type: 'string' },
+        task: { type: 'string', description: 'Stable task/branch ID for caching, contract locking, & budgets.' },
+        repo: { type: 'string', description: 'Absolute path to the target Git repository root.' },
+      },
+    },
+  },
+  {
+    name: 'counsel_debate',
+    description:
+      'Idea-Phase Plan Debate BEFORE writing code. Hands your verbatim goal + exact concrete plan + Reuse Radar hits to a fresh-context read-only reviewer that actually reads repository files and challenges concrete flaws, wheel-reinvention, over-engineering, or goal mismatch. Argue back-and-forth (passing revised `proposal` and/or evidence-backed `rebuttal` on the same `task` ID, max 3 rounds) until `action: "agreed"` locks `.git/counsel/<task>/contract.json` for later Pre-PR verification.',
+    inputSchema: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        goal: { type: 'string', description: 'Verbatim user request / acceptance criteria (required on round 1; locked thereafter).' },
+        proposal: { type: 'string', description: 'Exact concrete implementation plan (files, approach, data flow, edge cases).' },
+        rebuttal: { type: 'string', description: 'Round 2+: evidence-backed response addressing each prior objection id (e.g. "obj-1: ...").' },
+        decisions: {
+          type: 'array',
+          description: 'Sourced constraints/decisions from user, issue tracker, or repo docs.',
+          items: {
+            type: 'object',
+            required: ['source', 'text'],
+            properties: { source: { type: 'string' }, text: { type: 'string' } },
+          },
+        },
+        targetFiles: { type: 'array', items: { type: 'string' }, description: 'Files the plan expects to edit or create.' },
+        verifier: { type: 'string', enum: ['auto', 'claude', 'codex', 'gemini', 'openai', 'none'] },
+        maxRounds: { type: 'integer', minimum: 1, maximum: 5, description: 'Max debate rounds before escalating to human (default 3).' },
+        forceDebate: { type: 'boolean', description: 'Default true (always run fresh-context reviewer). Set false to let Jev fast-pass trivial plans.' },
+        reset: { type: 'boolean', description: 'Reset prior debate history for this task ID and start at round 1.' },
+        task: { type: 'string', description: 'Stable task/branch ID shared between counsel_debate and counsel_diff.' },
+        repo: { type: 'string', description: 'Absolute path to the target Git repository root.' },
       },
     },
   },
   {
     name: 'counsel_diff',
     description:
-      'Silent internal pre-PR diff audit BEFORE opening a PR. Builds a repo-agnostic cross-file context graph (callers + untouched sibling registries + reuse candidates), triages via TypeSafe Jev (~80ms), and selectively invokes a fresh-context read-only verifier only when concrete risk is detected. Model-agnostic.',
+      'Pre-PR Fresh-Context Audit & Diff Gate. Set `prePr: true` right before opening/updating a PR to disregard all builder chat context, auto-load the locked goal + agreed plan from `.git/counsel/<task>/contract.json`, and run a fresh-context read-only reviewer judging: (1) Goal vs. Actual Implementation ("was it done the right way?") and (2) concrete bugs/security/untouched sibling registries. Pass `rebuttal` if arguing back on a previous finding.',
     inputSchema: {
       type: 'object',
       additionalProperties: false,
       properties: {
-        goal: { type: 'string', description: 'Goal of the change (inferred from commit if omitted).' },
-        plan: { type: 'string', description: 'Accepted plan to verify the diff against.' },
+        goal: { type: 'string', description: 'Verbatim goal (auto-loaded from locked contract if omitted).' },
+        plan: { type: 'string', description: 'Agreed plan (auto-loaded from locked contract if omitted).' },
+        rebuttal: { type: 'string', description: 'Optional evidence-backed rebuttal to prior pre-PR findings.' },
         decisions: {
           type: 'array',
           items: {
@@ -115,29 +150,33 @@ const MCP_TOOLS = [
         interactionMode: { type: 'string', enum: ['silent', 'interactive'] },
         base: { type: 'string', description: 'Branch base ref (e.g. origin/main) to review committed branch changes.' },
         range: { type: 'string', description: 'Explicit git commit range (e.g. HEAD~1..HEAD).' },
-        includeUntracked: { type: 'boolean' },
+        includeUntracked: { type: 'boolean', description: 'Defaults to true in working mode so new files are audited.' },
         verifier: { type: 'string', enum: ['auto', 'claude', 'codex', 'gemini', 'openai', 'none'] },
+        prePr: { type: 'boolean', description: 'Always run fresh-context Goal-vs-Implementation + correctness audit before opening a PR.' },
         deep: { type: 'boolean', description: 'Force Stage 3 scoped adversarial verification even if Jev signals low risk.' },
-        task: { type: 'string' },
-        repo: { type: 'string' },
+        task: { type: 'string', description: 'Stable task/branch ID matching counsel_debate / counsel_plan.' },
+        repo: { type: 'string', description: 'Absolute path to the target Git repository root.' },
       },
     },
   },
   {
     name: 'counsel_status',
-    description: 'Report exact TypeSafe Jev token usage, cache hits, and Stage 3 verifier runs for a task.',
+    description: 'Report TypeSafe Jev token usage, cache hits, debate rounds, verifier runs, and locked contract status for a task.',
     inputSchema: {
       type: 'object',
       additionalProperties: false,
       properties: {
         task: { type: 'string' },
-        repo: { type: 'string' },
+        repo: { type: 'string', description: 'Absolute path to the target Git repository root.' },
       },
     },
   },
 ];
 
 async function runMcpServer({ defaultRepo, defaultVerifier }) {
+  process.stdout.on('error', (err) => {
+    if (err?.code === 'EPIPE') process.exit(0);
+  });
   const send = (obj) => process.stdout.write(`${JSON.stringify(obj)}\n`);
   const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
 
@@ -159,7 +198,7 @@ async function runMcpServer({ defaultRepo, defaultVerifier }) {
         reply.result = {
           protocolVersion: msg.params?.protocolVersion || '2025-03-26',
           capabilities: { tools: {} },
-          serverInfo: { name: 'counsel', version: '1.0.0' },
+          serverInfo: { name: 'counsel', version: '1.1.0' },
         };
       } else if (msg.method === 'ping') {
         reply.result = {};
@@ -182,20 +221,36 @@ async function runMcpServer({ defaultRepo, defaultVerifier }) {
             interactionMode: a.interactionMode || 'silent',
             targetFiles: a.targetFiles || [],
           });
+        } else if (name === 'counsel_debate') {
+          out = await debate({
+            repo,
+            task: a.task || 'mcp',
+            goal: a.goal || '',
+            proposal: a.proposal || '',
+            rebuttal: a.rebuttal || '',
+            decisions: a.decisions || [],
+            targetFiles: a.targetFiles || [],
+            verifier: a.verifier || defaultVerifier,
+            maxRounds: a.maxRounds || 3,
+            forceDebate: a.forceDebate !== undefined ? Boolean(a.forceDebate) : true,
+            reset: Boolean(a.reset),
+          });
         } else if (name === 'counsel_diff') {
           out = await diff({
             repo,
             task: a.task || 'mcp',
             goal: a.goal || '',
             planText: a.plan || '',
+            rebuttal: a.rebuttal || '',
             decisions: a.decisions || [],
             mode: a.mode || 'working',
             interactionMode: a.interactionMode || 'silent',
             base: a.base || null,
             range: a.range || null,
-            includeUntracked: Boolean(a.includeUntracked),
+            includeUntracked: a.includeUntracked,
             verifier: a.verifier || defaultVerifier,
-            forceVerify: Boolean(a.deep),
+            prePr: Boolean(a.prePr),
+            forceVerify: Boolean(a.deep || a.prePr),
           });
         } else if (name === 'counsel_status') {
           out = budget({ repo, task: a.task || 'mcp' });
@@ -223,22 +278,28 @@ async function main() {
   if (cmd === 'init') {
     const binPath = resolve(PKG_ROOT, 'bin', 'counsel.mjs');
     const skillPath = resolve(PKG_ROOT, 'skills', 'counsel', 'SKILL.md');
-    console.log(`# 1. Add MCP server to your coding agent (.mcp.json / Claude Code / Codex / Cursor):
+    const keyName = process.env.TYPESAFE_API_KEY && !process.env.TYPESAFE_AI_API_KEY
+      ? 'TYPESAFE_API_KEY'
+      : 'TYPESAFE_AI_API_KEY';
+    console.log(`# 1. Add MCP server to your coding agent (T3 Code / Claude Code / Codex / Cursor):
 {
   "mcpServers": {
     "counsel": {
       "command": "node",
       "args": ["${binPath}", "mcp", "--verifier", "auto"],
       "env": {
-        "TYPESAFE_AI_API_KEY": "\${TYPESAFE_AI_API_KEY}"
+        "${keyName}": "\${${keyName}}"
       }
     }
   }
 }
 
-# 2. Install the skill (symlinks into ~/.agents/skills / ~/.claude/skills):
+# 2. Install the skill across agents:
 mkdir -p ~/.agents/skills/counsel
 ln -sf "${skillPath}" ~/.agents/skills/counsel/SKILL.md
+ln -sfn ../../.agents/skills/counsel ~/.claude/skills/counsel
+ln -sfn ../../.agents/skills/counsel ~/.codex/skills/counsel
+ln -sfn ../../../.agents/skills/counsel ~/.gemini/config/skills/counsel
 `);
     return;
   }
@@ -294,6 +355,43 @@ ln -sf "${skillPath}" ~/.agents/skills/counsel/SKILL.md
     return;
   }
 
+  if (cmd === 'debate') {
+    const { values } = parseArgs({
+      args: rest,
+      options: {
+        repo: { type: 'string' },
+        task: { type: 'string' },
+        goal: { type: 'string' },
+        proposal: { type: 'string' },
+        rebuttal: { type: 'string' },
+        decision: { type: 'string', multiple: true },
+        brief: { type: 'string' },
+        files: { type: 'string' },
+        verifier: { type: 'string' },
+        'max-rounds': { type: 'string' },
+        'fast-pass': { type: 'boolean' },
+        reset: { type: 'boolean' },
+      },
+    });
+    const b = loadOptionalBrief(values.brief);
+    const res = await debate({
+      repo: values.repo || '.',
+      task: values.task || b.task || 'cli',
+      goal: values.goal || b.goal || '',
+      proposal: values.proposal || '',
+      rebuttal: values.rebuttal || '',
+      decisions: [...(b.decisions || []), ...(values.decision || [])],
+      targetFiles: values.files ? values.files.split(',').map((s) => s.trim()).filter(Boolean) : [],
+      verifier: values.verifier || 'auto',
+      maxRounds: values['max-rounds'] ? Number(values['max-rounds']) : 3,
+      forceDebate: !values['fast-pass'],
+      reset: Boolean(values.reset),
+    });
+    console.log(JSON.stringify(res, null, 2));
+    if (res.action !== 'agreed') process.exitCode = 2;
+    return;
+  }
+
   if (cmd === 'diff') {
     const { values } = parseArgs({
       args: rest,
@@ -302,6 +400,7 @@ ln -sf "${skillPath}" ~/.agents/skills/counsel/SKILL.md
         task: { type: 'string' },
         goal: { type: 'string' },
         plan: { type: 'string' },
+        rebuttal: { type: 'string' },
         decision: { type: 'string', multiple: true },
         brief: { type: 'string' },
         mode: { type: 'string' },
@@ -309,26 +408,35 @@ ln -sf "${skillPath}" ~/.agents/skills/counsel/SKILL.md
         base: { type: 'string' },
         range: { type: 'string' },
         verifier: { type: 'string' },
+        'pre-pr': { type: 'boolean' },
         deep: { type: 'boolean' },
         'include-untracked': { type: 'boolean' },
+        'no-untracked': { type: 'boolean' },
         receipt: { type: 'boolean' },
         'skip-cache': { type: 'boolean' },
       },
     });
     const b = loadOptionalBrief(values.brief);
+    const prePr = Boolean(values['pre-pr']);
+    let includeUntracked;
+    if (values['include-untracked']) includeUntracked = true;
+    else if (values['no-untracked']) includeUntracked = false;
+
     const res = await diff({
       repo: values.repo || '.',
       task: values.task || b.task || 'cli',
       goal: values.goal || b.goal || '',
       planText: values.plan || '',
+      rebuttal: values.rebuttal || '',
       decisions: [...(b.decisions || []), ...(values.decision || [])],
       mode: values.mode || 'working',
       interactionMode: values.interactive ? 'interactive' : 'silent',
       base: values.base || null,
       range: values.range || null,
-      includeUntracked: Boolean(values['include-untracked']),
-      verifier: values.verifier || 'none',
-      forceVerify: Boolean(values.deep),
+      includeUntracked,
+      verifier: values.verifier || (prePr ? 'auto' : 'none'),
+      prePr,
+      forceVerify: Boolean(values.deep || prePr),
       skipCache: Boolean(values['skip-cache']),
     });
     if (values.receipt && res.receiptMarkdown) {

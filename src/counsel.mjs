@@ -1,13 +1,21 @@
 /**
- * Pre-PR Counsel Core Engine (v1.0.0)
+ * Pre-PR Counsel Core Engine (v1.1.0)
  *
- * Repo-agnostic 3-stage pre-PR workflow:
- *   Stage 1 (`discover` + `plan`): Reuse-First Radar (Ponytail v2) + Why/Decision
- *            & Over-Engineering gate via TypeSafe Jev System One (~80ms, ~$0.0002).
- *   Stage 2 (`diff`): Cross-file Context Graph (Callers + Sibling Registries +
- *            Reuse Radar + Repo Docs) + TypeSafe Jev triage (~80ms, ~$0.0003).
- *   Stage 3 (`verifier`): Selective Scoped Fresh-Context Adversarial Verifier
- *            invoked ONLY when Stage 2 Jev signals risk or uncertainty.
+ * Repo-agnostic closed-loop workflow:
+ *   Stage 1 (`discover` + `plan` + `debate`):
+ *            Reuse-First Radar (Ponytail v2) + Why/Decision & Over-Engineering
+ *            gate via TypeSafe Jev (~80ms) + bounded multi-round Idea/Plan
+ *            Debate with a fresh-context read-only reasoning reviewer that
+ *            locks `.git/counsel/<task>/contract.json` on agreement.
+ *   Stage 2 (`diff`):
+ *            Auto-loads locked contract (verbatim goal + agreed plan + decisions),
+ *            builds Cross-File Context Graph (Callers + Sibling Registries +
+ *            Reuse Radar + Repo Docs), and triages via TypeSafe Jev (~80ms).
+ *   Stage 3 (`verifier`):
+ *            Fresh-context read-only audit disregarding builder chat context:
+ *            runs selectively on flagged diffs OR always when `prePr: true` /
+ *            `forceVerify: true`, auditing Goal vs. Actual Implementation AND
+ *            concrete bugs/cross-file omissions (with optional rebuttal rounds).
  *
  * State and SHA-256 fingerprint receipts live inside the target repo's
  * `.git/counsel/` directory — zero untracked files dirtied in the repo.
@@ -20,6 +28,7 @@ import {
   mkdirSync,
   readFileSync,
   renameSync,
+  rmSync,
   writeFileSync,
 } from 'node:fs';
 import { join } from 'node:path';
@@ -32,10 +41,25 @@ import {
   git,
 } from './discover.mjs';
 import { buildDiffQuestions, buildPlanQuestions, QUESTION_VERSION } from './questions.mjs';
-import { runScopedVerifier } from './verifier.mjs';
+import { runPlanDebateReviewer, runScopedVerifier } from './verifier.mjs';
 
 export const DEFAULT_MAX_CALLS_PER_TASK = 12;
+export const DEFAULT_MAX_DEBATE_ROUNDS = 3;
 const MAX_DIFF_STATE_CHARS = 180_000;
+
+function hasJevApiKey() {
+  return Boolean((process.env.TYPESAFE_AI_API_KEY || process.env.TYPESAFE_API_KEY || '').trim());
+}
+
+function resolveGitRepoRoot(repo) {
+  try {
+    return git(repo, ['rev-parse', '--show-toplevel']).trim();
+  } catch (err) {
+    throw new Error(
+      `Not a Git repository: "${repo}". When using Counsel as a global MCP server, always pass repo: "<absolute path to your workspace>". (${err.message})`,
+    );
+  }
+}
 
 function stateDirForRepo(repoRoot, task) {
   const gitDir = git(repoRoot, ['rev-parse', '--absolute-git-dir']).trim();
@@ -45,6 +69,15 @@ function stateDirForRepo(repoRoot, task) {
 
 function readJson(filePath) {
   return JSON.parse(readFileSync(filePath, 'utf8'));
+}
+
+function readOptionalJson(filePath) {
+  if (!existsSync(filePath)) return null;
+  try {
+    return readJson(filePath);
+  } catch {
+    return null;
+  }
 }
 
 function readJsonl(filePath) {
@@ -63,6 +96,7 @@ function readJsonl(filePath) {
 }
 
 function writeAtomic(filePath, data) {
+  mkdirSync(join(filePath, '..'), { recursive: true, mode: 0o700 });
   const tmp = `${filePath}.${randomUUID()}`;
   writeFileSync(tmp, JSON.stringify(data, null, 2), { mode: 0o600 });
   renameSync(tmp, filePath);
@@ -99,17 +133,33 @@ export function normalizeDecisions(decisions = []) {
   });
 }
 
+function mergeDecisions(base = [], extra = []) {
+  const seen = new Set();
+  const out = [];
+  for (const d of [...base, ...extra]) {
+    const key = `${d.source}::${d.text}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(d);
+    if (out.length >= 10) break;
+  }
+  return out;
+}
+
+export function getContract({ repo = '.', task = 'default' } = {}) {
+  const root = resolveGitRepoRoot(repo);
+  const dir = stateDirForRepo(root, task);
+  return readOptionalJson(join(dir, 'contract.json'));
+}
+
+function saveContract(dir, contract) {
+  const path = join(dir, 'contract.json');
+  writeAtomic(path, { version: 1, ...contract, updatedAt: new Date().toISOString() });
+  return path;
+}
+
 /**
  * Deterministic routing for Stage 1 (Plan Challenge).
- *
- * Modes:
- *   - `silent` (DEFAULT): Never hijacks unattended / fire-and-forget workflows.
- *     Routine ambiguities become self-service `investigate` / `proceed` hints
- *     for the agent to resolve from code/history/connectors silently. Only a
- *     high-confidence direct contradiction with an explicit sourced decision
- *     surfaces `escalate_human`.
- *   - `interactive`: Opt-in when the user asks to explore, brainstorm, or be
- *     questioned; surfaces `clarify` on material premise forks.
  */
 export function routePlanAnswers(answers, decisions, { interactionMode = 'silent' } = {}) {
   const findings = [];
@@ -304,13 +354,13 @@ export function routeDiffAnswers(answers, decisions, contextGraph, { interaction
     });
   }
 
-  // Selective Stage 3 Verifier Trigger (empirically calibrated against real PRs):
-  // Invokes expensive reasoning ONLY when Jev flags elevated bug/security/cross-file risk,
-  // uncertain spread on high risk, or untouched sibling registries!
   const uncertainTechnical =
     (bug.score >= 1.7 && bug.confidence < 0.45) ||
     (sec.score >= 1.4 && sec.confidence < 0.45) ||
     (cross.score >= 1.5 && cross.confidence < 0.45);
+
+  const designOrIntentFlagged =
+    intent.choice !== 'aligned' || wheel >= 0.65 || overEng.score >= 2.2;
 
   const shouldVerify =
     bug.score >= 1.9 ||
@@ -318,6 +368,7 @@ export function routeDiffAnswers(answers, decisions, contextGraph, { interaction
     cross.score >= 1.7 ||
     (deepNeed >= 0.9 && bug.score >= 1.75) ||
     uncertainTechnical ||
+    designOrIntentFlagged ||
     contextGraph.siblingRegistries.length > 0;
 
   const hasDecisionConflict = findings.some((f) => f.category === 'decision_conflict' && f.verdict === 'conflict');
@@ -326,12 +377,14 @@ export function routeDiffAnswers(answers, decisions, contextGraph, { interaction
   let action = 'proceed';
   if (hasDecisionConflict || intent.choice === 'wrong_goal') {
     action = 'revise';
-  } else if (shouldVerify) {
+  } else if (shouldVerify && !designOrIntentFlagged) {
     action = 'verify';
   } else if (hasDecisionUnclear) {
     action = interactionMode === 'interactive' ? 'clarify' : 'proceed';
-  } else if (wheel >= 0.65 || overEng.score >= 2.2 || intent.choice === 'scope_creep' || intent.choice === 'partial_or_drift') {
+  } else if (designOrIntentFlagged) {
     action = 'revise';
+  } else if (shouldVerify) {
+    action = 'verify';
   }
 
   return { action, interactionMode, shouldVerify, reasons, findings };
@@ -341,7 +394,7 @@ export function routeDiffAnswers(answers, decisions, contextGraph, { interaction
  * Instant $0.00 Ponytail v2 Reuse-First scan (no Jev call, no API key needed).
  */
 export function discover({ repo = '.', query, targetFiles = [], ref = null }) {
-  const root = git(repo, ['rev-parse', '--show-toplevel']).trim();
+  const root = resolveGitRepoRoot(repo);
   const reuseCandidates = findReuseCandidates({
     repoRoot: root,
     query,
@@ -359,7 +412,7 @@ export function discover({ repo = '.', query, targetFiles = [], ref = null }) {
 }
 
 /**
- * Stage 1: Challenge a plan BEFORE writing code (Reuse Radar + TypeSafe Jev).
+ * Stage 1: Fast plan check BEFORE writing code (Reuse Radar + TypeSafe Jev).
  */
 export async function plan({
   repo = '.',
@@ -378,7 +431,7 @@ export async function plan({
   if (!goal?.trim()) throw new Error('plan requires a non-empty goal.');
   if (!proposal?.trim()) throw new Error('plan requires a non-empty proposal.');
 
-  const root = git(repo, ['rev-parse', '--show-toplevel']).trim();
+  const root = resolveGitRepoRoot(repo);
   const normDecisions = normalizeDecisions(decisions);
   const reuseCandidates = findReuseCandidates({
     repoRoot: root,
@@ -454,12 +507,392 @@ export async function plan({
   };
 
   writeAtomic(receiptPath, result);
-  appendFileSync(join(dir, 'ledger.jsonl'), `${JSON.stringify({ stage: 'plan', fingerprint, action: result.action, inputTokens: result.inputTokens, costUsd: result.costUsd, latencyMs: result.latencyMs, cached: false, timestamp: result.timestamp })}\n`);
+  if (result.action === 'proceed') {
+    const existingContract = readOptionalJson(join(dir, 'contract.json'));
+    if (!existingContract || existingContract.agreedBy === 'jev-fast-pass') {
+      saveContract(dir, {
+        task,
+        goal: goal.trim(),
+        agreedPlan: proposal.trim(),
+        decisions: normDecisions,
+        targetFiles,
+        status: 'agreed',
+        agreedBy: 'jev-fast-pass',
+        rounds: 1,
+      });
+    }
+  }
+  appendFileSync(
+    join(dir, 'ledger.jsonl'),
+    `${JSON.stringify({
+      stage: 'plan',
+      fingerprint,
+      action: result.action,
+      inputTokens: result.inputTokens,
+      costUsd: result.costUsd,
+      latencyMs: result.latencyMs,
+      cached: false,
+      timestamp: result.timestamp,
+    })}\n`,
+  );
   return result;
 }
 
 /**
- * Stage 2 + Selective Stage 3: Pre-PR Diff Gate.
+ * Idea-Phase Bounded Plan Debate (Before Writing Code).
+ *
+ * The builder submits the verbatim goal and exact concrete plan. Counsel runs
+ * Reuse Radar + optional Jev fast-screen + a fresh-context read-only reasoning
+ * reviewer that opens the actual repo files, challenges concrete flaws/reuse/
+ * over-engineering/wrong-goal issues, and negotiates across bounded rounds
+ * until AGREED (locking `.git/counsel/<task>/contract.json`) or ESCALATE_HUMAN.
+ */
+export async function debate({
+  repo = '.',
+  task = 'default',
+  goal = '',
+  proposal = '',
+  rebuttal = '',
+  decisions = [],
+  targetFiles = [],
+  verifier = 'auto',
+  maxRounds = DEFAULT_MAX_DEBATE_ROUNDS,
+  forceDebate = true,
+  reset = false,
+  skipJev = false,
+  model = process.env.COUNSEL_MODEL || DEFAULT_JEV_MODEL,
+  verifierModel = null,
+  verifierEffort = process.env.COUNSEL_VERIFIER_EFFORT || 'medium',
+  maxCalls = DEFAULT_MAX_CALLS_PER_TASK,
+  evaluate = callJev,
+  runDebateReviewer = runPlanDebateReviewer,
+}) {
+  const root = resolveGitRepoRoot(repo);
+  const dir = stateDirForRepo(root, task);
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+
+  const debatePath = join(dir, 'debate.json');
+  if (reset) {
+    rmSync(join(dir, 'contract.json'), { force: true });
+    rmSync(debatePath, { force: true });
+    rmSync(join(dir, 'prepr-rounds.json'), { force: true });
+  }
+  const existing = reset ? null : readOptionalJson(debatePath);
+  const priorRounds = existing?.rounds || [];
+  const boundedMaxRounds =
+    existing?.maxRounds ?? Math.max(1, Math.min(5, Number(maxRounds) || DEFAULT_MAX_DEBATE_ROUNDS));
+
+  // Enforce terminal debate states & round cap unless explicitly reset
+  if (existing && (existing.status === 'agreed' || existing.status === 'escalated' || priorRounds.length >= boundedMaxRounds)) {
+    const lastRound = priorRounds[priorRounds.length - 1] || {};
+    const contractPath = join(dir, 'contract.json');
+    if (existing.status === 'agreed') {
+      return {
+        stage: 'debate',
+        task,
+        round: priorRounds.length,
+        maxRounds: boundedMaxRounds,
+        remainingRounds: 0,
+        action: 'agreed',
+        alreadyFinalized: true,
+        verdict: 'AGREED',
+        summary: lastRound.summary || 'Debate already agreed and contract locked. Pass reset: true to reopen.',
+        objections: [],
+        agreedPlan: lastRound.proposal || readOptionalJson(contractPath)?.agreedPlan,
+        contractPath: existsSync(contractPath) ? contractPath : undefined,
+        reuseCandidates: [],
+      };
+    }
+    return {
+      stage: 'debate',
+      task,
+      round: priorRounds.length,
+      maxRounds: boundedMaxRounds,
+      remainingRounds: 0,
+      action: 'escalate_human',
+      alreadyFinalized: true,
+      verdict: lastRound.verdict || 'ESCALATE_HUMAN',
+      summary: lastRound.summary || '',
+      objections: lastRound.objections || [],
+      humanQuestion: lastRound.humanQuestion || undefined,
+      detail: `Debate already reached terminal state (${existing.status}, ${priorRounds.length}/${boundedMaxRounds} rounds). Escalate to human owner or pass reset: true to start a fresh debate.`,
+      reuseCandidates: [],
+    };
+  }
+
+  const round = priorRounds.length + 1;
+
+  const effectiveGoal = (existing?.goal || goal || '').trim();
+  if (!effectiveGoal) {
+    throw new Error('debate requires a non-empty verbatim goal on round 1.');
+  }
+
+  const lastProposal = priorRounds[priorRounds.length - 1]?.proposal || '';
+  const effectiveProposal = (proposal || lastProposal).trim();
+  if (!effectiveProposal) {
+    throw new Error('debate requires a non-empty concrete proposal.');
+  }
+
+  if (round > 1 && !proposal?.trim() && !rebuttal?.trim()) {
+    throw new Error('Round 2+ of debate requires a revised proposal and/or an evidence-backed rebuttal.');
+  }
+
+  const normDecisions = mergeDecisions(existing?.decisions || [], normalizeDecisions(decisions));
+  const mergedTargetFiles = [...new Set([...(existing?.targetFiles || []), ...(targetFiles || [])])];
+
+  const reuseCandidates = findReuseCandidates({
+    repoRoot: root,
+    query: `${effectiveGoal} ${effectiveProposal}`,
+    excludeFiles: mergedTargetFiles,
+    maxResults: 8,
+  });
+  const repoDocs = discoverRepoDocs(root, mergedTargetFiles);
+
+  // Optional Stage 1 Jev fast-screen (enriches the reviewer & can fast-pass trivial plans when !forceDebate)
+  let jevSummary = null;
+  const canRunJev = !skipJev && (evaluate !== callJev || hasJevApiKey());
+  if (canRunJev) {
+    const state = {
+      stage: 'plan',
+      goal: effectiveGoal,
+      proposal: effectiveProposal,
+      targetFiles: mergedTargetFiles,
+      decisions: normDecisions,
+      reuseCandidates: reuseCandidates.map((c) => ({ path: c.path, score: c.score, symbols: c.symbols })),
+      repoDocs,
+    };
+    const questions = buildPlanQuestions(normDecisions);
+    const fingerprint = sha256({ version: QUESTION_VERSION, stage: 'debate-jev', model, state, questions });
+    const slot = reserveCallSlot(dir, fingerprint, maxCalls);
+    if (slot) {
+      try {
+        const jev = await evaluate({ state, questions, model });
+        const routing = routePlanAnswers(jev.answers, normDecisions, { interactionMode: 'silent' });
+        jevSummary = {
+          model: jev.model,
+          action: routing.action,
+          findings: routing.findings,
+          answers: jev.answers,
+          inputTokens: jev.inputTokens,
+          costUsd: jev.costUsd,
+          latencyMs: jev.latencyMs,
+        };
+      } catch {
+        // Non-fatal: fresh-context reasoning reviewer can proceed without Jev
+      }
+    }
+  }
+
+  // Fast-pass trivial clean plans ONLY when forceDebate is explicitly false on round 1
+  const jevCleanTrivial =
+    !forceDebate &&
+    round === 1 &&
+    jevSummary &&
+    jevSummary.action === 'proceed' &&
+    jevSummary.answers?.why_clarity?.choice === 'clear_and_grounded' &&
+    jevSummary.answers?.reuse_existing?.choice === 'reuses_or_novel' &&
+    (jevSummary.answers?.over_engineering?.score ?? 4) < 1.2 &&
+    jevSummary.findings.length === 0;
+
+  if (jevCleanTrivial) {
+    const contractPath = saveContract(dir, {
+      task,
+      goal: effectiveGoal,
+      agreedPlan: effectiveProposal,
+      decisions: normDecisions,
+      targetFiles: mergedTargetFiles,
+      status: 'agreed',
+      agreedBy: 'jev-fast-pass',
+      rounds: 1,
+    });
+    const session = {
+      task,
+      goal: effectiveGoal,
+      decisions: normDecisions,
+      targetFiles: mergedTargetFiles,
+      maxRounds: boundedMaxRounds,
+      status: 'agreed',
+      rounds: [
+        {
+          round: 1,
+          proposal: effectiveProposal,
+          rebuttal: rebuttal.trim(),
+          jevAction: jevSummary.action,
+          verdict: 'AGREED',
+          summary: 'Clean, minimal, aligned plan fast-passed by Stage 1 Jev.',
+          objections: [],
+          backend: 'jev-fast-pass',
+          timestamp: new Date().toISOString(),
+        },
+      ],
+    };
+    writeAtomic(debatePath, session);
+    appendFileSync(
+      join(dir, 'ledger.jsonl'),
+      `${JSON.stringify({
+        stage: 'debate',
+        round: 1,
+        action: 'agreed',
+        verified: false,
+        inputTokens: jevSummary.inputTokens,
+        costUsd: jevSummary.costUsd,
+        latencyMs: jevSummary.latencyMs,
+        cached: false,
+        timestamp: new Date().toISOString(),
+      })}\n`,
+    );
+    return {
+      stage: 'debate',
+      task,
+      round: 1,
+      maxRounds: boundedMaxRounds,
+      action: 'agreed',
+      fastPassed: true,
+      summary: session.rounds[0].summary,
+      objections: [],
+      agreedPlan: effectiveProposal,
+      contractPath,
+      reuseCandidates,
+      jev: jevSummary,
+    };
+  }
+
+  // Fresh-context read-only reasoning reviewer
+  const review = await runDebateReviewer({
+    repoRoot: root,
+    goal: effectiveGoal,
+    proposal: effectiveProposal,
+    rebuttal: rebuttal.trim(),
+    decisions: normDecisions,
+    targetFiles: mergedTargetFiles,
+    reuseCandidates,
+    repoDocs,
+    jevFindings: jevSummary?.findings || [],
+    priorRounds,
+    round,
+    maxRounds: boundedMaxRounds,
+    backend: verifier,
+    model: verifierModel,
+    effort: verifierEffort,
+  });
+
+  if (!review.executed) {
+    return {
+      stage: 'debate',
+      task,
+      round,
+      maxRounds: boundedMaxRounds,
+      action: 'verifier_unavailable',
+      backend: review.backend,
+      error: review.error || review.reason || 'No plan-debate reviewer backend succeeded.',
+      reuseCandidates,
+      jev: jevSummary,
+    };
+  }
+
+  const timestamp = new Date().toISOString();
+  const roundEntry = {
+    round,
+    proposal: effectiveProposal,
+    rebuttal: rebuttal.trim(),
+    jevAction: jevSummary?.action || null,
+    verdict: review.verdict,
+    summary: review.summary || '',
+    objections: review.objections || [],
+    humanQuestion: review.humanQuestion || '',
+    backend: review.backend,
+    model: review.model,
+    latencyMs: review.latencyMs,
+    timestamp,
+  };
+  const updatedRounds = [...priorRounds, roundEntry];
+
+  let action = 'revise';
+  let status = 'in_progress';
+  let contractPath = null;
+  let detail = '';
+
+  if (review.verdict === 'AGREED' || (review.verdict === 'CHALLENGE' && (review.objections || []).length === 0)) {
+    action = 'agreed';
+    status = 'agreed';
+    contractPath = saveContract(dir, {
+      task,
+      goal: effectiveGoal,
+      agreedPlan: effectiveProposal,
+      decisions: normDecisions,
+      targetFiles: mergedTargetFiles,
+      status: 'agreed',
+      agreedBy: review.backend,
+      rounds: round,
+    });
+  } else if (review.verdict === 'ESCALATE_HUMAN') {
+    action = 'escalate_human';
+    status = 'escalated';
+    detail = review.humanQuestion || 'Unresolved product/requirements fork requires human input.';
+  } else if (round >= boundedMaxRounds) {
+    action = 'escalate_human';
+    status = 'escalated';
+    detail = `Max debate rounds (${boundedMaxRounds}) reached with unresolved objections. Present both positions concisely to the human owner.`;
+  } else {
+    action = 'revise';
+    status = 'in_progress';
+    detail = 'Revise your proposal and/or supply evidence-backed rebuttals addressing each objection id, then call counsel_debate again with the same task ID.';
+  }
+
+  writeAtomic(debatePath, {
+    task,
+    goal: effectiveGoal,
+    decisions: normDecisions,
+    targetFiles: mergedTargetFiles,
+    maxRounds: boundedMaxRounds,
+    status,
+    rounds: updatedRounds,
+    updatedAt: timestamp,
+  });
+
+  appendFileSync(
+    join(dir, 'ledger.jsonl'),
+    `${JSON.stringify({
+      stage: 'debate',
+      round,
+      action,
+      verified: true,
+      backend: review.backend,
+      objections: roundEntry.objections.length,
+      inputTokens: jevSummary?.inputTokens || 0,
+      costUsd: jevSummary?.costUsd || 0,
+      latencyMs: review.latencyMs || 0,
+      cached: false,
+      timestamp,
+    })}\n`,
+  );
+
+  return {
+    stage: 'debate',
+    task,
+    round,
+    maxRounds: boundedMaxRounds,
+    remainingRounds: Math.max(0, boundedMaxRounds - round),
+    action,
+    verdict: review.verdict,
+    backend: review.backend,
+    model: review.model,
+    fallbackFrom: review.fallbackFrom,
+    latencyMs: review.latencyMs,
+    summary: review.summary,
+    objections: roundEntry.objections,
+    humanQuestion: review.humanQuestion || undefined,
+    detail: detail || undefined,
+    agreedPlan: action === 'agreed' ? effectiveProposal : undefined,
+    contractPath: contractPath || undefined,
+    reuseCandidates,
+    jev: jevSummary,
+    timestamp,
+  };
+}
+
+/**
+ * Stage 2 + Stage 3: Pre-PR Diff Gate & Fresh-Context Goal-vs-Implementation Audit.
  */
 export async function diff({
   repo = '.',
@@ -471,19 +904,29 @@ export async function diff({
   interactionMode = 'silent',
   base = null,
   range = null,
-  includeUntracked = false,
+  includeUntracked = undefined,
   verifier = 'none',
   forceVerify = false,
+  prePr = false,
+  rebuttal = '',
   verifierWorkdir = null,
   model = process.env.COUNSEL_MODEL || DEFAULT_JEV_MODEL,
-  verifierModel = process.env.COUNSEL_VERIFIER_MODEL || null,
+  verifierModel = null,
   verifierEffort = process.env.COUNSEL_VERIFIER_EFFORT || 'medium',
   maxCalls = DEFAULT_MAX_CALLS_PER_TASK,
   skipCache = false,
   evaluate = callJev,
   runVerifier = runScopedVerifier,
 }) {
-  const collected = collectGitDiff(repo, { mode, base, range, includeUntracked });
+  const effectiveIncludeUntracked =
+    includeUntracked !== undefined ? Boolean(includeUntracked) : !base && !range && mode === 'working';
+
+  const collected = collectGitDiff(repo, {
+    mode,
+    base,
+    range,
+    includeUntracked: effectiveIncludeUntracked,
+  });
   const root = collected.repoRoot;
   if (!collected.diffText.trim()) {
     return {
@@ -495,13 +938,19 @@ export async function diff({
     };
   }
 
-  // Infer goal cleanly from latest commit headline if caller omitted `--goal`
+  const dir = stateDirForRepo(root, task);
+  const rawContract = readOptionalJson(join(dir, 'contract.json'));
+  const contract = rawContract?.status === 'agreed' ? rawContract : null;
+
+  const originalGoal = contract?.goal?.trim() || '';
   const effectiveGoal =
     goal?.trim() ||
+    originalGoal ||
     git(root, ['log', '-1', '--format=%s', collected.refForContext || 'HEAD'], { allowFail: true }).trim() ||
     `Changes on ${collected.label}`;
+  const effectivePlan = planText?.trim() || contract?.agreedPlan?.trim() || '';
+  const normDecisions = mergeDecisions(contract?.decisions || [], normalizeDecisions(decisions));
 
-  const normDecisions = normalizeDecisions(decisions);
   const contextGraph = buildDiffContextGraph({
     repoRoot: root,
     diffText: collected.diffText,
@@ -525,8 +974,8 @@ export async function diff({
 
   const state = {
     stage: 'diff',
-    goal: effectiveGoal,
-    plan: planText?.trim() || undefined,
+    goal: originalGoal || effectiveGoal,
+    plan: effectivePlan || undefined,
     decisions: normDecisions,
     sourceFiles: contextGraph.sourceFiles,
     noiseFilesOmitted: contextGraph.noiseFiles,
@@ -544,80 +993,149 @@ export async function diff({
 
   const questions = buildDiffQuestions(normDecisions);
   const fingerprint = sha256({ version: QUESTION_VERSION, stage: 'diff', model, state, questions });
-  const dir = stateDirForRepo(root, task);
   const receiptPath = join(dir, `diff-${fingerprint}.json`);
 
-  let jevResult;
+  let jevResult = null;
+  let jevFallbackReason = '';
   let cached = false;
   let chargedCalls = 0;
 
-  if (!skipCache && existsSync(receiptPath)) {
-    const prev = readJson(receiptPath);
-    jevResult = {
-      model: prev.model,
-      answers: prev.answers,
-      inputTokens: prev.inputTokens,
-      costUsd: prev.costUsd,
-      latencyMs: prev.latencyMs,
-    };
-    cached = true;
-  } else {
-    const slot = reserveCallSlot(dir, fingerprint, maxCalls);
-    if (!slot) {
-      return {
-        stage: 'diff',
-        action: 'human_review',
-        detail: `Budget cap reached (${maxCalls} Jev calls for task "${task}"). Escalate to human owner.`,
-        chargedCalls: 0,
-        cached: false,
-      };
+  const canRunJev = evaluate !== callJev || hasJevApiKey();
+  if (canRunJev) {
+    if (!skipCache && existsSync(receiptPath)) {
+      const prev = readJson(receiptPath);
+      if (prev.answers) {
+        jevResult = {
+          model: prev.model,
+          answers: prev.answers,
+          inputTokens: prev.inputTokens,
+          costUsd: prev.costUsd,
+          latencyMs: prev.latencyMs,
+        };
+        cached = true;
+      }
     }
+    if (!jevResult) {
+      const slot = reserveCallSlot(dir, fingerprint, maxCalls);
+      if (!slot) {
+        if (!prePr && !forceVerify) {
+          return {
+            stage: 'diff',
+            action: 'human_review',
+            detail: `Budget cap reached (${maxCalls} Jev calls for task "${task}"). Escalate to human owner.`,
+            chargedCalls: 0,
+            cached: false,
+          };
+        }
+        jevFallbackReason = `Jev budget cap (${maxCalls}) reached for task "${task}"; running Stage 3 fresh-context audit directly.`;
+      } else {
+        try {
+          jevResult = await evaluate({ state, questions, model });
+          chargedCalls = 1;
+        } catch (err) {
+          if (!prePr && !forceVerify) throw err;
+          jevFallbackReason = `Stage 2 Jev unavailable (${err?.message || String(err)}); running Stage 3 fresh-context audit directly.`;
+        }
+      }
+    }
+  } else if (!prePr && !forceVerify) {
+    // Preserve clear error when running Jev-only without a TypeSafe key
     jevResult = await evaluate({ state, questions, model });
-    chargedCalls = 1;
   }
 
-  const routing = routeDiffAnswers(jevResult.answers, normDecisions, contextGraph, { interactionMode });
+  const routing = jevResult
+    ? routeDiffAnswers(jevResult.answers, normDecisions, contextGraph, { interactionMode })
+    : {
+        action: 'verify',
+        interactionMode,
+        shouldVerify: true,
+        reasons: [
+          jevFallbackReason ||
+            'Fresh-context pre-PR audit requested (TypeSafe Jev key not set; running Stage 3 directly).',
+        ],
+        findings: [],
+      };
+
   if (diffClipped) {
     routing.shouldVerify = true;
     routing.reasons.push(`Diff clipped at ${MAX_DIFF_STATE_CHARS} chars; full-checkout verification required.`);
     if (routing.action === 'proceed') routing.action = 'verify';
   }
 
+  const wantVerify = Boolean(prePr || forceVerify || routing.shouldVerify);
+  const prePrRoundsPath = join(dir, 'prepr-rounds.json');
+  const priorPrePrRounds = prePr || rebuttal?.trim() ? readOptionalJson(prePrRoundsPath) || [] : [];
+
   let verification = null;
   let finalAction = routing.action;
-  if ((routing.shouldVerify || forceVerify) && verifier !== 'none') {
+
+  if (wantVerify && verifier !== 'none') {
     verification = await runVerifier({
       repoRoot: verifierWorkdir || root,
       goal: effectiveGoal,
+      originalGoal,
+      planText: effectivePlan,
       decisions: normDecisions,
       jevReasons: routing.reasons,
       contextGraph,
       diff: contextGraph.cleanDiff,
+      prePr: Boolean(prePr),
+      rebuttal: rebuttal.trim(),
+      priorRounds: priorPrePrRounds,
       backend: verifier,
       model: verifierModel,
       effort: verifierEffort,
     });
+
     if (verification.executed) {
+      if (prePr || rebuttal?.trim()) {
+        const nextRounds = [
+          ...priorPrePrRounds,
+          {
+            round: priorPrePrRounds.length + 1,
+            verdict: verification.verdict,
+            summary: verification.summary || '',
+            findings: verification.findings || [],
+            rebuttal: rebuttal.trim(),
+            backend: verification.backend,
+            timestamp: new Date().toISOString(),
+          },
+        ].slice(-5);
+        writeAtomic(prePrRoundsPath, nextRounds);
+      }
+
       if (verification.verdict === 'CHANGES_NEEDED' && verification.findings?.length > 0) {
         finalAction = 'revise';
-      } else if (verification.verdict === 'PASS' && finalAction === 'verify') {
+      } else if (verification.verdict === 'PASS' && (finalAction === 'verify' || prePr)) {
         finalAction = 'proceed';
       }
+    } else if (prePr || forceVerify) {
+      finalAction = 'verify_failed';
     }
+  } else if (prePr && verifier === 'none') {
+    finalAction = 'verify_failed';
+    verification = {
+      executed: false,
+      backend: 'none',
+      error: 'prePr audit requires a Stage 3 verifier backend (pass verifier: "auto", "claude", "codex", "gemini", or "openai").',
+    };
   }
 
   const result = {
     stage: 'diff',
     task,
+    prePr: Boolean(prePr),
     diffLabel: collected.label,
     fingerprint,
-    model: jevResult.model,
+    model: jevResult?.model || 'none',
     action: finalAction,
     jevAction: routing.action,
     shouldVerify: routing.shouldVerify,
+    contractUsed: Boolean(contract),
+    contractAgreedBy: contract?.agreedBy || null,
     reasons: routing.reasons,
     findings: routing.findings,
-    answers: jevResult.answers,
+    answers: jevResult?.answers || null,
     contextSummary: {
       sourceFiles: contextGraph.sourceFiles,
       noiseFilesOmitted: contextGraph.noiseFiles,
@@ -628,21 +1146,22 @@ export async function diff({
       repoDocsLoaded: contextGraph.repoDocs.map((d) => d.path),
     },
     verification,
-    inputTokens: jevResult.inputTokens,
-    costUsd: jevResult.costUsd,
-    latencyMs: jevResult.latencyMs,
+    inputTokens: jevResult?.inputTokens || 0,
+    costUsd: jevResult?.costUsd || 0,
+    latencyMs: jevResult?.latencyMs || 0,
     cached,
     chargedCalls,
     timestamp: new Date().toISOString(),
   };
 
-  if (!cached) {
+  if (!cached && jevResult) {
     writeAtomic(receiptPath, result);
   }
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
   appendFileSync(
     join(dir, 'ledger.jsonl'),
     `${JSON.stringify({
-      stage: 'diff',
+      stage: prePr ? 'pre-pr' : 'diff',
       fingerprint,
       action: finalAction,
       jevAction: routing.action,
@@ -661,21 +1180,33 @@ export async function diff({
 }
 
 export function budget({ repo = '.', task = 'default' }) {
-  const root = git(repo, ['rev-parse', '--show-toplevel']).trim();
+  const root = resolveGitRepoRoot(repo);
   const dir = stateDirForRepo(root, task);
   const rows = readJsonl(join(dir, 'ledger.jsonl'));
+  const contract = readOptionalJson(join(dir, 'contract.json'));
 
   let jevCalls = 0;
   let cacheHits = 0;
   let inputTokens = 0;
   let jevCostUsd = 0;
   let verifierRuns = 0;
+  let debateRounds = 0;
   let totalLatencyMs = 0;
 
   for (const r of rows) {
+    if (r.stage === 'debate') {
+      debateRounds += 1;
+      if (r.verified) verifierRuns += 1;
+      if (r.inputTokens > 0) {
+        jevCalls += 1;
+        inputTokens += Number(r.inputTokens || 0);
+        jevCostUsd += Number(r.costUsd || 0);
+      }
+      continue;
+    }
     if (r.cached) {
       cacheHits += 1;
-    } else {
+    } else if (r.inputTokens > 0) {
       jevCalls += 1;
       inputTokens += Number(r.inputTokens || 0);
       jevCostUsd += Number(r.costUsd || 0);
@@ -687,26 +1218,53 @@ export function budget({ repo = '.', task = 'default' }) {
   return {
     task,
     totalRuns: rows.length,
+    debateRounds,
     jevCalls,
     cacheHits,
     verifierRuns,
     inputTokens,
     jevCostUsd: Number(jevCostUsd.toFixed(6)),
     avgJevLatencyMs: jevCalls > 0 ? Math.round(totalLatencyMs / jevCalls) : 0,
+    contract: contract
+      ? { status: contract.status, agreedBy: contract.agreedBy, rounds: contract.rounds, updatedAt: contract.updatedAt }
+      : null,
   };
 }
 
 export function formatMarkdownReceipt(res) {
   const a = res.answers || {};
+  let verifierStatus = 'not needed';
+  if (res.verification?.executed) {
+    verifierStatus = `\`${res.verification.verdict}\` via \`${res.verification.backend}\``;
+  } else if (res.verification && (res.verification.error || res.verification.reason)) {
+    verifierStatus = `**FAILED** (\`${res.verification.backend}\`): ${res.verification.error || res.verification.reason}`;
+  }
+
   const lines = [
-    '## Counsel Receipt',
+    `## Counsel Receipt${res.prePr ? ' (Pre-PR Fresh-Context Audit)' : ''}`,
     '',
-    `- **Verdict:** \`${res.action}\` (Stage 1/2 Jev: \`${res.jevAction}\`, Stage 3 Verifier: ${res.verification?.executed ? `\`${res.verification.verdict}\` via \`${res.verification.backend}\`` : 'not needed'})`,
+    `- **Verdict:** \`${res.action}\` (Stage 1/2 Jev: \`${res.jevAction}\`, Stage 3 Verifier: ${verifierStatus})`,
     `- **Diff:** \`${res.diffLabel}\` (${res.contextSummary.sourceFiles.length} source file(s), fingerprint \`${res.fingerprint.slice(0, 12)}\`)`,
-    `- **Signals (\`${res.model}\`):** intent=\`${a.intent_alignment?.choice}\`, reuse-dup=\`${a.wheel_reinvention?.noul?.toFixed?.(2)}\`, slop=\`${a.over_engineering?.score?.toFixed?.(2)}/4\`, bug=\`${a.bug_risk?.score?.toFixed?.(2)}/4\`, sec=\`${a.security_risk?.score?.toFixed?.(2)}/4\`, cross-file=\`${a.cross_file_regression_risk?.score?.toFixed?.(2)}/4\``,
+  ];
+
+  if (res.contractUsed) {
+    lines.push(`- **Locked Contract:** verified against agreed plan (\`${res.contractAgreedBy}\`)`);
+  }
+
+  if (res.answers) {
+    lines.push(
+      `- **Signals (\`${res.model}\`):** intent=\`${a.intent_alignment?.choice}\`, reuse-dup=\`${a.wheel_reinvention?.noul?.toFixed?.(2)}\`, slop=\`${a.over_engineering?.score?.toFixed?.(2)}/4\`, bug=\`${a.bug_risk?.score?.toFixed?.(2)}/4\`, sec=\`${a.security_risk?.score?.toFixed?.(2)}/4\`, cross-file=\`${a.cross_file_regression_risk?.score?.toFixed?.(2)}/4\``,
+    );
+  }
+
+  lines.push(
     `- **Context Graph:** ${res.contextSummary.callersFound} modified-symbol caller group(s), ${res.contextSummary.siblingRegistriesFound.length} untouched sibling registr(ies), ${res.contextSummary.reuseCandidatesFound.length} reuse candidate(s)`,
     `- **Jev Usage:** ${res.cached ? '0 tokens (SHA-256 cache hit)' : `${res.inputTokens} input tokens ($${res.costUsd.toFixed(6)}) in ${res.latencyMs}ms`}`,
-  ];
+  );
+
+  if (res.verification?.executed && res.verification.summary) {
+    lines.push(`- **Verifier Summary:** ${res.verification.summary}`);
+  }
 
   if (res.verification?.findings?.length > 0) {
     lines.push('', '### Verifier Findings');
@@ -716,6 +1274,8 @@ export function formatMarkdownReceipt(res) {
       lines.push(`  - Impact: ${f.wrongOutcome}`);
       lines.push(`  - Fix: ${f.minimalFix}`);
     }
+  } else if (res.verification && !res.verification.executed && res.verification.error) {
+    lines.push('', '### Stage 3 Verifier Error', `- ${res.verification.error}`);
   } else if (res.findings?.length > 0 && res.action !== 'proceed') {
     lines.push('', '### Jev Signals Requiring Action');
     for (const r of res.reasons || []) {

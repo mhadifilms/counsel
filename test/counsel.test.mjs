@@ -6,8 +6,9 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { validateJevResponse } from '../src/jev.mjs';
 import { buildDiffContextGraph, findReuseCandidates } from '../src/discover.mjs';
-import { budget, diff, discover, plan, routeDiffAnswers, routePlanAnswers } from '../src/counsel.mjs';
+import { budget, debate, diff, discover, getContract, plan, routeDiffAnswers, routePlanAnswers } from '../src/counsel.mjs';
 import { buildDiffQuestions, buildPlanQuestions } from '../src/questions.mjs';
+import { buildPlanDebatePrompt, buildVerifierPrompt, extractErrorSummary, resolveModelForBackend } from '../src/verifier.mjs';
 
 function makeTempRepo(t) {
   const dir = mkdtempSync(join(tmpdir(), 'counsel-test-'));
@@ -306,7 +307,413 @@ test('End-to-end cache, budget, selective verifier integration, and MCP JSON-RPC
   });
   assert.equal(proc.status, 0, proc.stderr);
   const replies = proc.stdout.trim().split('\n').map((l) => JSON.parse(l));
-  assert.equal(replies[1].result.tools.length, 4);
+  assert.equal(replies[1].result.tools.length, 5);
+  assert.ok(replies[1].result.tools.some((t) => t.name === 'counsel_debate'));
   const discOut = JSON.parse(replies[2].result.content[0].text);
   assert.ok(discOut.reuseCandidates.some((c) => c.path === 'export.py'));
+});
+
+test('Idea-phase plan debate negotiates across rounds, locks contract, and enforces max-rounds escalation', async (t) => {
+  const { dir, git } = makeTempRepo(t);
+  writeFileSync(join(dir, 'csv_writer.py'), 'def write_csv(file, headers, rows):\n    pass\n');
+  git('add', '.');
+  git('commit', '-qm', 'base');
+
+  const seenRounds = [];
+  const mockReviewer = async ({ round, proposal, rebuttal, priorRounds, reuseCandidates }) => {
+    seenRounds.push({ round, proposal, rebuttal, priorCount: priorRounds.length, reuseCount: reuseCandidates.length });
+    if (round === 1) {
+      return {
+        executed: true,
+        backend: 'codex',
+        model: 'codex-default',
+        latencyMs: 1200,
+        verdict: 'CHALLENGE',
+        summary: 'Plan reinvents csv_writer.write_csv.',
+        objections: [
+          {
+            id: 'obj-1',
+            severity: 'blocker',
+            category: 'reuse_existing',
+            file: 'csv_writer.py',
+            line: 1,
+            title: 'Reuse existing write_csv',
+            concern: 'csv_writer.write_csv already handles CSV formatting.',
+            suggestedAlternative: 'Call csv_writer.write_csv directly from export.py.',
+          },
+        ],
+        humanQuestion: '',
+      };
+    }
+    return {
+      executed: true,
+      backend: 'codex',
+      model: 'codex-default',
+      latencyMs: 900,
+      verdict: 'AGREED',
+      summary: 'Revised plan cleanly reuses csv_writer.write_csv.',
+      objections: [],
+      humanQuestion: '',
+    };
+  };
+
+  // Round 1 -> CHALLENGE -> action: revise
+  const r1 = await debate({
+    repo: dir,
+    task: 'feat-csv',
+    goal: 'Export table to CSV with headers',
+    proposal: 'Create a brand new CsvSerializer class in csv_engine.py',
+    skipJev: true,
+    runDebateReviewer: mockReviewer,
+  });
+  assert.equal(r1.action, 'revise');
+  assert.equal(r1.round, 1);
+  assert.equal(r1.remainingRounds, 2);
+  assert.equal(r1.objections.length, 1);
+  assert.equal(getContract({ repo: dir, task: 'feat-csv' }), null);
+
+  // Round 2 -> AGREED -> locks contract.json with original verbatim goal
+  const r2 = await debate({
+    repo: dir,
+    task: 'feat-csv',
+    proposal: 'Reuse csv_writer.write_csv directly in export.py',
+    rebuttal: 'obj-1: Accepted — switching to csv_writer.write_csv.',
+    skipJev: true,
+    runDebateReviewer: mockReviewer,
+  });
+  assert.equal(r2.action, 'agreed');
+  assert.equal(r2.round, 2);
+  assert.equal(seenRounds[1].priorCount, 1);
+
+  const contract = getContract({ repo: dir, task: 'feat-csv' });
+  assert.ok(contract);
+  assert.equal(contract.goal, 'Export table to CSV with headers');
+  assert.equal(contract.agreedPlan, 'Reuse csv_writer.write_csv directly in export.py');
+  assert.equal(contract.agreedBy, 'codex');
+
+  // Escalates to human when maxRounds reached with unresolved objection
+  let capReviewerCalls = 0;
+  const rCap = await debate({
+    repo: dir,
+    task: 'feat-cap',
+    goal: 'Choose sync vs async export',
+    proposal: 'Make it async',
+    maxRounds: 1,
+    skipJev: true,
+    runDebateReviewer: async () => {
+      capReviewerCalls += 1;
+      return {
+        executed: true,
+        backend: 'claude',
+        verdict: 'CHALLENGE',
+        summary: 'Still contested',
+        objections: [
+          {
+            id: 'obj-1',
+            severity: 'major',
+            category: 'wrong_goal',
+            file: '',
+            line: 0,
+            title: 'Sync requirement unclear',
+            concern: 'Unclear whether caller expects blocking return.',
+            suggestedAlternative: 'Confirm with requester.',
+          },
+        ],
+        humanQuestion: '',
+      };
+    },
+  });
+  assert.equal(rCap.action, 'escalate_human');
+  assert.equal(capReviewerCalls, 1);
+
+  // Calling debate again after escalation (even with higher maxRounds) MUST short-circuit without calling reviewer
+  const rCapAgain = await debate({
+    repo: dir,
+    task: 'feat-cap',
+    proposal: 'Try again',
+    maxRounds: 5,
+    skipJev: true,
+    runDebateReviewer: async () => {
+      capReviewerCalls += 1;
+      return { executed: true, backend: 'claude', verdict: 'AGREED', summary: 'Should not run', objections: [], humanQuestion: '' };
+    },
+  });
+  assert.equal(rCapAgain.action, 'escalate_human');
+  assert.equal(rCapAgain.alreadyFinalized, true);
+  assert.equal(capReviewerCalls, 1);
+
+  // Calling debate again after agreement MUST short-circuit without overwriting locked contract
+  const rAgreedAgain = await debate({
+    repo: dir,
+    task: 'feat-csv',
+    proposal: 'Completely different plan',
+    skipJev: true,
+    runDebateReviewer: async () => {
+      throw new Error('Reviewer must not run after debate is already agreed');
+    },
+  });
+  assert.equal(rAgreedAgain.action, 'agreed');
+  assert.equal(rAgreedAgain.alreadyFinalized, true);
+  assert.equal(getContract({ repo: dir, task: 'feat-csv' }).agreedPlan, 'Reuse csv_writer.write_csv directly in export.py');
+
+  // Pre-PR diff STILL runs Stage 3 verifier even if Jev call budget (maxCalls) is exhausted
+  writeFileSync(join(dir, 'csv_writer.py'), 'def write_csv(file, headers, rows):\n    return True\n');
+  let stage3RanOnBudgetCap = false;
+  const dBudget = await diff({
+    repo: dir,
+    task: 'feat-budget',
+    goal: 'Update write_csv',
+    prePr: true,
+    verifier: 'claude',
+    maxCalls: 0,
+    evaluate: async () => {
+      throw new Error('Jev must not be called when maxCalls=0');
+    },
+    runVerifier: async () => {
+      stage3RanOnBudgetCap = true;
+      return { executed: true, backend: 'claude', verdict: 'PASS', summary: 'Verified without Jev.', findings: [] };
+    },
+  });
+  assert.equal(stage3RanOnBudgetCap, true);
+  assert.equal(dBudget.action, 'proceed');
+
+  // Pre-PR diff STILL runs Stage 3 verifier even if Stage 2 Jev throws a transient error
+  let stage3RanOnJevError = false;
+  const dJevErr = await diff({
+    repo: dir,
+    task: 'feat-jev-err',
+    goal: 'Update write_csv',
+    prePr: true,
+    verifier: 'claude',
+    evaluate: async () => {
+      throw new Error('TypeSafe HTTP 503: upstream unavailable');
+    },
+    runVerifier: async () => {
+      stage3RanOnJevError = true;
+      return { executed: true, backend: 'claude', verdict: 'PASS', summary: 'Verified despite Jev 503.', findings: [] };
+    },
+  });
+  assert.equal(stage3RanOnJevError, true);
+  assert.equal(dJevErr.action, 'proceed');
+
+  // Resetting a debate clears the previously locked contract.json
+  const rReset = await debate({
+    repo: dir,
+    task: 'feat-csv',
+    goal: 'New goal after reset',
+    proposal: 'New rough plan',
+    reset: true,
+    skipJev: true,
+    runDebateReviewer: async () => ({
+      executed: true,
+      backend: 'codex',
+      verdict: 'CHALLENGE',
+      summary: 'Needs work',
+      objections: [
+        {
+          id: 'obj-r1',
+          severity: 'major',
+          category: 'flawed_design',
+          file: '',
+          line: 0,
+          title: 'Incomplete',
+          concern: 'Missing detail',
+          suggestedAlternative: 'Specify file edits',
+        },
+      ],
+      humanQuestion: '',
+    }),
+  });
+  assert.equal(rReset.action, 'revise');
+  assert.equal(getContract({ repo: dir, task: 'feat-csv' }), null);
+
+  // Verifier failure never fake-agrees
+  const rFail = await debate({
+    repo: dir,
+    task: 'feat-fail',
+    goal: 'Test failure handling',
+    proposal: 'Simple edit',
+    skipJev: true,
+    runDebateReviewer: async () => ({ executed: false, backend: 'gemini', error: 'missing auth' }),
+  });
+  assert.equal(rFail.action, 'verifier_unavailable');
+});
+
+test('Pre-PR fresh-context audit auto-loads locked contract, includes untracked files, tracks rebuttals, and surfaces verifier failures', async (t) => {
+  const { dir, git } = makeTempRepo(t);
+  writeFileSync(join(dir, 'csv_writer.py'), 'def write_csv(file, headers, rows):\n    pass\n');
+  git('add', '.');
+  git('commit', '-qm', 'base');
+
+  // Lock contract via debate
+  await debate({
+    repo: dir,
+    task: 'pr-csv',
+    goal: 'Export table to CSV with column headers offline',
+    proposal: 'Call csv_writer.write_csv in new export_helper.py',
+    decisions: [{ source: 'Owner', text: 'Must run 100% offline.' }],
+    skipJev: true,
+    runDebateReviewer: async () => ({
+      executed: true,
+      backend: 'claude',
+      verdict: 'AGREED',
+      summary: 'Looks great.',
+      objections: [],
+      humanQuestion: '',
+    }),
+  });
+
+  // Add a brand-new UNTRACKED file (must be included automatically in working mode!)
+  writeFileSync(join(dir, 'export_helper.py'), 'def run_export(table, f):\n    return None\n');
+
+  const verifierCalls = [];
+  const d1 = await diff({
+    repo: dir,
+    task: 'pr-csv',
+    prePr: true,
+    verifier: 'claude',
+    evaluate: async () => ({
+      model: 'jev-fixture',
+      inputTokens: 250,
+      outputTokens: 0,
+      costUsd: 0.00001,
+      latencyMs: 50,
+      answers: mockDiffAnswers(),
+    }),
+    runVerifier: async (args) => {
+      verifierCalls.push(args);
+      return {
+        executed: true,
+        backend: 'claude',
+        verdict: 'CHANGES_NEEDED',
+        summary: 'export_helper.py returns None instead of calling csv_writer.write_csv.',
+        findings: [
+          {
+            severity: 'blocker',
+            category: 'intent',
+            file: 'export_helper.py',
+            line: 1,
+            title: 'Does not implement CSV export',
+            trigger: 'Calling run_export(table, f)',
+            wrongOutcome: 'Nothing written to file',
+            minimalFix: 'Call write_csv(f, table.columns, table.rows)',
+          },
+        ],
+      };
+    },
+  });
+
+  assert.equal(d1.action, 'revise');
+  assert.equal(d1.contractUsed, true);
+  assert.equal(d1.contextSummary.sourceFiles.includes('export_helper.py'), true);
+  assert.equal(verifierCalls[0].originalGoal, 'Export table to CSV with column headers offline');
+  assert.equal(verifierCalls[0].planText, 'Call csv_writer.write_csv in new export_helper.py');
+  assert.equal(verifierCalls[0].prePr, true);
+
+  // Fix file and re-run Pre-PR audit -> receives priorRounds and PASSes -> action: proceed
+  writeFileSync(
+    join(dir, 'export_helper.py'),
+    'from csv_writer import write_csv\ndef run_export(table, f):\n    write_csv(f, table.columns, table.rows)\n',
+  );
+  const d2 = await diff({
+    repo: dir,
+    task: 'pr-csv',
+    prePr: true,
+    verifier: 'claude',
+    rebuttal: 'Implemented write_csv call in export_helper.py.',
+    skipCache: true,
+    evaluate: async () => ({
+      model: 'jev-fixture',
+      inputTokens: 260,
+      outputTokens: 0,
+      costUsd: 0.000011,
+      latencyMs: 45,
+      answers: mockDiffAnswers(),
+    }),
+    runVerifier: async (args) => {
+      verifierCalls.push(args);
+      return { executed: true, backend: 'claude', verdict: 'PASS', summary: 'Matches goal and plan.', findings: [] };
+    },
+  });
+  assert.equal(d2.action, 'proceed');
+  assert.equal(verifierCalls[1].priorRounds.length, 1);
+  assert.match(d2.receiptMarkdown, /Pre-PR Fresh-Context Audit/);
+  assert.match(d2.receiptMarkdown, /Locked Contract/);
+
+  // Stage 3 failure MUST return verify_failed and surface error in receipt (never "not needed")
+  const dErr = await diff({
+    repo: dir,
+    task: 'pr-csv',
+    prePr: true,
+    verifier: 'auto',
+    skipCache: true,
+    evaluate: async () => ({
+      model: 'jev-fixture',
+      inputTokens: 260,
+      outputTokens: 0,
+      costUsd: 0.000011,
+      latencyMs: 45,
+      answers: mockDiffAnswers(),
+    }),
+    runVerifier: async () => ({
+      executed: false,
+      backend: 'gemini',
+      error: 'claude: usage_limit_reached | gemini: Please set an Auth method',
+    }),
+  });
+  assert.equal(dErr.action, 'verify_failed');
+  assert.match(dErr.receiptMarkdown, /FAILED/);
+  assert.match(dErr.receiptMarkdown, /usage_limit_reached/);
+  assert.doesNotMatch(dErr.receiptMarkdown, /Stage 3 Verifier: not needed/);
+});
+
+test('extractErrorSummary, resolveModelForBackend, and prompt builders handle edge cases cleanly', () => {
+  const claudeErr = {
+    stdout: JSON.stringify({ is_error: true, api_error: 'usage_limit_reached', result: 'Weekly limit reached' }),
+    stderr: '',
+    message: 'claude exited with code 1',
+  };
+  assert.match(extractErrorSummary(claudeErr), /usage_limit_reached.*Weekly limit reached/);
+
+  const codexErr = {
+    stdout: '',
+    stderr: 'OpenAI Codex v0.172.0\nworkdir: /tmp\n--------\nERROR: You hit your usage limit.',
+    message: 'codex exited with code 1',
+  };
+  assert.match(extractErrorSummary(codexErr), /hit your usage limit/);
+
+  // Model isolation across fallback backends
+  const prev = process.env.COUNSEL_VERIFIER_MODEL;
+  process.env.COUNSEL_VERIFIER_MODEL = 'gpt-5.6-luna';
+  try {
+    assert.equal(resolveModelForBackend('openai', { requested: 'auto' }), 'gpt-5.6-luna');
+    assert.equal(resolveModelForBackend('claude', { requested: 'auto' }), null);
+    assert.equal(resolveModelForBackend('codex', { requested: 'auto' }), null);
+    assert.equal(resolveModelForBackend('claude', { requested: 'claude', explicitModel: 'claude-sonnet-5-5' }), 'claude-sonnet-5-5');
+  } finally {
+    if (prev === undefined) delete process.env.COUNSEL_VERIFIER_MODEL;
+    else process.env.COUNSEL_VERIFIER_MODEL = prev;
+  }
+
+  const prompt = buildVerifierPrompt({
+    goal: 'Short summary',
+    originalGoal: 'Exact verbatim user goal',
+    planText: 'Exact agreed plan',
+    diff: '+x = 1',
+    prePr: true,
+  });
+  assert.match(prompt, /Exact verbatim user goal/);
+  assert.match(prompt, /Exact agreed plan/);
+  assert.match(prompt, /Was it done the right way/);
+
+  const debatePrompt = buildPlanDebatePrompt({
+    goal: 'Export CSV offline',
+    proposal: 'Reuse csv_writer',
+    round: 2,
+    maxRounds: 3,
+    priorRounds: [{ round: 1, verdict: 'CHALLENGE', proposal: 'Build new class', objections: [] }],
+    rebuttal: 'Switched to csv_writer',
+  });
+  assert.match(debatePrompt, /Round 2\/3/);
+  assert.match(debatePrompt, /Debate History/);
 });
