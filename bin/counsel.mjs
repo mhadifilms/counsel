@@ -19,15 +19,18 @@ import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { budget, debate, diff, discover, plan } from '../src/counsel.mjs';
+import { evaluatePreToolUse, installHooks } from '../src/hook.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const PKG_ROOT = resolve(__dirname, '..');
 
 function usage() {
-  console.log(`counsel v1.1.0 — Model-agnostic Idea-Phase Plan Debate & Pre-PR Fresh-Context Counsel
+  console.log(`counsel v1.2.0 — Model-agnostic Idea-Phase Plan Debate, Enforced Pre-Push Hook & Pre-PR Fresh-Context Counsel
 
 Usage:
   counsel init
+  counsel install-hooks                     Install PreToolUse push/PR gate + global rules for Codex, Claude & Antigravity
+  counsel hook [--client codex|claude|antigravity]  PreToolUse hook handler (reads JSON on stdin)
   counsel discover "<idea or capability>" [--repo .] [--files a,b]
   counsel plan --goal "..." --proposal "..." [--decision "src: text"] [--brief path.json] [--files a,b] [--interactive] [--task id]
   counsel debate --goal "..." --proposal "..." [--rebuttal "..."] [--decision "src: text"] [--brief path.json]
@@ -198,7 +201,7 @@ async function runMcpServer({ defaultRepo, defaultVerifier }) {
         reply.result = {
           protocolVersion: msg.params?.protocolVersion || '2025-03-26',
           capabilities: { tools: {} },
-          serverInfo: { name: 'counsel', version: '1.1.0' },
+          serverInfo: { name: 'counsel', version: '1.2.0' },
         };
       } else if (msg.method === 'ping') {
         reply.result = {};
@@ -300,7 +303,38 @@ ln -sf "${skillPath}" ~/.agents/skills/counsel/SKILL.md
 ln -sfn ../../.agents/skills/counsel ~/.claude/skills/counsel
 ln -sfn ../../.agents/skills/counsel ~/.codex/skills/counsel
 ln -sfn ../../../.agents/skills/counsel ~/.gemini/config/skills/counsel
+# 3. Install PreToolUse enforcement hooks + global agent rules (Codex, Claude, Antigravity):
+counsel install-hooks
 `);
+    return;
+  }
+
+  if (cmd === 'install-hooks') {
+    const binPath = resolve(PKG_ROOT, 'bin', 'counsel.mjs');
+    const res = installHooks({ binPath });
+    console.log(JSON.stringify(res, null, 2));
+    return;
+  }
+
+  if (cmd === 'hook') {
+    const { values } = parseArgs({
+      args: rest,
+      options: { client: { type: 'string' } },
+    });
+    const chunks = [];
+    for await (const chunk of process.stdin) chunks.push(chunk);
+    const raw = Buffer.concat(chunks).toString('utf8').trim();
+    if (!raw) return;
+    let event;
+    try {
+      event = JSON.parse(raw);
+    } catch {
+      return;
+    }
+    const response = evaluatePreToolUse(event, { client: values.client || null });
+    if (response) {
+      process.stdout.write(`${JSON.stringify(response)}\n`);
+    }
     return;
   }
 

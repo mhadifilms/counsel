@@ -1,12 +1,13 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { validateJevResponse } from '../src/jev.mjs';
 import { buildDiffContextGraph, findReuseCandidates } from '../src/discover.mjs';
-import { budget, debate, diff, discover, getContract, plan, routeDiffAnswers, routePlanAnswers } from '../src/counsel.mjs';
+import { budget, debate, diff, discover, getContract, plan, readApprovedHead, routeDiffAnswers, routePlanAnswers } from '../src/counsel.mjs';
+import { analyzeShellCommand, evaluatePreToolUse, installHooks } from '../src/hook.mjs';
 import { buildDiffQuestions, buildPlanQuestions } from '../src/questions.mjs';
 import { buildPlanDebatePrompt, buildVerifierPrompt, extractErrorSummary, resolveModelForBackend } from '../src/verifier.mjs';
 
@@ -716,4 +717,186 @@ test('extractErrorSummary, resolveModelForBackend, and prompt builders handle ed
   });
   assert.match(debatePrompt, /Round 2\/3/);
   assert.match(debatePrompt, /Debate History/);
+});
+
+test('PreToolUse hook gates git push, gh pr create, and pull_request_create until HEAD passes Counsel review', async (t) => {
+  // 1. Shell command analyzer edge cases
+  assert.equal(analyzeShellCommand('git commit -m "mentions git push inside quotes"'), null);
+  assert.equal(analyzeShellCommand('git push --dry-run origin main'), null);
+  assert.equal(analyzeShellCommand('git push origin --delete old-branch'), null);
+  assert.equal(analyzeShellCommand('git push --tags'), null);
+  assert.deepEqual(analyzeShellCommand('COUNSEL_SKIP=1 git push origin feat'), { bypassed: true });
+
+  const chained = analyzeShellCommand('git add . && git commit -m "wip" && git push origin feat', '/tmp');
+  assert.equal(chained.action, 'git push');
+  assert.equal(chained.chainedWithCommit, true);
+
+  const cdPush = analyzeShellCommand('cd subrepo && git push', '/tmp');
+  assert.equal(cdPush.targetDir, resolve('/tmp/subrepo'));
+  assert.equal(cdPush.chainedWithCommit, false);
+
+  // Subshell, bash -lc, env/command wrappers, and --tags with branch refspec must all be caught
+  assert.equal(analyzeShellCommand('(cd subrepo && git push origin feat)', '/tmp')?.action, 'git push');
+  assert.equal(analyzeShellCommand("bash -lc 'git push origin feat'", '/tmp')?.action, 'git push');
+  assert.equal(analyzeShellCommand('env GIT_TRACE=1 command git push origin feat', '/tmp')?.action, 'git push');
+  assert.equal(analyzeShellCommand('git push origin feat --tags', '/tmp')?.action, 'git push');
+  assert.equal(analyzeShellCommand('git push --force-with-lease --tags origin feat', '/tmp')?.action, 'git push');
+
+  // 2. End-to-end hook enforcement with real git branch + auto-base prePr diff
+  const { dir, git } = makeTempRepo(t);
+  writeFileSync(join(dir, 'app.py'), 'def main():\n    return 1\n');
+  git('add', '.');
+  git('commit', '-qm', 'init');
+  git('branch', '-M', 'main');
+  git('checkout', '-qb', 'feat-hook-test');
+  writeFileSync(join(dir, 'app.py'), 'def main():\n    return 2\n');
+  git('add', '.');
+  git('commit', '-qm', 'change return value');
+
+  // Unreviewed HEAD -> Claude/Codex git push DENIED
+  const denyCodex = evaluatePreToolUse(
+    { tool_name: 'exec_command', tool_input: { cmd: 'git push -u origin feat-hook-test' }, cwd: dir },
+    { client: 'codex' },
+  );
+  assert.equal(denyCodex.hookSpecificOutput.permissionDecision, 'deny');
+  assert.match(denyCodex.hookSpecificOutput.permissionDecisionReason, /counsel_diff/);
+
+  // Unreviewed HEAD -> Antigravity run_command gh pr create DENIED
+  const denyAgy = evaluatePreToolUse({
+    toolCall: { name: 'run_command', args: { CommandLine: 'gh pr create --fill' } },
+    cwd: dir,
+  });
+  assert.equal(denyAgy.decision, 'deny');
+  assert.match(denyAgy.reason, /Counsel Pre-Push Gate/);
+
+  // Unreviewed HEAD -> Antigravity single-underscore MCP tool_call & pull_request_create DENIED
+  const denyAgyMcp = evaluatePreToolUse({
+    toolCall: { name: 'mcp_t3-code_tool_call', args: { name: 'pull_request_create', arguments: { title: 'feat' } } },
+    cwd: dir,
+  });
+  assert.equal(denyAgyMcp.decision, 'deny');
+  const denyAgyDirectPr = evaluatePreToolUse({
+    toolCall: { name: 'mcp_t3-code_pull_request_create', args: { title: 'feat' } },
+    cwd: dir,
+  });
+  assert.equal(denyAgyDirectPr.decision, 'deny');
+
+  // Unreviewed HEAD -> T3 tool_call pull_request_create DENIED
+  const denyPrTool = evaluatePreToolUse({
+    tool_name: 'mcp__t3-code__tool_call',
+    tool_input: { name: 'pull_request_create', arguments: { title: 'feat' } },
+    cwd: dir,
+  });
+  assert.equal(denyPrTool.hookSpecificOutput.permissionDecision, 'deny');
+
+  // Chained git commit && git push DENIED even with a fake/unrelated state
+  const denyChained = evaluatePreToolUse({
+    tool_name: 'Bash',
+    tool_input: { command: 'git commit --allow-empty -m "x" && git push' },
+    cwd: dir,
+  });
+  assert.equal(denyChained.hookSpecificOutput.permissionDecision, 'deny');
+  assert.match(denyChained.hookSpecificOutput.permissionDecisionReason, /chained commit/);
+
+  // Run counsel diff with prePr:true (clean working tree auto-falls back to base='main'!)
+  const dPass = await diff({
+    repo: dir,
+    task: 'feat-hook-test',
+    goal: 'Return 2 from main',
+    prePr: true,
+    verifier: 'claude',
+    evaluate: async () => ({
+      model: 'jev-fixture',
+      inputTokens: 150,
+      outputTokens: 0,
+      costUsd: 0.000006,
+      latencyMs: 30,
+      answers: mockDiffAnswers(),
+    }),
+    runVerifier: async () => ({
+      executed: true,
+      backend: 'claude',
+      verdict: 'PASS',
+      summary: 'Clean.',
+      findings: [],
+    }),
+  });
+  assert.equal(dPass.action, 'proceed');
+  assert.equal(dPass.diffLabel, 'main...HEAD');
+
+  const stamp = readApprovedHead(dir);
+  assert.equal(stamp.headSha, git('rev-parse', 'HEAD').trim());
+
+  // Now git push, gh pr create, and pull_request_create ALL PASS!
+  assert.equal(
+    evaluatePreToolUse({ tool_name: 'exec_command', tool_input: { cmd: 'git push' }, cwd: dir }, { client: 'codex' }),
+    null,
+  );
+  assert.deepEqual(
+    evaluatePreToolUse({ toolCall: { name: 'run_command', args: { CommandLine: 'gh pr create --fill' } }, cwd: dir }),
+    { decision: 'allow' },
+  );
+  assert.equal(
+    evaluatePreToolUse({
+      tool_name: 'mcp__t3-code__tool_call',
+      tool_input: { name: 'pull_request_create', arguments: {} },
+      cwd: dir,
+    }),
+    null,
+  );
+
+  // New commit invalidates the old HEAD stamp -> push is DENIED again
+  writeFileSync(join(dir, 'app.py'), 'def main():\n    return 3\n');
+  git('add', '.');
+  git('commit', '-qm', 'unreviewed follow-up');
+  const denyAfterEdit = evaluatePreToolUse(
+    { tool_name: 'Bash', tool_input: { command: 'git push' }, cwd: dir },
+    { client: 'claude' },
+  );
+  assert.equal(denyAfterEdit.hookSpecificOutput.permissionDecision, 'deny');
+});
+
+test('installHooks idempotently wires Codex, Claude (multi-account), and Antigravity without clobbering existing hooks', (t) => {
+  const fakeHome = mkdtempSync(join(tmpdir(), 'counsel-home-'));
+  t.after(() => rmSync(fakeHome, { recursive: true, force: true }));
+
+  mkdirSync(join(fakeHome, '.codex'), { recursive: true });
+  mkdirSync(join(fakeHome, '.claude'), { recursive: true });
+  mkdirSync(join(fakeHome, '.claude-t3', 'new-account'), { recursive: true });
+  mkdirSync(join(fakeHome, '.gemini', 'config'), { recursive: true });
+  const agyInstDir = join(fakeHome, '.t3', 'userdata', 'providers', 'antigravity', 'inst1', 'config');
+  mkdirSync(agyInstDir, { recursive: true });
+  // Pre-existing regular hooks.json in per-instance Antigravity config MUST be merged, not deleted!
+  writeFileSync(
+    join(agyInstDir, 'hooks.json'),
+    JSON.stringify({ 'custom-user-hook': { enabled: true, PreToolUse: [] } }),
+  );
+
+  // Seed existing user hook in Codex
+  writeFileSync(
+    join(fakeHome, '.codex', 'hooks.json'),
+    JSON.stringify({ hooks: { PreToolUse: [{ matcher: 'slack', hooks: [{ type: 'command', command: 'python3 slack.py' }] }] } }),
+  );
+  writeFileSync(join(fakeHome, '.codex', 'AGENTS.md'), '# Existing rule\n');
+
+  const bin = resolve('bin/counsel.mjs');
+  const r1 = installHooks({ binPath: bin, homeDir: fakeHome });
+  const r2 = installHooks({ binPath: bin, homeDir: fakeHome }); // idempotent repeat
+
+  assert.equal(r1.hooks.length, 5); // codex, claude, claude-t3/new-account, gemini/config, inst1/config (merged in-place)
+  assert.equal(r2.hooks.length, 5);
+
+  const codexHooks = JSON.parse(readFileSync(join(fakeHome, '.codex', 'hooks.json'), 'utf8'));
+  assert.equal(codexHooks.hooks.PreToolUse.length, 2, 'Must preserve existing slack hook and not duplicate counsel hook');
+  assert.equal(codexHooks.hooks.PreToolUse[0].matcher, 'slack');
+
+  const agentsMd = readFileSync(join(fakeHome, '.codex', 'AGENTS.md'), 'utf8');
+  assert.match(agentsMd, /# Existing rule/);
+  assert.equal((agentsMd.match(/<!-- counsel:start -->/g) || []).length, 1, 'Rule block must not duplicate');
+
+  const agyHooks = JSON.parse(
+    readFileSync(join(fakeHome, '.t3', 'userdata', 'providers', 'antigravity', 'inst1', 'config', 'hooks.json'), 'utf8'),
+  );
+  assert.equal(agyHooks['counsel-pre-push'].enabled, true);
+  assert.equal(agyHooks['custom-user-hook'].enabled, true, 'Must preserve existing per-instance Antigravity hooks');
 });

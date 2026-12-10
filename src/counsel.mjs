@@ -39,6 +39,7 @@ import {
   discoverRepoDocs,
   findReuseCandidates,
   git,
+  resolveDefaultBaseRef,
 } from './discover.mjs';
 import { buildDiffQuestions, buildPlanQuestions, QUESTION_VERSION } from './questions.mjs';
 import { runPlanDebateReviewer, runScopedVerifier } from './verifier.mjs';
@@ -156,6 +157,80 @@ function saveContract(dir, contract) {
   const path = join(dir, 'contract.json');
   writeAtomic(path, { version: 1, ...contract, updatedAt: new Date().toISOString() });
   return path;
+}
+
+export function readApprovedHead(repo = '.') {
+  const root = resolveGitRepoRoot(repo);
+  const gitDir = git(root, ['rev-parse', '--absolute-git-dir']).trim();
+  return readOptionalJson(join(gitDir, 'counsel', 'approved-head.json'));
+}
+
+function resolveReviewedBaseSha(repoRoot, { base = null, range = null } = {}) {
+  if (base) {
+    return git(repoRoot, ['merge-base', base, 'HEAD'], { allowFail: true }).trim() || null;
+  }
+  if (range && /\.\.\.?HEAD$/i.test(range)) {
+    const left = range.replace(/\.\.\.?HEAD$/i, '').trim() || 'HEAD';
+    return git(repoRoot, ['merge-base', left, 'HEAD'], { allowFail: true }).trim() || null;
+  }
+  return null;
+}
+
+function isBranchRef(repoRoot, ref) {
+  if (!ref || typeof ref !== 'string') return false;
+  const trimmed = ref.trim();
+  if (!trimmed) return false;
+  const full = git(repoRoot, ['rev-parse', '--symbolic-full-name', '--verify', '--quiet', trimmed], {
+    allowFail: true,
+  }).trim();
+  return full.startsWith('refs/heads/') || full.startsWith('refs/remotes/');
+}
+
+function baseCoversExpected(repoRoot, reviewedBaseSha, { base = null } = {}) {
+  if (!reviewedBaseSha) return { covered: false, reviewedBaseIsBranch: false };
+  const branch = git(repoRoot, ['rev-parse', '--abbrev-ref', 'HEAD'], { allowFail: true }).trim();
+  const defaultBase = resolveDefaultBaseRef(repoRoot);
+  const upstreamSha = git(repoRoot, ['rev-parse', '--verify', '--quiet', '@{u}'], { allowFail: true }).trim();
+  const expectedRef =
+    defaultBase && branch !== defaultBase.replace(/^origin\//, '')
+      ? defaultBase
+      : upstreamSha
+        ? '@{u}'
+        : defaultBase;
+  const reviewedBaseIsBranch = isBranchRef(repoRoot, base);
+  if (!expectedRef) {
+    // No resolvable default branch or upstream: allow stamping only when caller supplied an
+    // actual local/remote branch ref (e.g. "develop" / "origin/develop") OR reviewedBaseSha is the repo root commit.
+    if (reviewedBaseIsBranch) return { covered: true, reviewedBaseIsBranch: true };
+    const parent = git(repoRoot, ['rev-parse', '--verify', '--quiet', `${reviewedBaseSha}~1`], {
+      allowFail: true,
+    }).trim();
+    return { covered: !parent, reviewedBaseIsBranch: false };
+  }
+  const expectedBaseSha = git(repoRoot, ['merge-base', expectedRef, 'HEAD'], { allowFail: true }).trim();
+  if (!expectedBaseSha) return { covered: true, reviewedBaseIsBranch };
+  if (reviewedBaseSha === expectedBaseSha) return { covered: true, reviewedBaseIsBranch };
+  const ahead = git(repoRoot, ['rev-list', '--count', `${expectedBaseSha}..${reviewedBaseSha}`], {
+    allowFail: true,
+  }).trim();
+  return { covered: ahead === '0', reviewedBaseIsBranch };
+}
+
+function stampApprovedHead(repoRoot, info) {
+  const headSha = git(repoRoot, ['rev-parse', '--verify', 'HEAD'], { allowFail: true }).trim();
+  if (!headSha) return null;
+  const treeSha = git(repoRoot, ['rev-parse', '--verify', 'HEAD^{tree}'], { allowFail: true }).trim();
+  const gitDir = git(repoRoot, ['rev-parse', '--absolute-git-dir']).trim();
+  const stampPath = join(gitDir, 'counsel', 'approved-head.json');
+  const stamp = {
+    version: 1,
+    headSha,
+    treeSha,
+    ...info,
+    timestamp: new Date().toISOString(),
+  };
+  writeAtomic(stampPath, stamp);
+  return stamp;
 }
 
 /**
@@ -918,16 +993,64 @@ export async function diff({
   evaluate = callJev,
   runVerifier = runScopedVerifier,
 }) {
+  let effectiveBase = base;
+  let effectiveRange = range;
   const effectiveIncludeUntracked =
-    includeUntracked !== undefined ? Boolean(includeUntracked) : !base && !range && mode === 'working';
+    includeUntracked !== undefined ? Boolean(includeUntracked) : !effectiveBase && !effectiveRange && mode === 'working';
 
-  const collected = collectGitDiff(repo, {
+  let collected = collectGitDiff(repo, {
     mode,
-    base,
-    range,
+    base: effectiveBase,
+    range: effectiveRange,
     includeUntracked: effectiveIncludeUntracked,
   });
   const root = collected.repoRoot;
+
+  // When running prePr audit on a clean working tree (agent already committed),
+  // automatically audit the full branch diff against the default base (or upstream @{u})
+  // instead of returning a confusing "empty" result. Never stamp HEAD from an incomplete
+  // single-commit HEAD~1..HEAD fallback when earlier unreviewed commits exist.
+  let canStampHead = Boolean(effectiveBase) || Boolean(effectiveRange && /\.\.\.?HEAD$/i.test(effectiveRange));
+
+  if (!collected.diffText.trim() && prePr && !effectiveBase && !effectiveRange && mode === 'working') {
+    const defaultBase = resolveDefaultBaseRef(root);
+    const upstreamRef = git(root, ['rev-parse', '--verify', '--quiet', '@{u}'], { allowFail: true }).trim()
+      ? '@{u}'
+      : null;
+
+    for (const candidateBase of [defaultBase, upstreamRef].filter(Boolean)) {
+      const branchCollected = collectGitDiff(root, { base: candidateBase, includeUntracked: false });
+      if (branchCollected.diffText.trim()) {
+        collected = branchCollected;
+        effectiveBase = candidateBase;
+        canStampHead = true;
+        break;
+      }
+    }
+
+    if (!collected.diffText.trim()) {
+      const parentSha = git(root, ['rev-parse', '--verify', '--quiet', 'HEAD~1'], { allowFail: true }).trim();
+      const grandParentSha = git(root, ['rev-parse', '--verify', '--quiet', 'HEAD~2'], { allowFail: true }).trim();
+      if (parentSha && !grandParentSha) {
+        // Only safe to stamp HEAD~1..HEAD automatically when the repo has exactly 2 commits total
+        const lastCommitCollected = collectGitDiff(root, { range: 'HEAD~1..HEAD', includeUntracked: false });
+        if (lastCommitCollected.diffText.trim()) {
+          collected = lastCommitCollected;
+          effectiveRange = 'HEAD~1..HEAD';
+          canStampHead = true;
+        }
+      }
+    }
+  }
+
+  const reviewedBaseSha = canStampHead
+    ? resolveReviewedBaseSha(root, { base: effectiveBase, range: effectiveRange })
+    : null;
+  const coverage = canStampHead
+    ? baseCoversExpected(root, reviewedBaseSha, { base: effectiveBase })
+    : { covered: false, reviewedBaseIsBranch: false };
+  const reviewedCommittedHead = Boolean(canStampHead && reviewedBaseSha && coverage.covered);
+
   if (!collected.diffText.trim()) {
     return {
       stage: 'diff',
@@ -958,6 +1081,18 @@ export async function diff({
   });
 
   if (!contextGraph.cleanDiff.trim()) {
+    if (prePr && reviewedCommittedHead) {
+      stampApprovedHead(root, {
+        task,
+        action: 'proceed',
+        prePr: true,
+        verified: false,
+        backend: 'noise-only',
+        reviewedBaseSha,
+        reviewedBaseIsBranch: coverage.reviewedBaseIsBranch,
+        diffLabel: collected.label,
+      });
+    }
     return {
       stage: 'diff',
       action: 'proceed',
@@ -1174,6 +1309,20 @@ export async function diff({
       timestamp: result.timestamp,
     })}\n`,
   );
+
+  if (finalAction === 'proceed' && reviewedCommittedHead && prePr && verification?.executed && verification.verdict === 'PASS') {
+    stampApprovedHead(root, {
+      task,
+      action: finalAction,
+      prePr: true,
+      verified: true,
+      backend: verification.backend,
+      reviewedBaseSha,
+      reviewedBaseIsBranch: coverage.reviewedBaseIsBranch,
+      fingerprint,
+      diffLabel: collected.label,
+    });
+  }
 
   result.receiptMarkdown = formatMarkdownReceipt(result);
   return result;

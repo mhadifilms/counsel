@@ -576,6 +576,24 @@ export function discoverRepoDocs(repoRoot, files = [], ref = null, { maxRootChar
   return docs;
 }
 
+export function resolveDefaultBaseRef(repoRoot) {
+  const originHead = git(repoRoot, ['symbolic-ref', '--quiet', '--short', 'refs/remotes/origin/HEAD'], {
+    allowFail: true,
+  }).trim();
+  const candidates = [originHead, 'origin/main', 'origin/master', 'main', 'master'].filter(Boolean);
+  for (const ref of candidates) {
+    const sha = git(repoRoot, ['rev-parse', '--verify', '--quiet', '--end-of-options', `${ref}^{commit}`], {
+      allowFail: true,
+    }).trim();
+    if (sha) return ref;
+  }
+  return null;
+}
+
+export function isNoisePath(relPath) {
+  return GENERATED_OR_NOISE_RE.test(relPath);
+}
+
 export function collectGitDiff(repoRoot, { mode = 'working', base = null, range = null, includeUntracked = false } = {}) {
   const root = git(repoRoot, ['rev-parse', '--show-toplevel']).trim();
   let label = '';

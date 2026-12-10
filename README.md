@@ -56,8 +56,9 @@ git clone https://github.com/mhadifilms/counsel.git
 cd counsel
 npm link   # installs `counsel` globally (zero npm install needed!)
 
-# Print MCP config + skill install commands
+# Print MCP config + skill install commands, then install PreToolUse enforcement hooks
 counsel init
+counsel install-hooks
 ```
 
 ### CLI Examples (Run from ANY Git Repository)
