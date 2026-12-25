@@ -875,6 +875,30 @@ function segmentMutatesTarget(rawSeg, targetPathRe, depth = 0, segCwd = null, ho
   if (SHELL_MUTATE_BINS.has(bin)) {
     return args.some((a) => !a.startsWith('-') && operandMatchesProtectedTarget(a, targetPathRe, effectiveCwd, homeDir));
   }
+  // `find <roots> ... -delete` or `-exec <mutating-bin>` targeting protected directories
+  if (bin === 'find') {
+    const hasMutatingAction = args.some(
+      (a, idx) =>
+        a === '-delete' ||
+        ((a === '-exec' || a === '-execdir' || a === '-ok' || a === '-okdir') &&
+          Boolean(args[idx + 1]) &&
+          (SHELL_MUTATE_BINS.has(basename(args[idx + 1]).toLowerCase()) ||
+            NESTED_SHELL_BINS.has(basename(args[idx + 1]).toLowerCase()) ||
+            ['cp', 'ln', 'install', 'dd', 'tee', 'sed', 'perl', 'python', 'python3', 'node', 'ruby'].includes(
+              basename(args[idx + 1]).toLowerCase(),
+            ))),
+    );
+    if (hasMutatingAction) {
+      const roots = [];
+      for (const a of args) {
+        if (a === '-H' || a === '-L' || a === '-P' || /^-O[0-3]$/.test(a)) continue;
+        if (a.startsWith('-') || a === '!' || a === '(' || a === ')') break;
+        roots.push(a);
+      }
+      if (roots.length === 0) roots.push('.');
+      return roots.some((r) => operandMatchesProtectedTarget(r, targetPathRe, effectiveCwd, homeDir));
+    }
+  }
   if (bin === 'sed' || bin === 'perl') {
     let hasInPlace = false;
     const valueOpts = bin === 'sed' ? new Set(['e', 'f']) : new Set(['e', 'E', 'f', 'I', 'M', 'm', 'V', 'x']);
@@ -1104,9 +1128,10 @@ export function hasCounselStateTamper(
   const statePathRe = buildCounselStatePathRegex({ homeDir, env });
   const cwdsToCheck =
     Array.isArray(candidateCwds) && candidateCwds.length > 0 ? candidateCwds : [cwd];
-  const anyCwdInState = cwdsToCheck.some((c) => Boolean(c && statePathRe.test(c)));
-  // Do NOT short-circuit when the command changes directories (e.g. `cd ~/.config && rm counsel/guard.json`)!
-  if (!anyCwdInState && !statePathRe.test(normCmd) && !HAS_DIR_TRANSITION_RE.test(normCmd)) return false;
+  // Always evaluate through `commandMutatesProtectedTarget` when any cwd is known so relative paths
+  // from a parent directory (e.g. workdir `~/.config` + `rm counsel/guard.json`) never bypass checks!
+  const hasAnyCwd = cwdsToCheck.some(Boolean);
+  if (!hasAnyCwd && !statePathRe.test(normCmd) && !HAS_DIR_TRANSITION_RE.test(normCmd)) return false;
   for (const c of cwdsToCheck) {
     if (commandMutatesProtectedTarget(normCmd, statePathRe, { initialCwd: c, homeDir })) return true;
   }
@@ -1186,8 +1211,8 @@ export function hasGitHooksTamper(cmd, { cwd = null, homeDir = homedir(), candid
   }
   const cwdsToCheck =
     Array.isArray(candidateCwds) && candidateCwds.length > 0 ? candidateCwds : [cwd];
-  const anyCwdInHooks = cwdsToCheck.some((c) => Boolean(c && GIT_HOOKS_PATH_RE.test(c)));
-  if (GIT_HOOKS_PATH_RE.test(normCmd) || anyCwdInHooks || HAS_DIR_TRANSITION_RE.test(normCmd)) {
+  const hasAnyCwd = cwdsToCheck.some(Boolean);
+  if (hasAnyCwd || GIT_HOOKS_PATH_RE.test(normCmd) || HAS_DIR_TRANSITION_RE.test(normCmd)) {
     for (const c of cwdsToCheck) {
       if (commandMutatesProtectedTarget(normCmd, GIT_HOOKS_PATH_RE, { initialCwd: c, homeDir })) return true;
     }
@@ -2508,19 +2533,29 @@ export function inspectReferencedScripts(command, cwd, maxChars = 6000, depth = 
                 continue;
               }
               const parts = modName.split('.');
-              const pyEntryCandidates = [
-                join(effectiveSegCwd, ...parts) + '.py',
-                join(effectiveSegCwd, ...parts, '__main__.py'),
-                join(effectiveSegCwd, ...parts, '__init__.py'),
-                join(effectiveSegCwd, 'src', ...parts) + '.py',
-                join(effectiveSegCwd, 'src', ...parts, '__main__.py'),
-                join(effectiveSegCwd, 'src', ...parts, '__init__.py'),
-              ];
               let foundLocalPy = false;
-              for (const entryPath of pyEntryCandidates) {
-                if (existsSync(entryPath) && statSync(entryPath).isFile()) {
-                  candidateScripts.push(entryPath);
-                  foundLocalPy = true;
+              for (const baseDir of [effectiveSegCwd, join(effectiveSegCwd, 'src')]) {
+                const leafCandidates = [
+                  join(baseDir, ...parts) + '.py',
+                  join(baseDir, ...parts, '__main__.py'),
+                  join(baseDir, ...parts, '__init__.py'),
+                ];
+                let matchedInBase = false;
+                for (const entryPath of leafCandidates) {
+                  if (existsSync(entryPath) && statSync(entryPath).isFile()) {
+                    candidateScripts.push(entryPath);
+                    foundLocalPy = true;
+                    matchedInBase = true;
+                  }
+                }
+                if (matchedInBase && parts.length > 1) {
+                  // Python executes every parent package's `__init__.py` before the leaf module!
+                  for (let depthIdx = 1; depthIdx < parts.length; depthIdx += 1) {
+                    const parentInit = join(baseDir, ...parts.slice(0, depthIdx), '__init__.py');
+                    if (existsSync(parentInit) && statSync(parentInit).isFile()) {
+                      candidateScripts.push(parentInit);
+                    }
+                  }
                 }
               }
               if (!foundLocalPy) {
@@ -3476,7 +3511,9 @@ export function evaluatePostToolUse(
       if (baseName === 'write_stdin' && execSessionId && Array.isArray(ledger.toolEvents)) {
         for (let i = ledger.toolEvents.length - 1; i >= 0; i -= 1) {
           const prev = ledger.toolEvents[i];
-          if (prev?.execSessionId === execSessionId) {
+          // Reconcile polls ONLY against an actively running execution so a late failed poll
+          // after completion never overwrites the original terminal result!
+          if (prev?.execSessionId === execSessionId && prev.status === 'running') {
             prev.ts = nowIso;
             prev.status = isRunning ? 'running' : isError ? 'failed' : 'completed';
             prev.exitCode = exitCode;
@@ -3545,17 +3582,7 @@ export function evaluatePostToolUse(
   return null;
 }
 
-function isHarmlessGitPush(restArgs) {
-  if (
-    restArgs.includes('--dry-run') ||
-    restArgs.includes('-n') ||
-    restArgs.includes('--delete') ||
-    restArgs.includes('-d')
-  ) {
-    return true;
-  }
-
-  // Collect positional args (remote + refspecs), skipping flags and flag values
+function parseGitPushSpec(restArgs) {
   const positionals = [];
   const takesValue = new Set(['-o', '--push-option', '--receive-pack', '--exec', '--repo']);
   for (let i = 0; i < restArgs.length; i += 1) {
@@ -3570,15 +3597,47 @@ function isHarmlessGitPush(restArgs) {
     }
     positionals.push(a);
   }
+  const rawRefspecs = positionals.slice(1);
+  const pushesMultipleRefs =
+    restArgs.includes('--all') || restArgs.includes('--branches') || restArgs.includes('--mirror');
+  const sourceRefspecs = [];
+  let hasNonDefaultDest = false;
+  for (const raw of rawRefspecs) {
+    const clean = raw.startsWith('+') ? raw.slice(1) : raw;
+    if (clean.includes(':')) {
+      const colonIdx = clean.indexOf(':');
+      const src = clean.slice(0, colonIdx);
+      const dst = clean.slice(colonIdx + 1);
+      if (src) {
+        sourceRefspecs.push(src);
+        if (dst && dst !== src) hasNonDefaultDest = true;
+      }
+    } else if (clean) {
+      sourceRefspecs.push(clean);
+    }
+  }
+  return { rawRefspecs, sourceRefspecs, pushesMultipleRefs, hasNonDefaultDest };
+}
+
+function isHarmlessGitPush(restArgs) {
+  if (
+    restArgs.includes('--dry-run') ||
+    restArgs.includes('-n') ||
+    restArgs.includes('--delete') ||
+    restArgs.includes('-d')
+  ) {
+    return true;
+  }
+
+  const { rawRefspecs } = parseGitPushSpec(restArgs);
 
   // Deleting refspecs like `git push origin :old-branch` (all refspecs are deletions)
-  const refspecs = positionals.slice(1);
-  if (refspecs.length > 0 && refspecs.every((r) => r.startsWith(':') && r.length > 1)) {
+  if (rawRefspecs.length > 0 && rawRefspecs.every((r) => r.startsWith(':') && r.length > 1)) {
     return true;
   }
 
   // `--tags` is only harmless when no branch refspecs are also being pushed
-  if (restArgs.includes('--tags') && refspecs.length === 0) {
+  if (restArgs.includes('--tags') && rawRefspecs.length === 0) {
     return true;
   }
 
@@ -3790,6 +3849,7 @@ export function analyzeShellPublications(
       if (subcmd === 'push') {
         const rest = restArgs.slice(subIdx + 1);
         if (isHarmlessGitPush(rest)) continue;
+        const { sourceRefspecs, pushesMultipleRefs, hasNonDefaultDest } = parseGitPushSpec(rest);
 
         actions.push({
           action: 'git push',
@@ -3797,6 +3857,9 @@ export function analyzeShellPublications(
           targetDir: gitCwd,
           gitDirOverride,
           workTreeOverride,
+          pushRefspecs: sourceRefspecs,
+          pushesMultipleRefs,
+          hasNonDefaultDest,
           chainedWithCommit: sawCommitInChain,
           explicitAbsoluteDir: gitHasExplicitAbs,
           cwdUncertain: gitCwdUncertain,

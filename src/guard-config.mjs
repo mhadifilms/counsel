@@ -310,31 +310,37 @@ export function writeSessionLedger(sessionId, ledger, { homeDir = homedir(), env
   const keptToolsSet = new Set([...runningTools, ...doneTools]);
   const boundedTools = allTools.filter((e) => keptToolsSet.has(e));
 
+  // Never silently evict pending unterminated interactive lines or active running shell dirs!
+  const activeExecIds = new Set(runningTools.map((e) => e.execSessionId).filter(Boolean));
   const rawPendingStdin =
     ledger.pendingStdinByExecSession && typeof ledger.pendingStdinByExecSession === 'object'
       ? Object.entries(ledger.pendingStdinByExecSession)
           .filter(([, v]) => typeof v === 'string' && v.length > 0)
-          .slice(-20)
           .map(([k, v]) => [k, v.length > 4096 ? '__COUNSEL_STDIN_OVERFLOW__' : v])
       : [];
-
-  const rawShellDirs =
+  const pendingExecIds = new Set(rawPendingStdin.map(([k]) => k));
+  const allShellDirEntries =
     ledger.shellDirByExecSession && typeof ledger.shellDirByExecSession === 'object'
-      ? Object.entries(ledger.shellDirByExecSession)
-          .filter(([, v]) => v && typeof v === 'object')
-          .slice(-20)
-          .map(([k, v]) => [
-            k,
-            {
-              cwd: typeof v.cwd === 'string' ? v.cwd : null,
-              uncertain: Boolean(v.uncertain),
-              dirStack: Array.isArray(v.dirStack) ? v.dirStack.slice(-16) : [],
-              candidateCwds: Array.isArray(v.candidateCwds)
-                ? v.candidateCwds.filter((c) => typeof c === 'string' && c.length > 0).slice(0, 8)
-                : [],
-            },
-          ])
+      ? Object.entries(ledger.shellDirByExecSession).filter(([, v]) => v && typeof v === 'object')
       : [];
+  const protectedShellDirs = allShellDirEntries.filter(([k]) => activeExecIds.has(k) || pendingExecIds.has(k));
+  const inactiveShellDirs = allShellDirEntries
+    .filter(([k]) => !activeExecIds.has(k) && !pendingExecIds.has(k))
+    .slice(-20);
+  const keptShellDirKeys = new Set([...protectedShellDirs, ...inactiveShellDirs].map(([k]) => k));
+  const rawShellDirs = allShellDirEntries
+    .filter(([k]) => keptShellDirKeys.has(k))
+    .map(([k, v]) => [
+      k,
+      {
+        cwd: typeof v.cwd === 'string' ? v.cwd : null,
+        uncertain: Boolean(v.uncertain),
+        dirStack: Array.isArray(v.dirStack) ? v.dirStack.slice(-16) : [],
+        candidateCwds: Array.isArray(v.candidateCwds)
+          ? v.candidateCwds.filter((c) => typeof c === 'string' && c.length > 0).slice(0, 8)
+          : [],
+      },
+    ]);
 
   const bounded = {
     ...ledger,

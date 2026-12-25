@@ -288,20 +288,38 @@ export function evaluatePreToolUse(
     const ownerArg = typeof innerArgs.owner === 'string' ? innerArgs.owner.trim() : '';
     const repoSlugArg =
       typeof innerArgs.repo === 'string' && !repoPathArg ? innerArgs.repo.trim() : '';
+    const fullNameArg =
+      typeof innerArgs.repository_full_name === 'string' && innerArgs.repository_full_name.trim()
+        ? innerArgs.repository_full_name.trim()
+        : typeof innerArgs.repo_full_name === 'string' && innerArgs.repo_full_name.trim()
+          ? innerArgs.repo_full_name.trim()
+          : typeof innerArgs.repository === 'string' && innerArgs.repository.includes('/')
+            ? innerArgs.repository.trim()
+            : '';
     const requestedRepoSlug =
-      ownerArg && repoSlugArg
+      fullNameArg ||
+      (ownerArg && repoSlugArg
         ? `${ownerArg}/${repoSlugArg}`
         : repoSlugArg && repoSlugArg.includes('/')
           ? repoSlugArg
-          : null;
-    const requestedHead = typeof innerArgs.head === 'string' && innerArgs.head.trim() ? innerArgs.head.trim() : null;
+          : null);
+    const requestedHead =
+      [innerArgs.head_branch, innerArgs.head, innerArgs.source_branch, innerArgs.branch]
+        .find((v) => typeof v === 'string' && v.trim())
+        ?.trim() || null;
+    const requestedHeadRepo =
+      [innerArgs.head_repo, innerArgs.head_repository, innerArgs.source_repo]
+        .find((v) => typeof v === 'string' && v.trim())
+        ?.trim() || null;
     gatedActions = [
       {
         action: rawToolName || 'pull_request_create',
         kind: 'pr_create',
+        isMcpPrTool: true,
         targetDir: repoPathArg || cwdPathArg || fallbackCwd,
         requestedRepoSlug,
         requestedHead,
+        requestedHeadRepo,
         chainedWithCommit: false,
       },
     ];
@@ -354,6 +372,17 @@ export function evaluatePreToolUse(
             `Counsel Pre-Push Gate blocked \`${gated.action}\` because the repository for \`--work-tree\` could not be verified. Push directly from the reviewed repository.`,
           );
         }
+        // Fail closed on explicit remote PR creation (`gh --repo ... pr create` or GitHub PR MCP tool)
+        // invoked outside a Git checkout so unreviewed remote PRs cannot slip through!
+        if (
+          gated.kind === 'pr_create' &&
+          (gated.isMcpPrTool || gated.requestedRepoSlug || gated.requestedHead || gated.requestedHeadRepo)
+        ) {
+          return finish(
+            'deny',
+            `Counsel Pre-Push Gate blocked \`${gated.action}\`: no local Git checkout found at "${targetDir}" to verify Counsel HEAD approval${gated.requestedRepoSlug ? ` for \`${gated.requestedRepoSlug}\`` : ''}. Run \`counsel_diff(prePr=true)\` and open the PR from a reviewed local checkout.`,
+          );
+        }
         continue;
       }
     }
@@ -381,12 +410,15 @@ export function evaluatePreToolUse(
     const shortSha = headSha.slice(0, 8);
     const branch = git(repoRoot, ['rev-parse', '--abbrev-ref', 'HEAD'], { allowFail: true }).trim() || 'HEAD';
 
-    // When PR creation names an explicit target repository (`--repo owner/name` or MCP `owner`+`repo`)
-    // or explicit head branch (`--head` / MCP `head`), bind them to this local checkout BEFORE trusting
-    // its approval stamp so an approved checkout A can NEVER authorize a PR for unapproved repo/branch B!
+    // When PR creation names an explicit target repository (`--repo owner/name` or MCP `repository_full_name` / `owner`+`repo`)
+    // or explicit head branch/fork (`--head` / MCP `head_branch` / `head` / `head_repo`), bind them to this local checkout
+    // BEFORE trusting its approval stamp so an approved checkout A can NEVER authorize a PR for unapproved repo/fork/branch B!
+    const localSlugs =
+      gated.requestedRepoSlug || gated.requestedHead || gated.requestedHeadRepo
+        ? getRepoRemoteSlugs(repoRoot)
+        : null;
     if (gated.requestedRepoSlug) {
       const wantSlug = normalizeRequestedRepoSlug(gated.requestedRepoSlug);
-      const localSlugs = getRepoRemoteSlugs(repoRoot);
       if (!wantSlug || !localSlugs.has(wantSlug)) {
         return finish(
           'deny',
@@ -394,10 +426,33 @@ export function evaluatePreToolUse(
         );
       }
     }
+    if (gated.requestedHeadRepo) {
+      const wantHeadSlug = normalizeRequestedRepoSlug(gated.requestedHeadRepo);
+      if (!wantHeadSlug || !localSlugs.has(wantHeadSlug)) {
+        return finish(
+          'deny',
+          `Counsel Pre-Push Gate blocked \`${gated.action}\` for head repository \`${gated.requestedHeadRepo}\`: the current checkout "${repoRoot}" does not have a matching remote for that fork/source repository.`,
+        );
+      }
+    }
     if (gated.requestedHead) {
-      const wantBranch = gated.requestedHead.includes(':')
-        ? gated.requestedHead.split(':').pop().trim()
-        : gated.requestedHead.trim();
+      let headOwner = null;
+      let wantBranch = gated.requestedHead.trim();
+      if (wantBranch.includes(':')) {
+        const colonIdx = wantBranch.indexOf(':');
+        headOwner = wantBranch.slice(0, colonIdx).trim().toLowerCase();
+        wantBranch = wantBranch.slice(colonIdx + 1).trim();
+      }
+      if (headOwner) {
+        // Fork-qualified head `other-owner:branch` MUST match a local remote owned by `headOwner`!
+        const hasMatchingOwnerRemote = [...localSlugs].some((s) => s.split('/')[0] === headOwner);
+        if (!hasMatchingOwnerRemote) {
+          return finish(
+            'deny',
+            `Counsel Pre-Push Gate blocked \`${gated.action}\` for fork head \`${gated.requestedHead}\`: the current checkout "${repoRoot}" has no remote owned by \`${headOwner}\`, so its approval cannot authorize commits from that fork.`,
+          );
+        }
+      }
       const wantSha = wantBranch
         ? git(repoRoot, ['rev-parse', '--verify', '--quiet', wantBranch], { allowFail: true }).trim()
         : '';
@@ -406,6 +461,38 @@ export function evaluatePreToolUse(
           'deny',
           `Counsel Pre-Push Gate blocked \`${gated.action}\` for head \`${gated.requestedHead}\`: the current checkout "${repoRoot}" is on \`${branch}\` (${shortSha}), which does not match the requested PR head. Check out and stamp \`${wantBranch || gated.requestedHead}\` with \`counsel_diff(prePr=true)\` first.`,
         );
+      }
+    }
+
+    // For `git push`, verify explicit refspecs / `--all` / `--mirror` only publish the reviewed HEAD commit!
+    if (gated.kind === 'push') {
+      if (gated.pushesMultipleRefs) {
+        const refsOut = git(repoRoot, ['for-each-ref', '--format=%(refname:short) %(objectname) %(upstream:objectname)', 'refs/heads'], {
+          allowFail: true,
+        });
+        for (const line of refsOut.split('\n')) {
+          const [refName, refSha, refUpSha] = line.trim().split(/\s+/);
+          if (!refName || !refSha) continue;
+          if (refSha !== headSha && (!refUpSha || refSha !== refUpSha)) {
+            return finish(
+              'deny',
+              `Counsel Pre-Push Gate blocked multi-ref \`git push\` in "${repoRoot}": branch \`${refName}\` (${refSha.slice(0, 8)}) has unreviewed commits different from checked-out HEAD (${shortSha}). Push one reviewed branch at a time after running \`counsel_diff(prePr=true)\`.`,
+            );
+          }
+        }
+      }
+      if (Array.isArray(gated.pushRefspecs) && gated.pushRefspecs.length > 0) {
+        for (const srcRef of gated.pushRefspecs) {
+          const srcSha = git(repoRoot, ['rev-parse', '--verify', '--quiet', `${srcRef}^{commit}`], {
+            allowFail: true,
+          }).trim();
+          if (!srcSha || srcSha !== headSha) {
+            return finish(
+              'deny',
+              `Counsel Pre-Push Gate blocked \`git push\` of ref \`${srcRef}\` (${srcSha ? srcSha.slice(0, 8) : 'unresolved'}) in "${repoRoot}": Counsel approval only covers the checked-out HEAD (${shortSha} on \`${branch}\`). Check out \`${srcRef}\` and run \`counsel_diff(prePr=true)\` first.`,
+            );
+          }
+        }
       }
     }
 
@@ -431,7 +518,14 @@ export function evaluatePreToolUse(
     }
 
     // For `git push`, allow cleanly when nothing new is being pushed (HEAD === upstream)
-    if (gated.kind === 'push' && upstreamSha && upstreamSha === headSha) {
+    // ONLY when pushing the current branch to its default upstream (not an explicit alternate refspec/dest).
+    const isImplicitCurrentBranchPush =
+      !gated.pushesMultipleRefs &&
+      !gated.hasNonDefaultDest &&
+      (!Array.isArray(gated.pushRefspecs) ||
+        gated.pushRefspecs.length === 0 ||
+        gated.pushRefspecs.every((r) => r === 'HEAD' || r === branch));
+    if (gated.kind === 'push' && isImplicitCurrentBranchPush && upstreamSha && upstreamSha === headSha) {
       continue;
     }
 

@@ -5310,3 +5310,170 @@ test('v2.2 Round-21 regressions: mixed cd && false || git push uncertainty, env 
   assert.equal(cxLedger.toolEvents[0].exitCode, 0);
   assert.equal(cxLedger.toolEvents[0].isError, false);
 });
+
+test('v2.2 Round-22 regressions: Codex repository_full_name/head_branch PR schema, remote PR outside Git cwd fail-closed, fork-qualified other-owner:branch head rejection, explicit git push other-branch refspec check, parent workdir relative tamper, find -delete state tamper, Python parent __init__.py fingerprinting, >20 active interactive stdin buffer retention, and late failed poll preserves completed execution', async () => {
+  const cfg = structuredClone(DEFAULT_GUARD_CONFIG);
+  cfg.mode = 'enforce';
+
+  const makeRepo = (root, name, stamp, remoteSlug = null) => {
+    const dir = join(root, name);
+    mkdirSync(dir, { recursive: true });
+    execFileSync('git', ['init', '-b', 'feat'], { cwd: dir });
+    execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: dir });
+    execFileSync('git', ['config', 'user.name', 'Test'], { cwd: dir });
+    if (remoteSlug) {
+      execFileSync('git', ['remote', 'add', 'origin', `https://github.com/${remoteSlug}.git`], { cwd: dir });
+    }
+    writeFileSync(join(dir, 'f.txt'), name, 'utf8');
+    execFileSync('git', ['add', 'f.txt'], { cwd: dir });
+    execFileSync('git', ['commit', '-m', 'init'], { cwd: dir });
+    if (stamp) {
+      const sha = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: dir, encoding: 'utf8' }).trim();
+      mkdirSync(join(dir, '.git', 'counsel'), { recursive: true });
+      writeFileSync(
+        join(dir, '.git', 'counsel', 'approved-head.json'),
+        JSON.stringify({ version: 1, headSha: sha, action: 'proceed', prePr: true, verified: true, reviewedBaseIsBranch: true }),
+        'utf8',
+      );
+    }
+    return dir;
+  };
+
+  // 1, 2, 3. Codex `repository_full_name`/`head_branch` schema, non-Git cwd PR fail-closed, and fork-qualified `other-owner:feat`!
+  const pHome = makeTempHome('r22-pr');
+  const stampedA = makeRepo(pHome, 'repo-a', true, 'mhadifilms/repo-a');
+  const nonGitDir = join(pHome, 'not-a-repo');
+  mkdirSync(nonGitDir, { recursive: true });
+
+  const codexSchemaDeny = evaluatePreToolUse(
+    {
+      session_id: 'cs-s',
+      cwd: stampedA,
+      tool_name: 'mcp__codex_apps__github_create_pull_request',
+      tool_input: { repository_full_name: 'mhadifilms/repo-b', head_branch: 'unreviewed', title: 'B PR' },
+    },
+    { client: 'codex', homeDir: pHome, env: {} },
+  );
+  assert.equal(codexSchemaDeny?.hookSpecificOutput?.permissionDecision, 'deny');
+  assert.match(codexSchemaDeny.hookSpecificOutput.permissionDecisionReason, /matching remote/);
+
+  const nonGitPrDeny = evaluatePreToolUse(
+    {
+      session_id: 'ng-s',
+      cwd: nonGitDir,
+      tool_name: 'Bash',
+      tool_input: { command: 'gh pr create --repo mhadifilms/repo-a --head feat --fill' },
+    },
+    { client: 'claude', homeDir: pHome, env: {} },
+  );
+  assert.equal(nonGitPrDeny?.hookSpecificOutput?.permissionDecision, 'deny');
+  assert.match(nonGitPrDeny.hookSpecificOutput.permissionDecisionReason, /no local Git checkout/);
+
+  const forkHeadDeny = evaluatePreToolUse(
+    {
+      session_id: 'fk-s',
+      cwd: stampedA,
+      tool_name: 'mcp__codex_apps__github_create_pull_request',
+      tool_input: { repository_full_name: 'mhadifilms/repo-a', head_branch: 'other-owner:feat', title: 'Fork PR' },
+    },
+    { client: 'codex', homeDir: pHome, env: {} },
+  );
+  assert.equal(forkHeadDeny?.hookSpecificOutput?.permissionDecision, 'deny');
+  assert.match(forkHeadDeny.hookSpecificOutput.permissionDecisionReason, /fork head/);
+
+  // 4. Pushing an unreviewed `other-branch` while checked out on a branch matching its upstream is DENIED!
+  const bareOrigin = join(pHome, 'origin.git');
+  execFileSync('git', ['init', '--bare', bareOrigin]);
+  const refRepo = makeRepo(pHome, 'ref-repo', false);
+  execFileSync('git', ['remote', 'add', 'origin', bareOrigin], { cwd: refRepo });
+  execFileSync('git', ['push', '-u', 'origin', 'feat'], { cwd: refRepo });
+  // Create unreviewed `other-branch` with a new commit, then return to `feat` (where HEAD === origin/feat)
+  execFileSync('git', ['checkout', '-b', 'other-branch'], { cwd: refRepo });
+  writeFileSync(join(refRepo, 'unreviewed.txt'), 'secret\n', 'utf8');
+  execFileSync('git', ['add', 'unreviewed.txt'], { cwd: refRepo });
+  execFileSync('git', ['commit', '-m', 'unreviewed'], { cwd: refRepo });
+  execFileSync('git', ['checkout', 'feat'], { cwd: refRepo });
+
+  const otherBranchPushDeny = evaluatePreToolUse(
+    {
+      session_id: 'ref-s',
+      cwd: refRepo,
+      tool_name: 'Bash',
+      tool_input: { command: 'git push origin other-branch' },
+    },
+    { client: 'claude', homeDir: pHome, env: {} },
+  );
+  assert.equal(otherBranchPushDeny?.hookSpecificOutput?.permissionDecision, 'deny');
+  assert.match(otherBranchPushDeny.hookSpecificOutput.permissionDecisionReason, /other-branch/);
+
+  // 5 & 6. Relative path from parent `~/.config` (`rm counsel/guard.json`) AND `find ~/.config/counsel -delete` are caught deterministically!
+  const parentCfgHome = makeTempHome('r22-parent');
+  const dotConfig = join(parentCfgHome, '.config');
+  mkdirSync(join(dotConfig, 'counsel'), { recursive: true });
+  assert.equal(
+    hasCounselStateTamper('rm counsel/guard.json', { homeDir: parentCfgHome, cwd: dotConfig }),
+    true,
+  );
+  assert.equal(
+    hasCounselStateTamper('find ~/.config/counsel -name guard.json -delete', { homeDir: parentCfgHome }),
+    true,
+  );
+  assert.equal(
+    hasCounselStateTamper('find ~/.config/counsel -name guard.json', { homeDir: parentCfgHome }),
+    false,
+  );
+
+  // 7. `python3 -m package.deploy` fingerprints BOTH `package/__init__.py` AND `package/deploy.py`!
+  const pyHome = makeTempHome('r22-py');
+  mkdirSync(join(pyHome, 'package'), { recursive: true });
+  const initPy = join(pyHome, 'package', '__init__.py');
+  const modPy = join(pyHome, 'package', 'deploy.py');
+  writeFileSync(initPy, 'X = 1\n', 'utf8');
+  writeFileSync(modPy, 'print("deploy")\n', 'utf8');
+  const pyInfo1 = inspectReferencedScripts('python3 -m package.deploy', pyHome);
+  assert.equal(pyInfo1.cacheable, true);
+  const initD1 = pyInfo1.digests.find((d) => d.path === resolve(initPy))?.sha256;
+  assert.ok(initD1, 'package/__init__.py must be fingerprinted');
+  writeFileSync(initPy, 'X = 2 # mutated\n', 'utf8');
+  const pyInfo2 = inspectReferencedScripts('python3 -m package.deploy', pyHome);
+  assert.notEqual(initD1, pyInfo2.digests.find((d) => d.path === resolve(initPy))?.sha256);
+
+  // 8. 21 concurrent interactive execution sessions with partial input MUST NOT evict session 1's `git pu`!
+  const manyHome = makeTempHome('r22-many');
+  for (let i = 1; i <= 21; i += 1) {
+    assert.equal(
+      evaluatePreToolUse(
+        { session_id: 'many-s', cwd: stampedA, tool_name: 'write_stdin', tool_input: { session_id: i, chars: i === 1 ? 'git pu' : 'echo hi' } },
+        { client: 'codex', homeDir: manyHome, env: {} },
+      ),
+      null,
+    );
+  }
+  const session1PushDeny = evaluatePreToolUse(
+    { session_id: 'many-s', cwd: stampedA, tool_name: 'write_stdin', tool_input: { session_id: 1, chars: 'sh origin feat\n' } },
+    { client: 'codex', homeDir: manyHome, env: {} },
+  );
+  assert.equal(session1PushDeny?.hookSpecificOutput?.permissionDecision, 'deny');
+
+  // 9. A late failed poll on an already-completed execution session MUST NOT overwrite the original completed result!
+  const pollHome = makeTempHome('r22-poll');
+  evaluatePostToolUse(
+    { session_id: 'pl-s', cwd: pollHome, tool_name: 'exec_command', tool_input: { cmd: 'npm test' }, tool_response: { session_id: 777, running: true } },
+    { client: 'codex', homeDir: pollHome },
+  );
+  evaluatePostToolUse(
+    { session_id: 'pl-s', cwd: pollHome, tool_name: 'write_stdin', tool_input: { session_id: 777, chars: '' }, tool_response: { exit_code: 0, output: '5 passed' } },
+    { client: 'codex', homeDir: pollHome },
+  );
+  evaluatePostToolUse(
+    { session_id: 'pl-s', cwd: pollHome, tool_name: 'write_stdin', tool_input: { session_id: 777, chars: '' }, is_error: true, error: 'session already closed' },
+    { client: 'codex', homeDir: pollHome },
+  );
+  const { readSessionLedger } = await import('../src/guard-config.mjs');
+  const plLedger = readSessionLedger('pl-s', { homeDir: pollHome });
+  assert.equal(plLedger.toolEvents.length, 2, 'Late failed poll must be recorded as a separate event');
+  assert.equal(plLedger.toolEvents[0].status, 'completed');
+  assert.equal(plLedger.toolEvents[0].exitCode, 0);
+  assert.equal(plLedger.toolEvents[0].isError, false);
+  assert.equal(plLedger.toolEvents[1].status, 'failed');
+});
