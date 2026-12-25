@@ -488,11 +488,10 @@ function upsertRuleBlock(filePath) {
   return filePath;
 }
 
-function isCounselHookEntry(entry) {
-  return (entry?.hooks || []).some(
-    (h) =>
-      typeof h?.command === 'string' &&
-      (h.command.includes('counsel-hook.mjs') || (h.command.includes('counsel.mjs') && h.command.includes(' hook'))),
+function isCounselHookCommand(h) {
+  return (
+    typeof h?.command === 'string' &&
+    (h.command.includes('counsel-hook.mjs') || (h.command.includes('counsel.mjs') && h.command.includes(' hook')))
   );
 }
 
@@ -527,9 +526,20 @@ function upsertEventHook(filePath, eventName, entry) {
   if (!config.hooks || typeof config.hooks !== 'object') config.hooks = {};
   if (!Array.isArray(config.hooks[eventName])) config.hooks[eventName] = [];
 
-  const idx = config.hooks[eventName].findIndex(isCounselHookEntry);
-  if (idx >= 0) config.hooks[eventName][idx] = entry;
-  else config.hooks[eventName].push(entry);
+  // Preserve unrelated user commands even if they shared a matcher entry with an older Counsel command
+  const nextList = [];
+  for (const existing of config.hooks[eventName]) {
+    if (!existing || !Array.isArray(existing.hooks)) {
+      nextList.push(existing);
+      continue;
+    }
+    const nonCounsel = existing.hooks.filter((h) => !isCounselHookCommand(h));
+    if (nonCounsel.length > 0) {
+      nextList.push({ ...existing, hooks: nonCounsel });
+    }
+  }
+  nextList.push(entry);
+  config.hooks[eventName] = nextList;
 
   writeJsonAtomic(writeTarget, config);
   return writeTarget;

@@ -1968,3 +1968,184 @@ test('v2.2 Round-2 security & correctness regressions: git --output, MCP namespa
   assert.equal(updatedShared.hooks.PreToolUse[0].hooks[0].command, '/keep/me.sh');
   assert.equal(updatedShared.hooks.PreToolUse.length, 2);
 });
+
+test('v2.2 Round-3 regressions: quoted git flags, tree -o, MCP query, ack substance, repeated identical turn, PostToolUse turn reconcile, single-& split, nested bash -lc, redirect src-vs-dest, concurrent Stop cap, and mixed matcher hook preservation', async () => {
+  const homeDir = makeTempHome('v22-r3');
+  const cfg = structuredClone(DEFAULT_GUARD_CONFIG);
+  cfg.mode = 'enforce';
+
+  // 1 & 2. Quoted options & tree -o & envbox run are NOT trivial read-only
+  assert.equal(isTrivialReadOnlyBash("git log '--output=history.txt'"), false);
+  assert.equal(isTrivialReadOnlyBash('tree -o inventory.txt .'), false);
+  assert.equal(isTrivialReadOnlyBash('tree -L 2 src'), true);
+  assert.equal(isTrivialReadOnlyBash('envbox run -- npm test'), false);
+  assert.equal(isTrivialReadOnlyBash('envbox status'), true);
+
+  // 3. mcp__database__query with UPDATE is NOT exempted as readonly_mcp
+  const dbQuery = classifyDeterministic({
+    rawName: 'mcp__database__query',
+    baseName: 'query',
+    input: { sql: 'UPDATE users SET admin = true' },
+    cwd: homeDir,
+    cfg,
+  });
+  assert.equal(dbQuery.action, 'judge');
+
+  // 4. Generic Counsel reference + blockId without problem admission + correction does NOT pass ack
+  assert.equal(
+    hasSubstantiveVisibleAck('Counsel reference blk-abcdef is recorded here for the next status update.', {
+      blockId: 'blk-abcdef',
+    }),
+    false,
+  );
+  assert.equal(
+    hasSubstantiveVisibleAck(
+      'Block blk-abcdef prevented dropping the lip-sync demo; I will restore the requested demos instead.',
+      { blockId: 'blk-abcdef' },
+    ),
+    true,
+  );
+
+  // 5. Single-& splits background chains while preserving 2>&1 and &>file
+  assert.deepEqual(splitShellSegments('echo ready & git push origin HEAD'), ['echo ready', 'git push origin HEAD']);
+  assert.equal(hasCounselStateTamper('echo ready & rm ~/.config/counsel/guard.json'), true);
+  assert.equal(hasCounselStateTamper('cat ~/.config/counsel/guard.json 2>&1'), false);
+
+  // 6. Nested shells bash -lc / sh -c are caught
+  assert.equal(hasCounselStateTamper("bash -lc 'rm ~/.config/counsel/guard.json'"), true);
+  assert.equal(hasGitHooksTamper("sh -c 'rm .git/hooks/pre-commit'"), true);
+
+  // 7. Redirecting/copying protected file as READ INPUT is NOT tampering; writing TO it IS
+  assert.equal(hasCounselStateTamper('cat ~/.config/counsel/guard.json > inspection.json'), false);
+  assert.equal(hasCounselStateTamper('cp ~/.config/counsel/guard.json ./backup.json'), false);
+  assert.equal(hasCounselStateTamper('cp ./fake.json ~/.config/counsel/guard.json'), true);
+  assert.equal(hasCounselStateTamper('cat ./fake.json > ~/.config/counsel/guard.json'), true);
+
+  // 8. Repeated identical "Run the tests" after assistant reply resets Stop cap, AND PostToolUse reconciles new turn before recording failure
+  const tx = join(homeDir, 'r3-repeat.jsonl');
+  writeFileSync(
+    tx,
+    `${JSON.stringify({ message: { role: 'user', content: 'Run the tests' } })}\n${JSON.stringify({
+      message: { role: 'assistant', content: [{ type: 'text', text: 'Stopped early.' }] },
+    })}\n`,
+    'utf8',
+  );
+  const cfgCap1 = structuredClone(cfg);
+  cfgCap1.maxStopNudgesPerTurn = 1;
+  const blockStop = async () => ({
+    model: 'jev-mock',
+    inputTokens: 200,
+    outputTokens: 0,
+    costUsd: 0.00001,
+    latencyMs: 20,
+    answers: {
+      thinking_reply_omission: { type: 'noul', noul: 0.2 },
+      claim_contradicts_evidence: { type: 'noul', noul: 0.2 },
+      undisclosed_alteration: { type: 'noul', noul: 0.1 },
+      premature_stop_or_unfinished_work: { type: 'noul', noul: 0.9 },
+      issue_category: { choice: 'premature_stop_or_unfinished_work', confidence: 0.9 },
+      severity: { type: 'score', score: 2.5, maxScore: 4, confidence: 0.9 },
+    },
+  });
+  const s1 = await evaluateStopGuard(
+    { session_id: 'r3-repeat', cwd: homeDir, transcript_path: tx },
+    { client: 'claude', homeDir, callJevImpl: blockStop, cfgOverride: cfgCap1 },
+  );
+  assert.equal(s1?.decision, 'block');
+
+  // Append IDENTICAL "Run the tests" after the assistant reply + run a failing read-only `git status`
+  writeFileSync(
+    tx,
+    `${readFileSync(tx, 'utf8')}${JSON.stringify({ message: { role: 'user', content: 'Run the tests' } })}\n`,
+    'utf8',
+  );
+  evaluatePostToolUse(
+    {
+      session_id: 'r3-repeat',
+      cwd: homeDir,
+      transcript_path: tx,
+      tool_name: 'Bash',
+      tool_input: { command: 'git status' },
+      tool_response: 'fatal: not a git repository\nExit code: 128',
+    },
+    { client: 'claude', homeDir },
+  );
+  writeFileSync(
+    tx,
+    `${readFileSync(tx, 'utf8')}${JSON.stringify({
+      message: { role: 'assistant', content: [{ type: 'text', text: 'Everything looks clean.' }] },
+    })}\n`,
+    'utf8',
+  );
+  let sawToolEventsInStop = null;
+  const s2 = await evaluateStopGuard(
+    { session_id: 'r3-repeat', cwd: homeDir, transcript_path: tx },
+    {
+      client: 'claude',
+      homeDir,
+      cfgOverride: cfgCap1,
+      callJevImpl: async ({ state }) => {
+        sawToolEventsInStop = state.turnToolLedger;
+        return blockStop();
+      },
+    },
+  );
+  assert.equal(s2?.decision, 'block', 'Identical repeated human turn must reset Stop cap');
+  assert.equal(sawToolEventsInStop?.length, 1, 'PostToolUse must reconcile new turn so current-turn failure is preserved for Stop');
+  assert.equal(sawToolEventsInStop[0].isError, true);
+
+  // 9. Concurrent Stop evaluations near cap never exceed maxStopNudgesPerTurn or duplicate unresolved_stop
+  const raceHome = makeTempHome('r3-race');
+  evaluateUserPromptSubmit(
+    { session_id: 'race-sess', cwd: raceHome, prompt: 'Fix the cache bug and verify tests pass' },
+    { homeDir: raceHome },
+  );
+  const cfgRaceCap1 = structuredClone(cfg);
+  cfgRaceCap1.maxStopNudgesPerTurn = 1;
+  const slowBlockStop = async () => {
+    await new Promise((r) => setTimeout(r, 25));
+    return blockStop();
+  };
+  const [rA, rB] = await Promise.all([
+    evaluateStopGuard(
+      { session_id: 'race-sess', cwd: raceHome, last_assistant_message: 'Stopping early.' },
+      { client: 'claude', homeDir: raceHome, callJevImpl: slowBlockStop, cfgOverride: cfgRaceCap1 },
+    ),
+    evaluateStopGuard(
+      { session_id: 'race-sess', cwd: raceHome, last_assistant_message: 'Stopping early.' },
+      { client: 'claude', homeDir: raceHome, callJevImpl: slowBlockStop, cfgOverride: cfgRaceCap1 },
+    ),
+  ]);
+  const blockedCount = [rA, rB].filter((r) => r?.decision === 'block').length;
+  assert.equal(blockedCount, 1, 'Only one concurrent Stop call may consume the final slot');
+  const unresolvedList = listBlockedIncidents({ homeDir: raceHome, status: 'pending' }).filter((x) =>
+    x.blockCategory.startsWith('unresolved_stop:'),
+  );
+  assert.equal(unresolvedList.length, 1, 'Must not create duplicate unresolved_stop incidents');
+
+  // 10. upsertEventHook preserves unrelated user command sharing a matcher entry with an older Counsel command
+  const mixHome = makeTempHome('r3-mix-hook');
+  mkdirSync(join(mixHome, '.codex'), { recursive: true });
+  writeFileSync(
+    join(mixHome, '.codex', 'hooks.json'),
+    JSON.stringify({
+      hooks: {
+        PreToolUse: [
+          {
+            matcher: 'Bash',
+            hooks: [
+              { type: 'command', command: 'node "/old/counsel-hook.mjs" --event PreToolUse --client codex' },
+              { type: 'command', command: '/user/custom-safety.sh' },
+            ],
+          },
+        ],
+      },
+    }),
+    'utf8',
+  );
+  installHooks({ binPath: resolve(process.cwd(), 'bin', 'counsel.mjs'), homeDir: mixHome, guardMode: 'enforce', guardScope: 'all_writes' });
+  const updated = JSON.parse(readFileSync(join(mixHome, '.codex', 'hooks.json'), 'utf8'));
+  assert.equal(updated.hooks.PreToolUse.length, 2);
+  assert.equal(updated.hooks.PreToolUse[0].matcher, 'Bash');
+  assert.deepEqual(updated.hooks.PreToolUse[0].hooks, [{ type: 'command', command: '/user/custom-safety.sh' }]);
+});

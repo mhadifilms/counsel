@@ -385,19 +385,35 @@ export function readTranscriptLatestUserTurn(transcriptPath, limit = 15) {
   const out = [];
   let cursor = start;
   let latestOffsetBytes = 0;
+  let latestAssistantOffsetBytes = 0;
+  let sawAssistantSinceLastUser = true;
+  let assistantPrecededLatestUser = false;
   const lines = raw.split('\n');
   for (let idx = 0; idx < lines.length; idx += 1) {
     const line = lines[idx];
     const lineBytes = Buffer.byteLength(line, 'utf8') + (idx < lines.length - 1 ? 1 : 0);
     const lineEnd = cursor + lineBytes;
     cursor = lineEnd;
-    if (!line.includes('user')) continue;
+    if (!line.includes('user') && !line.includes('assistant') && !line.includes('agent_message')) continue;
     let obj;
     try {
       obj = JSON.parse(line);
     } catch {
       continue;
     }
+
+    // Track assistant turns so repeated identical human prompts in a later turn are NOT conflated
+    // with back-to-back duplicate Codex event_msg + response_item records for the SAME turn.
+    const isAssistantLine =
+      obj?.message?.role === 'assistant' ||
+      (obj?.type === 'event_msg' && obj?.payload?.type === 'agent_message') ||
+      (obj?.type === 'response_item' && obj?.payload?.role === 'assistant');
+    if (isAssistantLine) {
+      sawAssistantSinceLastUser = true;
+      latestAssistantOffsetBytes = lineEnd;
+      continue;
+    }
+
     let text = '';
     // 1. Claude Code format
     const msg = obj?.message;
@@ -431,9 +447,11 @@ export function readTranscriptLatestUserTurn(transcriptPath, limit = 15) {
     const cleaned = stripSyntheticUserPrompt(text);
     if (cleaned && cleaned.length >= 2) {
       const bounded = cleaned.slice(0, 1200);
-      // Deduplicate consecutive identical Codex event_msg + response_item records while advancing offset
-      if (out.length === 0 || out[out.length - 1] !== bounded) {
+      const isDuplicatePairedRecord = !sawAssistantSinceLastUser && out.length > 0 && out[out.length - 1] === bounded;
+      if (!isDuplicatePairedRecord) {
+        assistantPrecededLatestUser = sawAssistantSinceLastUser && out.length > 0;
         out.push(bounded);
+        sawAssistantSinceLastUser = false;
       }
       latestOffsetBytes = lineEnd;
     }
@@ -443,6 +461,8 @@ export function readTranscriptLatestUserTurn(transcriptPath, limit = 15) {
     messages,
     latestMessage: messages.length > 0 ? messages[messages.length - 1] : '',
     latestOffsetBytes,
+    latestAssistantOffsetBytes,
+    assistantPrecededLatestUser,
   };
 }
 

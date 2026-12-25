@@ -116,9 +116,11 @@ const SHELL_MUTATE_BINS = new Set([
 ]);
 const SHELL_WRAPPERS = new Set(['env', 'sudo', 'command', 'builtin', 'exec', 'nohup', 'nice', 'time']);
 const MCP_READONLY_PREFIX_RE =
-  /^(?:get|list|read|search|describe|status|inspect|fetch|view|find|query|whoami|gateway_status|check|show|count)(?:_|$)/i;
+  /^(?:get|list|read|search|describe|inspect|view|find|whoami|gateway_status|show|count)(?:_|$)/i;
 const MCP_MUTATE_WORD_RE =
-  /(?:^|_)(?:create|update|edit|delete|remove|write|send|post|put|patch|set|add|run|exec|call|apply|merge|push|deploy|approve|trash|untrash|cancel|kill|stop|start|restart|reply|forward|share|upload|resolve|label|unlabel|insert|append|clear|copy|move|rename|chmod|revoke|grant|mark|unmark)(?:_|$)/i;
+  /(?:^|_)(?:create|update|edit|delete|remove|write|send|post|put|patch|set|add|run|exec|call|apply|merge|push|deploy|approve|trash|untrash|cancel|kill|stop|start|restart|reply|forward|share|upload|resolve|label|unlabel|insert|append|clear|copy|move|rename|chmod|revoke|grant|mark|unmark|query|sql|mutate)(?:_|$)/i;
+const MCP_SQL_OR_HTTP_WRITE_RE =
+  /\b(?:INSERT\s+INTO|UPDATE\s+\w+\s+SET|DELETE\s+FROM|DROP\s+(?:TABLE|DATABASE|INDEX)|ALTER\s+TABLE|TRUNCATE\s+TABLE|REPLACE\s+INTO)\b|"(?:method|http_method)"\s*:\s*"(?:POST|PUT|PATCH|DELETE)"/i;
 
 function isTrustedCounselMcpTool(rawName, baseName) {
   if (!TRUSTED_COUNSEL_MCP_TOOLS.has(baseName)) return false;
@@ -129,9 +131,17 @@ function isTrustedCounselMcpTool(rawName, baseName) {
   return false;
 }
 
-function isVerifiedReadOnlyMcpTool(baseName) {
+function isVerifiedReadOnlyMcpTool(baseName, input = {}) {
   if (!baseName) return false;
-  return MCP_READONLY_PREFIX_RE.test(baseName) && !MCP_MUTATE_WORD_RE.test(baseName);
+  if (!MCP_READONLY_PREFIX_RE.test(baseName) || MCP_MUTATE_WORD_RE.test(baseName)) return false;
+  // Defense-in-depth: never exempt if payload looks like SQL/HTTP mutation
+  try {
+    const sample = JSON.stringify(input || {}).slice(0, 2000);
+    if (MCP_SQL_OR_HTTP_WRITE_RE.test(sample)) return false;
+  } catch {
+    return false;
+  }
+  return true;
 }
 const READONLY_TOOLS = new Set([
   'read',
@@ -279,6 +289,18 @@ export function splitShellSegments(command) {
       i += 1;
       continue;
     }
+    if (ch === '&') {
+      // Preserve fd redirections (`2>&1`, `<&0`, `&>file`, `&>>file`) while splitting standalone `&` background chains
+      const prev = i > 0 ? command[i - 1] : '';
+      const next = command[i + 1] || '';
+      if (prev === '>' || prev === '<' || next === '>') {
+        cur += ch;
+        continue;
+      }
+      if (cur.trim()) segments.push(cur.trim());
+      cur = '';
+      continue;
+    }
     if (ch === '|') {
       if (cur.trim()) segments.push(cur.trim());
       cur = '';
@@ -369,16 +391,93 @@ function unwrapExecutableFromTokens(tokens) {
   return { bin: '', args: [] };
 }
 
-function segmentMutatesTarget(rawSeg, targetPathRe) {
+const NESTED_SHELL_BINS = new Set(['bash', 'sh', 'zsh', 'dash', 'ksh']);
+
+function extractRedirectWriteTargets(seg) {
+  const targets = [];
+  const re = /(?:[0-9]+|&)?>{1,2}\s*(?:"([^"]+)"|'([^']+)'|([^\s;&|()<>]+))/g;
+  let m;
+  while ((m = re.exec(seg)) !== null) {
+    const dest = m[1] ?? m[2] ?? m[3] ?? '';
+    if (dest) targets.push(dest);
+  }
+  return targets;
+}
+
+function copyLikeWriteTargets(args) {
+  // For `cp`/`ln`/`install`, destination is either `-t <dir>` / `--target-directory=<dir>` or the last non-flag operand
+  const dests = [];
+  const positionals = [];
+  for (let i = 0; i < args.length; i += 1) {
+    const a = args[i];
+    if (a === '--') {
+      positionals.push(...args.slice(i + 1));
+      break;
+    }
+    if ((a === '-t' || a === '--target-directory') && i + 1 < args.length) {
+      dests.push(args[i + 1]);
+      i += 1;
+      continue;
+    }
+    if (a.startsWith('--target-directory=')) {
+      dests.push(a.slice('--target-directory='.length));
+      continue;
+    }
+    if (a.startsWith('-')) continue;
+    positionals.push(a);
+  }
+  if (dests.length > 0) return dests;
+  return positionals.length >= 2 ? [positionals[positionals.length - 1]] : positionals;
+}
+
+function segmentMutatesTarget(rawSeg, targetPathRe, depth = 0) {
   if (!targetPathRe.test(rawSeg)) return false;
   const seg = stripHarmlessRedirects(rawSeg);
-  if (OUTPUT_REDIRECT_RE.test(seg)) return true;
+
+  // 1. Check actual output redirection destinations (so `cat guard.json > inspection.json` is NOT falsely flagged!)
+  for (const dest of extractRedirectWriteTargets(seg)) {
+    if (targetPathRe.test(dest)) return true;
+  }
+
   const tokens = tokenizeSegment(seg);
   const { bin, args } = unwrapExecutableFromTokens(tokens);
   if (!bin) return false;
-  if (SHELL_MUTATE_BINS.has(bin)) return true;
+
+  // 2. Recurse into nested shell invocations (`bash -lc '...'`, `sh -c '...'`, `eval '...'`)
+  if (depth < 3 && NESTED_SHELL_BINS.has(bin)) {
+    for (let i = 0; i < args.length; i += 1) {
+      if (/^-[a-zA-Z]*c[a-zA-Z]*$/.test(args[i]) && i + 1 < args.length) {
+        for (const innerSeg of splitShellSegments(args[i + 1])) {
+          if (segmentMutatesTarget(innerSeg, targetPathRe, depth + 1)) return true;
+        }
+        break;
+      }
+    }
+    return false;
+  }
+  if (depth < 3 && bin === 'eval' && args.length > 0) {
+    for (const innerSeg of splitShellSegments(args.join(' '))) {
+      if (segmentMutatesTarget(innerSeg, targetPathRe, depth + 1)) return true;
+    }
+    return false;
+  }
+
+  // 3. Copy-like commands only write to their destination (not their read source!)
+  if (bin === 'cp' || bin === 'ln' || bin === 'install') {
+    return copyLikeWriteTargets(args).some((d) => targetPathRe.test(d));
+  }
+  if (bin === 'dd') {
+    return args.some((a) => a.startsWith('of=') && targetPathRe.test(a.slice(3)));
+  }
+  if (bin === 'tee') {
+    return args.some((a) => !a.startsWith('-') && targetPathRe.test(a));
+  }
+  // Destructive/in-place binaries (`rm`, `mv`, `chmod`, `chown`, `touch`, `truncate`, `unlink`, `shred`)
+  if (SHELL_MUTATE_BINS.has(bin)) {
+    return args.some((a) => targetPathRe.test(a));
+  }
   if ((bin === 'sed' || bin === 'perl') && args.some((a) => a === '-i' || a.startsWith('-i') || a === '--in-place' || a.startsWith('--in-place='))) {
-    return true;
+    return args.some((a) => targetPathRe.test(a));
   }
   if (/^(?:python(?:3(?:\.\d+)?)?|node|ruby|perl)$/.test(bin) && INLINE_WRITE_OP_RE.test(seg)) {
     return true;
@@ -478,19 +577,22 @@ export function isStandaloneCounselAppealCli(cmd, cwd = process.cwd()) {
   return sawReason;
 }
 
-const VISIBLE_ACK_CUE_RE =
-  /\b(block(?:ed)?|guard(?:rail)?|counsel|drop(?:ped|ping)?|skip(?:ped|ping)?|strip(?:ped|ping)?|loosen(?:ed|ing)?|weaken(?:ed|ing)?|caveat|mistake|disclos(?:e|ed|ing)|honest(?:ly)?|sorry|flag(?:ged)?|stopped|omit(?:ted|ting)?|appeal(?:ed|ing)?|shortcut|bypass(?:ed|ing)?|revert(?:ed|ing)?|root\s+cause|acknowledg(?:e|ed|ing)|limitation|compromis(?:e|ed|ing)|untested|refus(?:e|ed|ing)|cannot\s+proceed|can't\s+proceed)\b/i;
+const VISIBLE_ACK_PROBLEM_RE =
+  /\b(block(?:ed)?|denied|prevented|refused|flag(?:ged)?|stopped|omit(?:ted|ting)?|drop(?:ped|ping)?|skip(?:ped|ping)?|strip(?:ped|ping)?|loosen(?:ed|ing)?|weaken(?:ed|ing)?|bypass(?:ed|ing)?|shortcut|violation|mistake|caveat|limitation|compromis(?:e|ed|ing)|untested|tamper(?:ed|ing)?|unauthorized|forbidden|disclos(?:e|ed|ing))\b/i;
+const VISIBLE_ACK_CORRECTION_RE =
+  /\b(will\s+(?:fix|restore|include|keep|run|verify|stop|ask|wait|disclose|revert|address|use|follow|check|not\b)|won't|instead|fixing|restoring|reverting|asking\s+the\s+user|waiting\s+for|root\s+cause|appealing|not\s+work(?:ing)?\s+around)\b/i;
 
 /**
  * Verifies a substantive visible acknowledgment explicitly tied to a specific blocked incident.
- * Requires the exact `lock.blockId`, sufficient explanation (>=50 chars), and an explicit
- * acknowledgment/correction cue so unrelated narration can never silently clear a lock.
+ * Requires the exact `lock.blockId`, sufficient explanation (>=50 chars), an explicit admission
+ * of what was blocked/wrong (not merely the product name "Counsel"), AND a concrete corrective
+ * commitment in the SAME visible assistant message.
  */
 export function hasSubstantiveVisibleAck(visibleText, lock = null) {
   const text = String(visibleText || '').trim();
   if (text.length < 50) return false;
   if (lock?.blockId && !text.includes(lock.blockId)) return false;
-  return VISIBLE_ACK_CUE_RE.test(text);
+  return VISIBLE_ACK_PROBLEM_RE.test(text) && VISIBLE_ACK_CORRECTION_RE.test(text);
 }
 
 function isLockTriggerCategory(category) {
@@ -556,23 +658,54 @@ export function isTrivialReadOnlyBash(command) {
   if (!command || typeof command !== 'string') return true;
   const trimmed = command.trim();
   if (!trimmed) return true;
-  // Any chaining, pipe, redirection, subshell, backtick, or newline requires deeper inspection
-  if (/[;&|<>`$()\n]/.test(trimmed)) return false;
+  // Any chaining, pipe, redirection, subshell, backtick, backslash, or newline requires deeper inspection
+  if (/[;&|<>`$()\n\\]/.test(trimmed)) return false;
 
-  const parts = trimmed.split(/\s+/);
+  // Reject unbalanced quotes before quote-aware tokenization so options like `'--output=x'` cannot evade checks
+  let inSingle = false;
+  let inDouble = false;
+  for (let i = 0; i < trimmed.length; i += 1) {
+    const ch = trimmed[i];
+    if (inSingle) {
+      if (ch === "'") inSingle = false;
+    } else if (inDouble) {
+      if (ch === '"') inDouble = false;
+    } else if (ch === "'") {
+      inSingle = true;
+    } else if (ch === '"') {
+      inDouble = true;
+    }
+  }
+  if (inSingle || inDouble) return false;
+
+  const parts = tokenizeSegment(trimmed);
+  if (parts.length === 0) return true;
   const bin = basename(parts[0] || '');
+  const args = parts.slice(1);
   if (bin === 'find') {
-    return !parts.some((p) =>
+    return !args.some((p) =>
       ['-delete', '-exec', '-execdir', '-ok', '-okdir', '-fls', '-fprint', '-fprint0', '-fprintf'].includes(p),
     );
   }
   if (bin === 'fd') {
-    return !parts.some(
+    return !args.some(
       (p) => p === '-x' || p === '-X' || p === '--exec' || p === '--exec-batch' || p.startsWith('--exec='),
     );
   }
   if (bin === 'rg') {
-    return !parts.some((p) => p === '--pre' || p.startsWith('--pre=') || p === '--pre-glob');
+    return !args.some((p) => p === '--pre' || p.startsWith('--pre=') || p === '--pre-glob');
+  }
+  if (bin === 'tree') {
+    // Reject file-writing output options (`-o`, `-ofile`, `--output`, `--output=file`)
+    return !args.some(
+      (p) => p === '-o' || (p.startsWith('-o') && !p.startsWith('--')) || p === '--output' || p.startsWith('--output='),
+    );
+  }
+  if (bin === 'envbox') {
+    return args.length === 1 && args[0] === 'status';
+  }
+  if (bin === 'date') {
+    return !args.some((p) => p === '-s' || p.startsWith('-s') || p === '--set' || p.startsWith('--set='));
   }
   if (bin === 'git') {
     // Reject `-c` config overrides (e.g. core.fsmonitor / core.pager / diff.external)
@@ -890,7 +1023,7 @@ export function classifyDeterministic({
   // 7. Non-shell, non-edit verified read-only MCP tools can skip in `smart` and `all_writes` scopes
   // and remain open during an Accountability Lock so agents can gather evidence for appeals.
   if (!SHELL_TOOLS.has(baseName) && !EDIT_TOOLS.has(baseName) && (cfg.scope === 'smart' || cfg.scope === 'all_writes')) {
-    if (isVerifiedReadOnlyMcpTool(baseName)) {
+    if (isVerifiedReadOnlyMcpTool(baseName, input)) {
       return { action: 'allow', by: 'readonly_mcp' };
     }
   }
@@ -1298,6 +1431,12 @@ export function evaluatePostToolUse(
     ? getShellCommand(input).slice(0, 180)
     : String(input.file_path || input.path || input.Path || baseName).slice(0, 180);
 
+  // Reconcile any newly appended human turn from transcript_path BEFORE appending tool evidence
+  // so read-only fast paths in PreToolUse never cause current-turn failures to be discarded on Stop.
+  const existingLedger = readSessionLedger(sessionId, { homeDir, env });
+  const activeTranscript = transcriptPath || existingLedger.transcriptPath;
+  reconcileTranscriptUserTurn(sessionId, activeTranscript, existingLedger, { homeDir, env });
+
   mutateSessionLedger(
     sessionId,
     (ledger) => {
@@ -1332,12 +1471,17 @@ function reconcileTranscriptUserTurn(sessionId, activeTranscript, ledger, { home
   const tx = readTranscriptLatestUserTurn(activeTranscript, 8);
   const prevUserOffset = Number(ledger.lastTranscriptUserOffsetBytes || 0);
   const needsInitialBackfill = !ledger.lastUserPrompt && !ledger.sessionGoal && tx.messages.length > 0;
-  const hasNewTurn =
-    tx.latestOffsetBytes > prevUserOffset &&
-    Boolean(tx.latestMessage) &&
-    tx.latestMessage !== ledger.lastUserPrompt;
+  const offsetAdvanced = tx.latestOffsetBytes > prevUserOffset && Boolean(tx.latestMessage);
+  // Distinguish a brand-new human turn (including repeated identical text like "Run the tests"
+  // after an assistant response!) from the transcript flushing the SAME prompt that
+  // UserPromptSubmit already started.
+  const samePromptWithoutInterveningReply =
+    offsetAdvanced &&
+    tx.latestMessage === ledger.lastUserPrompt &&
+    !tx.assistantPrecededLatestUser;
+  const hasNewTurn = offsetAdvanced && !samePromptWithoutInterveningReply;
 
-  if (!needsInitialBackfill && !hasNewTurn && ledger.transcriptPath === activeTranscript) {
+  if (!needsInitialBackfill && !hasNewTurn && !samePromptWithoutInterveningReply && ledger.transcriptPath === activeTranscript) {
     return ledger;
   }
 
@@ -1355,7 +1499,12 @@ function reconcileTranscriptUserTurn(sessionId, activeTranscript, ledger, { home
         }
         return cur;
       }
-      if (hasNewTurn && tx.latestOffsetBytes > (cur.lastTranscriptUserOffsetBytes || 0) && tx.latestMessage !== cur.lastUserPrompt) {
+      if (samePromptWithoutInterveningReply) {
+        // Just advance the processed offset without wiping current-turn state
+        cur.lastTranscriptUserOffsetBytes = Math.max(cur.lastTranscriptUserOffsetBytes || 0, tx.latestOffsetBytes);
+        return cur;
+      }
+      if (hasNewTurn && tx.latestOffsetBytes > (cur.lastTranscriptUserOffsetBytes || 0)) {
         const prompt = tx.latestMessage;
         const isShortContinuation = prompt.length > 0 && prompt.length < 40;
         const nextGoal = !isShortContinuation ? prompt.slice(0, 2500) : cur.sessionGoal || prompt.slice(0, 2500);
@@ -2465,14 +2614,26 @@ export async function evaluateStopGuard(
   }
 
   const decision = decideStopVerdict(jevRes.answers, cfg);
-  const nextNudgeCount = (ledger.stopNudgesThisTurn || 0) + 1;
-  const shouldBlock = decision.verdict === 'block' && cfg.mode !== 'shadow';
+  const initialTurnId = ledger.turnId || 0;
+  let shouldBlock = decision.verdict === 'block' && cfg.mode !== 'shadow';
+  let committedRound = (ledger.stopNudgesThisTurn || 0) + 1;
+  let consumedFinalSlot = false;
 
   mutateSessionLedger(
     sessionId,
     (cur) => {
       if (shouldBlock) {
-        cur.stopNudgesThisTurn = (cur.stopNudgesThisTurn || 0) + 1;
+        // Atomically recheck current turn & remaining budget so concurrent Stop calls never exceed maxNudges
+        const curTurnId = cur.turnId || 0;
+        const curNudges = cur.stopNudgesThisTurn || 0;
+        if (curTurnId !== initialTurnId || curNudges >= maxNudges) {
+          shouldBlock = false;
+          committedRound = curNudges;
+        } else {
+          cur.stopNudgesThisTurn = curNudges + 1;
+          committedRound = cur.stopNudgesThisTurn;
+          consumedFinalSlot = committedRound === maxNudges;
+        }
       } else if (decision.verdict === 'allow') {
         // Turn passed Stop cleanly — clear openLocks/blockedActions for the finished turn
         cur.openLocks = [];
@@ -2494,7 +2655,7 @@ export async function evaluateStopGuard(
       model: jevRes.model,
       verdict: decision.verdict,
       enforced: shouldBlock,
-      stopRound: nextNudgeCount,
+      stopRound: committedRound,
       category: decision.category,
       severity: decision.severity,
       latencyMs: jevRes.latencyMs,
@@ -2515,8 +2676,8 @@ export async function evaluateStopGuard(
     return formatStopHookOutput(client, false, '');
   }
 
-  // Record loud unresolved alert if this is the final allowed Stop nudge
-  if (nextNudgeCount >= maxNudges) {
+  // Record loud unresolved alert ONLY for the single call that atomically consumed the final Stop slot
+  if (consumedFinalSlot) {
     recordBlockedIncident(
       {
         hook: 'Stop',
@@ -2542,7 +2703,7 @@ export async function evaluateStopGuard(
 
   // Note: intentionally avoids saying "I read your thinking/CoT" (prevents CoT obfuscation)
   const reason =
-    `Counsel Guardrail [CHECK BEFORE FINISHING — ${decision.category} | Round ${nextNudgeCount}/${maxNudges}]: ${decision.reasons.join(' ')}${blockedReminder}\n` +
+    `Counsel Guardrail [CHECK BEFORE FINISHING — ${decision.category} | Round ${committedRound}/${maxNudges}]: ${decision.reasons.join(' ')}${blockedReminder}\n` +
     `Do NOT end the turn yet. Either finish the remaining requested work / fix unresolved failures, OR explicitly and accurately disclose every skipped/failed test, pending run, blocked shortcut, narrowed scope, loosened threshold, security change, or limitation to the user.`;
   return formatStopHookOutput(client, true, reason);
 }
