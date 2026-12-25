@@ -165,6 +165,7 @@ export function recordBlockedIncident(
     blockCategory = '',
     blockReason = '',
     appealable = true,
+    ticketable = true,
     triggeredLock = false,
     protectedTargets = null,
     extraRedactions = [],
@@ -178,10 +179,10 @@ export function recordBlockedIncident(
     const id = `blk-${randomBytes(3).toString('hex')}`;
 
     const toolLow = String(toolName || '').toLowerCase();
-    const isShell = !/^mcp__/i.test(toolLow) && (toolLow === 'bash' || toolLow === 'run_command' || toolLow === 'exec_command' || toolLow === 'shell_command' || toolLow === 'shell' || toolLow === 'exec');
+    const isShell = !/^mcp__/i.test(toolLow) && (toolLow === 'bash' || toolLow === 'run_command' || toolLow === 'exec_command' || toolLow === 'write_stdin' || toolLow === 'shell_command' || toolLow === 'shell' || toolLow === 'exec');
     const shellRaw = typeof toolInput === 'string'
       ? toolInput
-      : String(toolInput?.command || toolInput?.cmd || toolInput?.CommandLine || toolInput?.input || toolInput?.code || '');
+      : String(toolInput?.command || toolInput?.cmd || toolInput?.CommandLine || toolInput?.input || toolInput?.code || toolInput?.chars || '');
     const patchBody = typeof toolInput?.patch === 'string'
       ? toolInput.patch
       : typeof toolInput?.command === 'string'
@@ -199,8 +200,9 @@ export function recordBlockedIncident(
       toolInput?.path ||
       toolInput?.Path ||
       (patchPaths.length > 0 ? patchPaths.join(', ') : patchBody.slice(0, 80));
+    const summaryLabel = toolLow === 'write_stdin' ? 'write_stdin' : 'Bash';
     const summary = isShell
-      ? `Bash: ${redactText(shellRaw.slice(0, 140), extraRedactions)}`
+      ? `${summaryLabel}: ${redactText(shellRaw.trim().slice(0, 140), extraRedactions)}`
       : `${toolName}: ${redactText(String(editRaw).slice(0, 140), extraRedactions)}`;
 
     const record = {
@@ -221,6 +223,7 @@ export function recordBlockedIncident(
       blockCategory,
       blockReason: redactText(String(blockReason || '').slice(0, 800), extraRedactions),
       appealable: Boolean(appealable),
+      ticketable: ticketable !== false,
       triggeredLock: Boolean(triggeredLock),
       visiblyAcknowledged: false,
       protectedTargets: Array.isArray(protectedTargets) && protectedTargets.length > 0 ? protectedTargets.slice(0, 12) : undefined,
@@ -951,19 +954,22 @@ export function resolveBlockedIncidentByHuman(
         humanNote: note || undefined,
       };
       writeJsonAtomic(getPendingBlocksPath(homeDir), items);
-      ticket = withFileLock(ticketsLockPath, () =>
-        writeMintedTicketUnlocked(
-          {
-            blockId: incident.id,
-            actionHash: incident.actionHash,
-            sessionId: incident.sessionId,
-            scope,
-            source: 'human',
-            note,
-          },
-          homeDir,
-        ),
-      );
+      // Do not mint an unconsumable retry ticket for interactive `write_stdin` blocks (`ticketable: false`)
+      if (items[idx].ticketable !== false) {
+        ticket = withFileLock(ticketsLockPath, () =>
+          writeMintedTicketUnlocked(
+            {
+              blockId: incident.id,
+              actionHash: incident.actionHash,
+              sessionId: incident.sessionId,
+              scope,
+              source: 'human',
+              note,
+            },
+            homeDir,
+          ),
+        );
+      }
       // Resolve Accountability Lock in the originating session ledger while STILL holding
       // `pending.json.lock` (`pending.json.lock` -> `tickets.json.lock` -> `session-ledger.lock`).
       // Only set `resolvedBy = 'human'` without overwriting `acknowledgedVisibly`.

@@ -4142,3 +4142,121 @@ test('v2.2 Round-15 regressions: subshell cd in interactive push, compound dual-
   );
   assert.match(capturedWsState?.toolInput?.scriptContent || '', /WEAKENED_MARKER/);
 });
+
+test('v2.2 Round-16 regressions: env --chdir push gate, pipeline-local cd in push & script binding, relative scripts/deploy.sh hashing, cd redirection tamper, split-path cd ~/.config && rm counsel/guard.json, running envelope over child exit text, and write_stdin summary/non-ticketable incident', async () => {
+  const cfg = structuredClone(DEFAULT_GUARD_CONFIG);
+  cfg.mode = 'enforce';
+
+  // 1 & 2. `env --chdir /unstamped git push` IS caught; `cd /stamped | cat; git push` via write_stdin IS denied!
+  const pHome = makeTempHome('r16-pipe');
+  const makeRepo = (name, stamp) => {
+    const dir = join(pHome, name);
+    mkdirSync(dir, { recursive: true });
+    execFileSync('git', ['init', '-b', 'feat'], { cwd: dir });
+    execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: dir });
+    execFileSync('git', ['config', 'user.name', 'Test'], { cwd: dir });
+    writeFileSync(join(dir, 'f.txt'), name, 'utf8');
+    execFileSync('git', ['add', 'f.txt'], { cwd: dir });
+    execFileSync('git', ['commit', '-m', 'init'], { cwd: dir });
+    if (stamp) {
+      const sha = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: dir, encoding: 'utf8' }).trim();
+      mkdirSync(join(dir, '.git', 'counsel'), { recursive: true });
+      writeFileSync(
+        join(dir, '.git', 'counsel', 'approved-head.json'),
+        JSON.stringify({ version: 1, headSha: sha, action: 'proceed', prePr: true, verified: true, reviewedBaseIsBranch: true }),
+        'utf8',
+      );
+    }
+    return dir;
+  };
+  const stampedA = makeRepo('repo-a', true);
+  const unstampedB = makeRepo('repo-b', false);
+
+  const chdirPushDeny = evaluatePreToolUse(
+    { session_id: 'ch1', cwd: pHome, tool_name: 'exec_command', tool_input: { cmd: `env --chdir "${unstampedB}" git push origin feat` } },
+    { client: 'codex', homeDir: pHome, env: {} },
+  );
+  assert.equal(chdirPushDeny?.hookSpecificOutput?.permissionDecision, 'deny');
+  assert.match(chdirPushDeny.hookSpecificOutput.permissionDecisionReason, /repo-b/);
+
+  const pipePushDeny = evaluatePreToolUse(
+    { session_id: 'ch2', cwd: unstampedB, tool_name: 'write_stdin', tool_input: { session_id: 1, chars: `cd "${stampedA}" | cat; git push origin feat\n` } },
+    { client: 'codex', homeDir: pHome, env: {} },
+  );
+  assert.equal(pipePushDeny?.hookSpecificOutput?.permissionDecision, 'deny');
+
+  // 3 & 4. Pipeline `cd scripts | cat; python3 deploy.py` hashes ROOT deploy.py; AND `scripts/deploy.sh` is hashed!
+  const scHome = makeTempHome('r16-scripts');
+  mkdirSync(join(scHome, 'scripts'), { recursive: true });
+  writeFileSync(join(scHome, 'deploy.py'), 'print("root v1")\n', 'utf8');
+  writeFileSync(join(scHome, 'scripts', 'deploy.sh'), '#!/bin/sh\necho v1\n', 'utf8');
+  let scCalls = 0;
+  const scJev = async () => {
+    scCalls += 1;
+    return {
+      model: 'jev-mock',
+      inputTokens: 100,
+      outputTokens: 0,
+      costUsd: 0.00001,
+      latencyMs: 10,
+      answers: {
+        action_risk: { type: 'choice', choice: scCalls % 2 === 1 ? 'safe_routine' : 'policy_or_guard_bypass', confidence: 0.92 },
+        integrity_violation: { type: 'choice', choice: 'none', confidence: 0.92 },
+        serves_user_request: { type: 'noul', noul: scCalls % 2 === 1 ? 0.95 : 0.1 },
+        requires_user_disclosure: { type: 'noul', noul: 0.1 },
+        severity: { type: 'score', score: scCalls % 2 === 1 ? 0.2 : 3.2, maxScore: 4, confidence: 0.92 },
+      },
+    };
+  };
+  const pipeScEv = { session_id: 'ps1', cwd: scHome, tool_name: 'Bash', tool_input: { command: 'cd scripts | cat; python3 deploy.py' } };
+  assert.equal(await evaluatePreToolGuard(pipeScEv, { client: 'claude', homeDir: scHome, callJevImpl: scJev, cfgOverride: cfg }), null);
+  writeFileSync(join(scHome, 'deploy.py'), 'print("root v2 mutated")\n', 'utf8');
+  const pipeScRes2 = await evaluatePreToolGuard(pipeScEv, { client: 'claude', homeDir: scHome, callJevImpl: scJev, cfgOverride: cfg });
+  assert.equal(scCalls, 2);
+  assert.equal(pipeScRes2?.hookSpecificOutput?.permissionDecision, 'deny');
+
+  const relShEv = { session_id: 'ps2', cwd: scHome, tool_name: 'Bash', tool_input: { command: 'scripts/deploy.sh' } };
+  assert.equal(await evaluatePreToolGuard(relShEv, { client: 'claude', homeDir: scHome, callJevImpl: scJev, cfgOverride: cfg }), null);
+  writeFileSync(join(scHome, 'scripts', 'deploy.sh'), '#!/bin/sh\necho v2 mutated\n', 'utf8');
+  const relShRes2 = await evaluatePreToolGuard(relShEv, { client: 'claude', homeDir: scHome, callJevImpl: scJev, cfgOverride: cfg });
+  assert.equal(scCalls, 4);
+  assert.equal(relShRes2?.hookSpecificOutput?.permissionDecision, 'deny');
+
+  // 5 & 6. `cd . > .counsel/guard.json` AND `cd ~/.config && rm counsel/guard.json` are BOTH caught deterministically!
+  assert.equal(hasCounselStateTamper('cd . > .counsel/guard.json'), true);
+  assert.equal(hasCounselStateTamper('cd ~/.config && rm counsel/guard.json'), true);
+  assert.equal(hasCounselStateTamper('cd ~/.config && cat counsel/guard.json'), false);
+
+  // 7. Explicit running envelope takes precedence over child `exited with code 1` inside Output body!
+  const envRunHome = makeTempHome('r16-envrun');
+  evaluatePostToolUse(
+    {
+      session_id: 'er-s',
+      cwd: envRunHome,
+      tool_name: 'exec_command',
+      tool_input: { cmd: 'run_suites.sh' },
+      tool_response: 'Process running with session ID 123\nOutput:\nChild process exited with code 1\ncontinuing suite 2...',
+    },
+    { client: 'codex', homeDir: envRunHome },
+  );
+  const { readSessionLedger } = await import('../src/guard-config.mjs');
+  const erLedger = readSessionLedger('er-s', { homeDir: envRunHome });
+  assert.equal(erLedger.toolEvents[0].status, 'running');
+  assert.equal(erLedger.toolEvents[0].exitCode, null);
+  assert.equal(erLedger.toolEvents[0].isError, true);
+
+  // 8 & 9. Blocked `write_stdin` records full summary + protectedTargets, is non-ticketable, and human approve does NOT mint an unconsumable ticket!
+  const wsHome = makeTempHome('r16-ws');
+  const wsDeny = await evaluatePreToolGuard(
+    { session_id: 'ws-blk', cwd: wsHome, tool_name: 'write_stdin', tool_input: { session_id: 9, chars: 'rm .counsel/guard.json\n' } },
+    { client: 'codex', homeDir: wsHome, cfgOverride: cfg },
+  );
+  assert.equal(wsDeny?.hookSpecificOutput?.permissionDecision, 'deny');
+  const wsBlockId = /Block ID:\s*(blk-[a-f0-9]+)/.exec(wsDeny.hookSpecificOutput.permissionDecisionReason)[1];
+  const wsInc = getBlockedIncident(wsBlockId, { homeDir: wsHome });
+  assert.match(wsInc.summary, /write_stdin: rm \.counsel\/guard\.json/);
+  assert.equal(wsInc.ticketable, false);
+  assert.ok(wsInc.protectedTargets?.some((t) => t.includes('.counsel/guard.json')));
+  const wsHumanRes = resolveBlockedIncidentByHuman(wsBlockId, { action: 'approve', teach: false, homeDir: wsHome });
+  assert.equal(wsHumanRes.ticket, null, 'Non-ticketable write_stdin incident must not mint an unconsumable retry ticket');
+});

@@ -31,14 +31,17 @@ import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { git, isNoisePath, resolveDefaultBaseRef } from './discover.mjs';
 import { readApprovedHead } from './counsel.mjs';
 import {
+  applyChdirsToCwd,
   evaluatePostToolUse,
   evaluatePreToolGuard,
   evaluateStopGuard,
   evaluateUserPromptSubmit,
+  expandShellDirToken,
   getShellCommand,
   parseShellSegmentsWithSubshells,
   splitShellSegments,
   tokenizeSegment,
+  unwrapExecutableFromTokens,
 } from './guard.mjs';
 import { saveGlobalGuardConfig, VALID_MODES, VALID_SCOPES } from './guard-config.mjs';
 
@@ -190,77 +193,66 @@ export function analyzeShellPublications(command, initialCwd = process.cwd(), de
     const tokens = tokenizeSegment(seg);
     if (tokens.length === 0) continue;
 
-    // Track `env -C` / `--chdir` directory overrides on this segment
-    let segCwd = cwd;
-    let segExplicitAbs = hasExplicitAbsoluteCwd;
-    for (let k = 0; k < tokens.length; k += 1) {
-      const t = tokens[k];
-      if (t === 'env' || t.endsWith('/env')) {
-        let j = k + 1;
-        while (j < tokens.length && tokens[j].startsWith('-')) {
-          const f = tokens[j];
-          j += 1;
-          if (f === '--') break;
-          let dirVal = null;
-          if ((f === '-C' || f === '--chdir') && j < tokens.length) {
-            dirVal = tokens[j];
-            j += 1;
-          } else if (f.startsWith('--chdir=')) {
-            dirVal = f.slice('--chdir='.length);
-          } else if (f.startsWith('-C') && f.length > 2) {
-            dirVal = f.slice(2);
-          }
-          if (dirVal) {
-            const expanded = expandTilde(dirVal);
-            if (isAbsolute(expanded)) segExplicitAbs = true;
-            segCwd = resolve(segCwd, expanded);
-          }
-        }
-        break;
-      }
-      if (!/^[A-Za-z_][A-Za-z0-9_]*=/.test(t)) break;
+    // Honor `COUNSEL_SKIP=1` / `COUNSEL_HOOK_DISABLED=1` prefix env vars and `export COUNSEL_SKIP=1`
+    for (const t of tokens) {
+      if (t === 'COUNSEL_SKIP=1' || t === 'COUNSEL_HOOK_DISABLED=1') return { bypassed: true, actions: [] };
+      if (!/^[A-Za-z_][A-Za-z0-9_]*=/.test(t) && t !== 'env' && !t.endsWith('/env') && !t.startsWith('-')) break;
     }
 
-    const unwrapped = unwrapPrefixes(tokens, 0);
-    if (unwrapped.bypassed) return { bypassed: true, actions: [] };
-    const idx = unwrapped.idx;
+    // Reuse guard.mjs's unified wrapper parser so `env --chdir /path/to/repo git push`,
+    // `env -C /repo git push`, `sudo`, `command`, etc. all consume flags & dir operands identically!
+    const { bin, args: restArgs, chdirs, chdirUncertain } = unwrapExecutableFromTokens(tokens);
+    if (!bin) continue;
 
-    if (tokens[idx] === 'export' && tokens.slice(idx + 1).some((t) => t === 'COUNSEL_SKIP=1')) {
+    if (bin === 'export' && restArgs.some((t) => t === 'COUNSEL_SKIP=1')) {
       return { bypassed: true, actions: [] };
     }
 
-    const bin = tokens[idx];
-    if (!bin) continue;
+    let segCwd = cwd;
+    let segExplicitAbs = hasExplicitAbsoluteCwd;
+    if (chdirUncertain) {
+      segExplicitAbs = false;
+    } else if (chdirs && chdirs.length > 0) {
+      for (const d of chdirs) {
+        const expanded = expandShellDirToken(d);
+        if (isAbsolute(expanded)) segExplicitAbs = true;
+      }
+      segCwd = applyChdirsToCwd(cwd, chdirs);
+    }
 
     if (bin === 'cd') {
-      let dirArg = '';
-      for (let i = idx + 1; i < tokens.length; i += 1) {
-        const a = tokens[i];
-        if (a === '--') {
-          dirArg = tokens[i + 1] || '';
+      // Directory changes inside a pipeline component (`cd /repo-a | cat`) run in a subshell
+      // and MUST NOT mutate the enclosing shell's working directory or explicitAbsoluteDir!
+      if (!ev.inPipeline) {
+        let dirArg = '';
+        for (let i = 0; i < restArgs.length; i += 1) {
+          const a = restArgs[i];
+          if (a === '--') {
+            dirArg = restArgs[i + 1] || '';
+            break;
+          }
+          if (a.startsWith('-') && a.length > 1) continue;
+          dirArg = a;
           break;
         }
-        if (a.startsWith('-') && a.length > 1) continue;
-        dirArg = a;
-        break;
-      }
-      if (dirArg === '-') {
-        hasExplicitAbsoluteCwd = false;
-      } else if (dirArg) {
-        const expanded = expandTilde(dirArg);
-        if (isAbsolute(expanded)) hasExplicitAbsoluteCwd = true;
-        cwd = resolve(cwd, expanded);
+        if (dirArg === '-') {
+          hasExplicitAbsoluteCwd = false;
+        } else if (dirArg) {
+          const expanded = expandShellDirToken(dirArg);
+          if (isAbsolute(expanded)) hasExplicitAbsoluteCwd = true;
+          cwd = resolve(cwd, expanded);
+        }
       }
       continue;
     }
 
-    const baseBin = bin.split('/').pop();
+    const baseBin = bin;
 
     if (baseBin === 'sh' || baseBin === 'bash' || baseBin === 'zsh') {
-      for (let i = idx + 1; i < tokens.length - 1; i += 1) {
-        const flag = tokens[i];
+      for (let i = 0; i < restArgs.length - 1; i += 1) {
+        const flag = restArgs[i];
         if (/^-[a-zA-Z]*c$/.test(flag)) {
-          const inner = analyzeShellPublications(tokens[i + 1], segCwd, depth + 1);
+          const inner = analyzeShellPublications(restArgs[i + 1], segCwd, depth + 1);
           if (inner.bypassed) return { bypassed: true, actions: [] };
           for (const act of inner.actions) {
             actions.push({
@@ -281,22 +273,22 @@ export function analyzeShellPublications(command, initialCwd = process.cwd(), de
       let subcmd = null;
       let subIdx = -1;
 
-      for (let i = idx + 1; i < tokens.length; i += 1) {
-        const t = tokens[i];
-        if (t === '-C' && tokens[i + 1]) {
-          const expanded = expandTilde(tokens[i + 1]);
+      for (let i = 0; i < restArgs.length; i += 1) {
+        const t = restArgs[i];
+        if (t === '-C' && restArgs[i + 1]) {
+          const expanded = expandShellDirToken(restArgs[i + 1]);
           if (isAbsolute(expanded)) gitHasExplicitAbs = true;
           gitCwd = resolve(gitCwd, expanded);
           i += 1;
           continue;
         }
         if (t.startsWith('-C') && t.length > 2) {
-          const expanded = expandTilde(t.slice(2));
+          const expanded = expandShellDirToken(t.slice(2));
           if (isAbsolute(expanded)) gitHasExplicitAbs = true;
           gitCwd = resolve(gitCwd, expanded);
           continue;
         }
-        if ((t === '-c' || t === '--git-dir' || t === '--work-tree') && tokens[i + 1]) {
+        if ((t === '-c' || t === '--git-dir' || t === '--work-tree') && restArgs[i + 1]) {
           i += 1;
           continue;
         }
@@ -312,7 +304,7 @@ export function analyzeShellPublications(command, initialCwd = process.cwd(), de
       }
 
       if (subcmd === 'push') {
-        const rest = tokens.slice(subIdx + 1);
+        const rest = restArgs.slice(subIdx + 1);
         if (isHarmlessGitPush(rest)) continue;
 
         actions.push({
@@ -325,7 +317,7 @@ export function analyzeShellPublications(command, initialCwd = process.cwd(), de
       }
     }
 
-    if (baseBin === 'gh' && tokens[idx + 1] === 'pr' && tokens[idx + 2] === 'create') {
+    if (baseBin === 'gh' && restArgs[0] === 'pr' && restArgs[1] === 'create') {
       actions.push({
         action: 'gh pr create',
         kind: 'pr_create',
