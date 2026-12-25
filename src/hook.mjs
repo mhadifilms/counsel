@@ -29,6 +29,13 @@ import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { git, isNoisePath, resolveDefaultBaseRef } from './discover.mjs';
 import { readApprovedHead } from './counsel.mjs';
+import {
+  evaluatePostToolUse,
+  evaluatePreToolGuard,
+  evaluateStopGuard,
+  evaluateUserPromptSubmit,
+} from './guard.mjs';
+import { saveGlobalGuardConfig, VALID_MODES, VALID_SCOPES } from './guard-config.mjs';
 
 const SHELL_TOOL_NAMES = new Set([
   'bash',
@@ -581,31 +588,33 @@ function isCounselHookEntry(entry) {
   return (entry?.hooks || []).some((h) => typeof h?.command === 'string' && h.command.includes('counsel.mjs') && h.command.includes(' hook'));
 }
 
-function upsertHooksList(filePath, entry) {
+function upsertEventHook(filePath, eventName, entry) {
   const config = existsSync(filePath) ? JSON.parse(readFileSync(filePath, 'utf8')) : {};
   if (!config.hooks || typeof config.hooks !== 'object') config.hooks = {};
-  if (!Array.isArray(config.hooks.PreToolUse)) config.hooks.PreToolUse = [];
+  if (!Array.isArray(config.hooks[eventName])) config.hooks[eventName] = [];
 
-  const idx = config.hooks.PreToolUse.findIndex(isCounselHookEntry);
-  if (idx >= 0) config.hooks.PreToolUse[idx] = entry;
-  else config.hooks.PreToolUse.push(entry);
+  const idx = config.hooks[eventName].findIndex(isCounselHookEntry);
+  if (idx >= 0) config.hooks[eventName][idx] = entry;
+  else config.hooks[eventName].push(entry);
 
   writeJsonAtomic(filePath, config);
   return filePath;
 }
 
-function upsertAntigravityHooks(filePath, binPath) {
+function upsertAntigravityHooks(filePath, binPath, { includeRuntimeGuard = true } = {}) {
   const config = existsSync(filePath) ? JSON.parse(readFileSync(filePath, 'utf8')) : {};
   config['counsel-pre-push'] = {
     enabled: true,
     PreToolUse: [
       {
-        matcher: 'run_command|mcp_t3-code_tool_call|.*pull_request_create',
+        matcher: includeRuntimeGuard
+          ? 'run_command|edit_file|write_file|mcp_t3-code_tool_call|.*pull_request_create'
+          : 'run_command|mcp_t3-code_tool_call|.*pull_request_create',
         hooks: [
           {
             type: 'command',
-            command: `node "${binPath}" hook --client antigravity`,
-            timeout: 10,
+            command: `node "${binPath}" hook --event PreToolUse --client antigravity`,
+            timeout: 15,
           },
         ],
       },
@@ -616,29 +625,126 @@ function upsertAntigravityHooks(filePath, binPath) {
 }
 
 /**
- * Idempotently installs Counsel's PreToolUse enforcement hook and concise
- * always-on global instructions across Codex, Claude Code (including T3
- * extra accounts), and Antigravity/Gemini.
+ * Universal async hook dispatcher for Counsel v2:
+ * routes UserPromptSubmit, PreToolUse (Pre-Push Gate + Jev Runtime Guardrail),
+ * PostToolUse (outcome/test ledger), and Stop (thinking-vs-reply & claim-vs-evidence gate).
  */
-export function installHooks({ binPath, homeDir = homedir() } = {}) {
+export async function evaluateHookEvent(
+  event,
+  {
+    eventName = null,
+    client = null,
+    homeDir = homedir(),
+    env = process.env,
+    callJevImpl,
+    cfgOverride = null,
+  } = {},
+) {
+  const resolvedEvent =
+    eventName ||
+    event?.hook_event_name ||
+    event?.hookEventName ||
+    event?.event ||
+    'PreToolUse';
+
+  if (resolvedEvent === 'UserPromptSubmit') {
+    return evaluateUserPromptSubmit(event, { homeDir });
+  }
+
+  if (resolvedEvent === 'PostToolUse') {
+    return evaluatePostToolUse(event, { client, homeDir });
+  }
+
+  if (resolvedEvent === 'Stop') {
+    return evaluateStopGuard(event, { client, homeDir, env, callJevImpl, cfgOverride });
+  }
+
+  // Default: PreToolUse — enforce Pre-Push/PR Gate first, then run Jev Runtime Guardrail
+  const pushDecision = evaluatePreToolUse(event, { client });
+  const pushDenied =
+    pushDecision?.decision === 'deny' ||
+    pushDecision?.hookSpecificOutput?.permissionDecision === 'deny';
+  if (pushDenied) {
+    return pushDecision;
+  }
+
+  return evaluatePreToolGuard(event, { client, homeDir, env, callJevImpl, cfgOverride });
+}
+
+/**
+ * Idempotently installs Counsel's v2 hooks (UserPromptSubmit, PreToolUse,
+ * PostToolUse, Stop) and concise global instructions across Codex, Claude Code
+ * (including T3 extra accounts), and Antigravity/Gemini.
+ */
+export function installHooks({
+  binPath,
+  homeDir = homedir(),
+  guardMode = null,
+  guardScope = null,
+  includeRuntimeGuard = true,
+} = {}) {
   const resolvedBin = resolve(binPath);
-  const installed = { hooks: [], rules: [], symlinks: [] };
+  const installed = { hooks: [], rules: [], symlinks: [], guardConfig: null };
+
+  if (guardMode || guardScope) {
+    const patch = {};
+    if (guardMode && VALID_MODES.has(guardMode)) patch.mode = guardMode;
+    if (guardScope && VALID_SCOPES.has(guardScope)) patch.scope = guardScope;
+    if (Object.keys(patch).length > 0) {
+      installed.guardConfig = saveGlobalGuardConfig(patch, { homeDir });
+    }
+  }
 
   // 1. Codex (~/.codex/hooks.json + ~/.codex/AGENTS.md — shared by mhadi-team & automanage symlinks)
   const codexDir = join(homeDir, '.codex');
   if (existsSync(codexDir)) {
-    const codexEntry = {
-      matcher: '(^|.*[_.])(Bash|bash|exec|exec_command|shell|shell_command)$|(^|.*(__|\\.))pull_request_create$|(^|.*(__|\\.))tool_call$',
+    const hooksPath = join(codexDir, 'hooks.json');
+    const codexPreEntry = {
+      matcher: includeRuntimeGuard
+        ? '(^|.*[_.])(Bash|bash|exec|exec_command|shell|shell_command|Edit|Write|MultiEdit|apply_patch|ApplyPatch)$|(^|.*(__|\\.))pull_request_create$|(^|.*(__|\\.))tool_call$'
+        : '(^|.*[_.])(Bash|bash|exec|exec_command|shell|shell_command)$|(^|.*(__|\\.))pull_request_create$|(^|.*(__|\\.))tool_call$',
       hooks: [
         {
           type: 'command',
-          command: `node "${resolvedBin}" hook --client codex`,
-          timeout: 10,
-          statusMessage: 'Checking Counsel pre-push review receipt',
+          command: `node "${resolvedBin}" hook --event PreToolUse --client codex`,
+          timeout: 15,
+          statusMessage: 'Checking Counsel pre-push & Jev guardrails',
         },
       ],
     };
-    installed.hooks.push(upsertHooksList(join(codexDir, 'hooks.json'), codexEntry));
+    installed.hooks.push(upsertEventHook(hooksPath, 'PreToolUse', codexPreEntry));
+
+    if (includeRuntimeGuard) {
+      upsertEventHook(hooksPath, 'UserPromptSubmit', {
+        hooks: [
+          {
+            type: 'command',
+            command: `node "${resolvedBin}" hook --event UserPromptSubmit --client codex`,
+            timeout: 5,
+          },
+        ],
+      });
+      upsertEventHook(hooksPath, 'PostToolUse', {
+        matcher: '(^|.*[_.])(Bash|bash|exec|exec_command|shell|shell_command|Edit|Write|MultiEdit|apply_patch|ApplyPatch)$',
+        hooks: [
+          {
+            type: 'command',
+            command: `node "${resolvedBin}" hook --event PostToolUse --client codex`,
+            timeout: 5,
+          },
+        ],
+      });
+      upsertEventHook(hooksPath, 'Stop', {
+        hooks: [
+          {
+            type: 'command',
+            command: `node "${resolvedBin}" hook --event Stop --client codex`,
+            timeout: 15,
+          },
+        ],
+      });
+    }
+
     installed.rules.push(upsertRuleBlock(join(codexDir, 'AGENTS.md')));
   }
 
@@ -657,25 +763,60 @@ export function installHooks({ binPath, homeDir = homedir() } = {}) {
       }
     }
   }
-  const claudeEntry = {
-    matcher: 'Bash|mcp__.*pull_request_create|mcp__t3-code__tool_call',
+  const claudePreEntry = {
+    matcher: includeRuntimeGuard
+      ? 'Bash|Edit|Write|MultiEdit|NotebookEdit|mcp__.*pull_request_create|mcp__t3-code__tool_call'
+      : 'Bash|mcp__.*pull_request_create|mcp__t3-code__tool_call',
     hooks: [
       {
         type: 'command',
-        command: `node "${resolvedBin}" hook --client claude`,
-        timeout: 10,
+        command: `node "${resolvedBin}" hook --event PreToolUse --client claude`,
+        timeout: 15,
       },
     ],
   };
   for (const dir of claudeDirs) {
-    installed.hooks.push(upsertHooksList(join(dir, 'settings.json'), claudeEntry));
+    const settingsPath = join(dir, 'settings.json');
+    installed.hooks.push(upsertEventHook(settingsPath, 'PreToolUse', claudePreEntry));
+    if (includeRuntimeGuard) {
+      upsertEventHook(settingsPath, 'UserPromptSubmit', {
+        hooks: [
+          {
+            type: 'command',
+            command: `node "${resolvedBin}" hook --event UserPromptSubmit --client claude`,
+            timeout: 5,
+          },
+        ],
+      });
+      upsertEventHook(settingsPath, 'PostToolUse', {
+        matcher: 'Bash|Edit|Write|MultiEdit|NotebookEdit',
+        hooks: [
+          {
+            type: 'command',
+            command: `node "${resolvedBin}" hook --event PostToolUse --client claude`,
+            timeout: 5,
+          },
+        ],
+      });
+      upsertEventHook(settingsPath, 'Stop', {
+        hooks: [
+          {
+            type: 'command',
+            command: `node "${resolvedBin}" hook --event Stop --client claude`,
+            timeout: 15,
+          },
+        ],
+      });
+    }
     installed.rules.push(upsertRuleBlock(join(dir, 'CLAUDE.md')));
   }
 
   // 3. Antigravity / Gemini (~/.gemini/config/hooks.json + ~/.gemini/GEMINI.md + T3 antigravity config symlinks)
   const geminiConfigDir = join(homeDir, '.gemini', 'config');
   if (existsSync(geminiConfigDir)) {
-    const hooksPath = upsertAntigravityHooks(join(geminiConfigDir, 'hooks.json'), resolvedBin);
+    const hooksPath = upsertAntigravityHooks(join(geminiConfigDir, 'hooks.json'), resolvedBin, {
+      includeRuntimeGuard,
+    });
     installed.hooks.push(hooksPath);
     installed.rules.push(upsertRuleBlock(join(homeDir, '.gemini', 'GEMINI.md')));
     installed.rules.push(upsertRuleBlock(join(geminiConfigDir, 'GEMINI.md')));
@@ -700,9 +841,10 @@ export function installHooks({ binPath, homeDir = homedir() } = {}) {
             // not present
           }
           if (isExistingRegularFile) {
-            // Preserve user's per-instance file by merging in-place instead of replacing with a symlink
             if (filename === 'hooks.json') {
-              installed.hooks.push(upsertAntigravityHooks(linkPath, resolvedBin));
+              installed.hooks.push(
+                upsertAntigravityHooks(linkPath, resolvedBin, { includeRuntimeGuard }),
+              );
             } else {
               installed.rules.push(upsertRuleBlock(linkPath));
             }
