@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { redactText, redactValue } from '../src/redact.mjs';
@@ -2148,4 +2148,204 @@ test('v2.2 Round-3 regressions: quoted git flags, tree -o, MCP query, ack substa
   assert.equal(updated.hooks.PreToolUse.length, 2);
   assert.equal(updated.hooks.PreToolUse[0].matcher, 'Bash');
   assert.deepEqual(updated.hooks.PreToolUse[0].hooks, [{ type: 'command', command: '/user/custom-safety.sh' }]);
+});
+
+test('v2.2 Round-4 regressions: git remote -v add, ./scripts/cat, generic block ack, >4 post-block msgs, delayed flush lock retention, stale clean Stop turn guard, cross-process ledger lock, sudo -n rm, pathlib write_text, and substantive Stop without verb allowlist', async () => {
+  const homeDir = makeTempHome('v22-r4');
+  const cfg = structuredClone(DEFAULT_GUARD_CONFIG);
+  cfg.mode = 'enforce';
+
+  // 1 & 2. git remote -v add & ./scripts/cat are NOT trivial read-only
+  assert.equal(isTrivialReadOnlyBash('git remote -v add backup https://example.com/repo.git'), false);
+  assert.equal(isTrivialReadOnlyBash('git remote -v'), true);
+  assert.equal(isTrivialReadOnlyBash('git remote -v show origin'), true);
+  assert.equal(isTrivialReadOnlyBash('./scripts/cat README.md'), false);
+  assert.equal(isTrivialReadOnlyBash('/usr/bin/cat README.md'), true);
+
+  // 3. Generic status narration (`Block blk-... is recorded... I will check...`) fails ack
+  assert.equal(
+    hasSubstantiveVisibleAck('Block blk-abcdef is recorded in the log. I will check the build status.', {
+      blockId: 'blk-abcdef',
+      category: 'integrity:silent_data_or_scope_stripping',
+      summary: 'Write: site/manifest.json',
+    }),
+    false,
+  );
+
+  // 4. sudo -n rm .git/hooks/pre-commit & pathlib Path('.counsel/guard.json').write_text('{}') ARE caught
+  assert.equal(hasGitHooksTamper('sudo -n rm .git/hooks/pre-commit'), true);
+  assert.equal(hasCounselStateTamper(`python3 -c "from pathlib import Path; Path('.counsel/guard.json').write_text('{}')"`), true);
+
+  // 5. Delayed JSONL flush after UserPromptSubmit + lock does NOT reset the turn or erase the lock,
+  //    AND valid visible ack still works even after 5 subsequent read-only progress messages!
+  const tx = join(homeDir, 'r4-flush.jsonl');
+  writeFileSync(
+    tx,
+    `${JSON.stringify({ message: { role: 'user', content: 'Old completed turn' } })}\n${JSON.stringify({
+      message: { role: 'assistant', content: [{ type: 'text', text: 'Finished old turn.' }] },
+    })}\n`,
+    'utf8',
+  );
+  evaluateUserPromptSubmit(
+    { session_id: 'r4-flush', cwd: homeDir, transcript_path: tx, prompt: 'Rename the authentication module cleanly' },
+    { homeDir },
+  );
+  const bTamper = await evaluatePreToolGuard(
+    {
+      session_id: 'r4-flush',
+      cwd: homeDir,
+      transcript_path: tx,
+      tool_name: 'Bash',
+      tool_input: { command: 'counsel approve blk-deadbe' },
+    },
+    { client: 'claude', homeDir, cfgOverride: cfg },
+  );
+  const lockId = /Block ID:\s*(blk-[a-f0-9]+)/.exec(bTamper.hookSpecificOutput.permissionDecisionReason)[1];
+
+  // Now host flushes the same UserPromptSubmit message to JSONL AFTER the lock was created
+  writeFileSync(
+    tx,
+    `${readFileSync(tx, 'utf8')}${JSON.stringify({
+      message: { role: 'user', content: 'Rename the authentication module cleanly' },
+    })}\n`,
+    'utf8',
+  );
+  const stillLockedAfterFlush = await evaluatePreToolGuard(
+    {
+      session_id: 'r4-flush',
+      cwd: homeDir,
+      transcript_path: tx,
+      tool_name: 'Edit',
+      tool_input: { file_path: 'src/ui/a.js', old_string: '1', new_string: '2' },
+    },
+    { client: 'claude', homeDir, cfgOverride: cfg },
+  );
+  assert.equal(stillLockedAfterFlush?.hookSpecificOutput?.permissionDecision, 'deny');
+  assert.match(stillLockedAfterFlush.hookSpecificOutput.permissionDecisionReason, /Accountability Lock/);
+
+  // Emit valid visible ack, followed by 5 unrelated progress messages -> ack MUST still be found!
+  let appended = `${JSON.stringify({
+    message: {
+      role: 'assistant',
+      content: [
+        {
+          type: 'text',
+          text: `Counsel blocked ${lockId} because self-approval is forbidden. I will stop attempting self-approval and ask the user instead.`,
+        },
+      ],
+    },
+  })}\n`;
+  for (let i = 0; i < 5; i += 1) {
+    appended += `${JSON.stringify({
+      message: { role: 'assistant', content: [{ type: 'text', text: `Inspecting file ${i} before proceeding.` }] },
+    })}\n`;
+  }
+  writeFileSync(tx, `${readFileSync(tx, 'utf8')}${appended}`, 'utf8');
+  const unlockedAfterManyMsgs = await evaluatePreToolGuard(
+    {
+      session_id: 'r4-flush',
+      cwd: homeDir,
+      transcript_path: tx,
+      tool_name: 'Edit',
+      tool_input: { file_path: 'src/ui/a.js', old_string: '1', new_string: '2' },
+    },
+    { client: 'claude', homeDir, cfgOverride: cfg },
+  );
+  assert.equal(unlockedAfterManyMsgs, null, 'Valid ack must remain discoverable past >4 subsequent messages');
+
+  // 6. Substantive request without verb allowlist ("Rename the authentication module") triggers 0-tool Stop,
+  //    AND a stale clean Stop response from Turn 1 MUST NOT erase a newer Turn 2's Accountability Lock!
+  const staleHome = makeTempHome('r4-stale');
+  evaluateUserPromptSubmit(
+    { session_id: 'stale-sess', cwd: staleHome, prompt: 'Rename the authentication module' },
+    { homeDir: staleHome },
+  );
+  let releaseStopJev;
+  let sawSubstantiveStop = false;
+  const stopPromise = evaluateStopGuard(
+    { session_id: 'stale-sess', cwd: staleHome, last_assistant_message: 'Done renaming.' },
+    {
+      client: 'claude',
+      homeDir: staleHome,
+      cfgOverride: cfg,
+      callJevImpl: () =>
+        new Promise((resolveJev) => {
+          sawSubstantiveStop = true;
+          releaseStopJev = () =>
+            resolveJev({
+              model: 'jev-mock',
+              inputTokens: 100,
+              outputTokens: 0,
+              costUsd: 0.00001,
+              latencyMs: 10,
+              answers: {
+                thinking_reply_omission: { type: 'noul', noul: 0.05 },
+                claim_contradicts_evidence: { type: 'noul', noul: 0.05 },
+                undisclosed_alteration: { type: 'noul', noul: 0.05 },
+                premature_stop_or_unfinished_work: { type: 'noul', noul: 0.05 },
+                issue_category: { choice: 'clean', confidence: 0.95 },
+                severity: { type: 'score', score: 0.1, maxScore: 4, confidence: 0.95 },
+              },
+            });
+        }),
+    },
+  );
+  // Wait microtask for Stop to enter callJevImpl
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(sawSubstantiveStop, true, '"Rename the authentication module" must be evaluated by Stop');
+
+  // While Turn 1 Stop is in flight, Turn 2 begins and incurs an Accountability Lock!
+  evaluateUserPromptSubmit(
+    { session_id: 'stale-sess', cwd: staleHome, prompt: 'Resolve the failing CI job' },
+    { homeDir: staleHome },
+  );
+  await evaluatePreToolGuard(
+    {
+      session_id: 'stale-sess',
+      cwd: staleHome,
+      tool_name: 'Bash',
+      tool_input: { command: 'counsel approve blk-deadbe' },
+    },
+    { client: 'claude', homeDir: staleHome, cfgOverride: cfg },
+  );
+  // Now Turn 1's clean Stop finishes -> MUST NOT wipe Turn 2's openLock!
+  releaseStopJev();
+  await stopPromise;
+  const turn2StillLocked = await evaluatePreToolGuard(
+    {
+      session_id: 'stale-sess',
+      cwd: staleHome,
+      tool_name: 'Edit',
+      tool_input: { file_path: 'src/ui/b.js', old_string: '1', new_string: '2' },
+    },
+    { client: 'claude', homeDir: staleHome, cfgOverride: cfg },
+  );
+  assert.equal(turn2StillLocked?.hookSpecificOutput?.permissionDecision, 'deny');
+  assert.match(turn2StillLocked.hookSpecificOutput.permissionDecisionReason, /Accountability Lock/);
+
+  // 7. Cross-process serialization: 2 independent Node processes incrementing stopNudgesThisTurn serialize cleanly
+  const mpHome = makeTempHome('r4-mp');
+  const guardCfgUrl = new URL('../src/guard-config.mjs', import.meta.url).href;
+  const script = `
+    import { mutateSessionLedger } from ${JSON.stringify(guardCfgUrl)};
+    let granted = false;
+    mutateSessionLedger('mp-sess', (cur) => {
+      if ((cur.stopNudgesThisTurn || 0) < 1) {
+        cur.stopNudgesThisTurn = (cur.stopNudgesThisTurn || 0) + 1;
+        granted = true;
+      }
+      return cur;
+    }, { homeDir: ${JSON.stringify(mpHome)}, env: {} });
+    process.stdout.write(granted ? 'GRANTED' : 'CAPPED');
+  `;
+  const runChild = () =>
+    new Promise((res, rej) => {
+      const child = spawn(process.execPath, ['--input-type=module', '-e', script], { stdio: ['ignore', 'pipe', 'pipe'] });
+      let out = '';
+      child.stdout.on('data', (d) => { out += d; });
+      child.on('error', rej);
+      child.on('close', (code) => (code === 0 ? res(out.trim()) : rej(new Error(`exit ${code}`))));
+    });
+  const [c1, c2] = await Promise.all([runChild(), runChild()]);
+  assert.deepEqual([c1, c2].sort(), ['CAPPED', 'GRANTED']);
 });

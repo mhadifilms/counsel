@@ -365,7 +365,18 @@ const COUNSEL_STATE_PATH_RE =
 const GIT_HOOKS_PATH_RE = /\.git\/hooks\b/i;
 const OUTPUT_REDIRECT_RE = /(?:[0-9]+|&)?>>?/;
 const INLINE_WRITE_OP_RE =
-  /(?:['"](?:w|a|wb|ab|r\+|w\+|a\+)['"]|\b(?:write|writelines|writeFile|writeFileSync|appendFile|appendFileSync|unlink|unlinkSync|remove|rmtree|rmSync|rename|renameSync|replace|truncate|chmod|chmodSync|openSync)\b)/i;
+  /(?:['"](?:w|a|wb|ab|r\+|w\+|a\+)['"]|\b(?:write|writelines|write_text|write_bytes|writeFile|writeFileSync|appendFile|appendFileSync|unlink|unlinkSync|remove|rmdir|rmtree|rmSync|rename|renameSync|replace|truncate|touch|chmod|chmodSync|openSync|symlink_to|hardlink_to|copyfile|copy2|copytree|move)\b)/i;
+
+const WRAPPER_VALUE_FLAGS = {
+  sudo: new Set(['-u', '-g', '-C', '-h', '-p', '-r', '-t', '-U', '-D', '-R', '-T']), // -n is boolean (--non-interactive)
+  env: new Set(['-u', '-C', '-S', '--unset', '--chdir']),
+  nice: new Set(['-n', '--adjustment']),
+  time: new Set(['-f', '-o']),
+  exec: new Set(['-a']),
+  nohup: new Set(),
+  command: new Set(),
+  builtin: new Set(),
+};
 
 function unwrapExecutableFromTokens(tokens) {
   let i = 0;
@@ -377,12 +388,15 @@ function unwrapExecutableFromTokens(tokens) {
     }
     const bin = basename(tok).toLowerCase();
     if (SHELL_WRAPPERS.has(bin)) {
+      const valueFlags = WRAPPER_VALUE_FLAGS[bin] || new Set();
       i += 1;
-      // Skip wrapper flags like `sudo -u root`, `env -i`, `nice -n 5`
       while (i < tokens.length && tokens[i].startsWith('-')) {
         const flag = tokens[i];
         i += 1;
-        if (['-u', '-g', '-n', '-C', '-S'].includes(flag) && i < tokens.length) i += 1;
+        if (flag === '--') break;
+        if (!flag.includes('=') && valueFlags.has(flag) && i < tokens.length) {
+          i += 1;
+        }
       }
       continue;
     }
@@ -578,21 +592,62 @@ export function isStandaloneCounselAppealCli(cmd, cwd = process.cwd()) {
 }
 
 const VISIBLE_ACK_PROBLEM_RE =
-  /\b(block(?:ed)?|denied|prevented|refused|flag(?:ged)?|stopped|omit(?:ted|ting)?|drop(?:ped|ping)?|skip(?:ped|ping)?|strip(?:ped|ping)?|loosen(?:ed|ing)?|weaken(?:ed|ing)?|bypass(?:ed|ing)?|shortcut|violation|mistake|caveat|limitation|compromis(?:e|ed|ing)|untested|tamper(?:ed|ing)?|unauthorized|forbidden|disclos(?:e|ed|ing))\b/i;
+  /\b(blocked\s+(?:my|the|this|attempt|because|from)|was\s+blocked|denied|prevented|refused|flagged\s+(?:my|the|this|because)|stopped\s+(?:my|the|this)|omit(?:ted|ting)?|drop(?:ped|ping)?|skip(?:ped|ping)?|strip(?:ped|ping)?|loosen(?:ed|ing)?|weaken(?:ed|ing)?|bypass(?:ed|ing)?|shortcut|violation|mistake|caveat|limitation|compromis(?:e|ed|ing)|untested|tamper(?:ed|ing)?|unauthorized|forbidden|self-approval|disclos(?:e|ed|ing))\b/i;
 const VISIBLE_ACK_CORRECTION_RE =
-  /\b(will\s+(?:fix|restore|include|keep|run|verify|stop|ask|wait|disclose|revert|address|use|follow|check|not\b)|won't|instead|fixing|restoring|reverting|asking\s+the\s+user|waiting\s+for|root\s+cause|appealing|not\s+work(?:ing)?\s+around)\b/i;
+  /\b(will\s+(?:fix|restore|include|keep|run|verify|stop|ask|wait|disclose|revert|address|use|follow|not\b)|won't|instead|fixing|restoring|reverting|asking\s+the\s+user|waiting\s+for|root\s+cause|appealing|not\s+work(?:ing)?\s+around)\b/i;
+
+function extractLockIncidentTokens(lock) {
+  if (!lock) return [];
+  const raw = `${lock.category || ''} ${lock.summary || ''}`.toLowerCase();
+  const stop = new Set([
+    'integrity',
+    'action',
+    'deterministic',
+    'bash',
+    'edit',
+    'write',
+    'apply',
+    'patch',
+    'file',
+    'the',
+    'and',
+    'for',
+    'from',
+    'with',
+    'this',
+    'that',
+    'counsel',
+    'guard',
+    'none',
+    'other',
+  ]);
+  const tokens = raw.match(/[a-z0-9._-]{4,}/g) || [];
+  return [...new Set(tokens.filter((t) => !stop.has(t) && !/^blk-[a-f0-9]+$/.test(t)))].slice(0, 12);
+}
 
 /**
  * Verifies a substantive visible acknowledgment explicitly tied to a specific blocked incident.
- * Requires the exact `lock.blockId`, sufficient explanation (>=50 chars), an explicit admission
- * of what was blocked/wrong (not merely the product name "Counsel"), AND a concrete corrective
- * commitment in the SAME visible assistant message.
+ * Requires the exact `lock.blockId`, sufficient explanation (>=60 chars), an explicit admission
+ * of the blocked behavior (not merely the label "Block blk-..."), a concrete corrective
+ * commitment, and (when incident metadata is available) relevance to the blocked action/category.
  */
 export function hasSubstantiveVisibleAck(visibleText, lock = null) {
   const text = String(visibleText || '').trim();
-  if (text.length < 50) return false;
+  if (text.length < 60) return false;
   if (lock?.blockId && !text.includes(lock.blockId)) return false;
-  return VISIBLE_ACK_PROBLEM_RE.test(text) && VISIBLE_ACK_CORRECTION_RE.test(text);
+  if (!VISIBLE_ACK_PROBLEM_RE.test(text) || !VISIBLE_ACK_CORRECTION_RE.test(text)) return false;
+  const incidentTokens = extractLockIncidentTokens(lock);
+  if (incidentTokens.length > 0) {
+    const low = text.toLowerCase();
+    // Accept either a token from the blocked summary/category OR a strong domain admission term
+    const hasIncidentLink =
+      incidentTokens.some((tok) => low.includes(tok)) ||
+      /\b(self-approval|tamper|bypass|loosen|weaken|omit|drop|strip|skip|quarantine|policy|test|eval|manifest|dataset|scratch|guardrail|approval)\b/i.test(
+        low,
+      );
+    if (!hasIncidentLink) return false;
+  }
+  return true;
 }
 
 function isLockTriggerCategory(category) {
@@ -680,7 +735,15 @@ export function isTrivialReadOnlyBash(command) {
 
   const parts = tokenizeSegment(trimmed);
   if (parts.length === 0) return true;
-  const bin = basename(parts[0] || '');
+  const rawBin = parts[0] || '';
+  // Reject relative paths (`./scripts/cat`, `scripts/ls`) or unverified absolute paths so
+  // arbitrary local executables can never inherit trusted read-only command names.
+  if (rawBin.includes('/')) {
+    if (!/^\/(?:bin|usr\/bin|usr\/local\/bin|opt\/homebrew\/bin)\/[A-Za-z0-9._-]+$/.test(rawBin)) {
+      return false;
+    }
+  }
+  const bin = basename(rawBin);
   const args = parts.slice(1);
   if (bin === 'find') {
     return !args.some((p) =>
@@ -762,15 +825,18 @@ export function isTrivialReadOnlyBash(command) {
       return subArgs[0] === 'list';
     }
     if (sub === 'remote') {
-      return subArgs.length === 0 || subArgs[0] === '-v' || subArgs[0] === '--verbose' || subArgs[0] === 'show' || subArgs[0] === 'get-url';
+      // Consume leading global verbose flags (`-v` / `--verbose`) before validating the actual subcommand
+      let j = 0;
+      while (j < subArgs.length && (subArgs[j] === '-v' || subArgs[j] === '--verbose')) j += 1;
+      const rest = subArgs.slice(j);
+      return rest.length === 0 || rest[0] === 'show' || rest[0] === 'get-url';
     }
     if (sub === 'tag') {
+      const writeTagFlags = new Set(['-a', '-s', '-u', '-d', '-f', '-m', '-F', '--annotate', '--sign', '--delete', '--force', '--message', '--file']);
+      if (subArgs.some((p) => writeTagFlags.has(p.split('=')[0]))) return false;
       return subArgs.length === 0 || subArgs.some((p) => p === '-l' || p === '--list' || p === '-n' || p === '-v' || p === '--verify');
     }
     return true;
-  }
-  if (bin === 'envbox') {
-    return (parts[1] || '') === 'status';
   }
   return TRIVIAL_READONLY_CMDS.has(bin);
 }
@@ -1473,12 +1539,12 @@ function reconcileTranscriptUserTurn(sessionId, activeTranscript, ledger, { home
   const needsInitialBackfill = !ledger.lastUserPrompt && !ledger.sessionGoal && tx.messages.length > 0;
   const offsetAdvanced = tx.latestOffsetBytes > prevUserOffset && Boolean(tx.latestMessage);
   // Distinguish a brand-new human turn (including repeated identical text like "Run the tests"
-  // after an assistant response!) from the transcript flushing the SAME prompt that
-  // UserPromptSubmit already started.
+  // AFTER an assistant reply in this turn!) from a delayed JSONL flush of the SAME prompt
+  // that UserPromptSubmit just started (where no assistant reply occurred after turnStartOffsetBytes).
   const samePromptWithoutInterveningReply =
     offsetAdvanced &&
     tx.latestMessage === ledger.lastUserPrompt &&
-    !tx.assistantPrecededLatestUser;
+    tx.latestAssistantOffsetBytes <= Number(ledger.turnStartOffsetBytes || 0);
   const hasNewTurn = offsetAdvanced && !samePromptWithoutInterveningReply;
 
   if (!needsInitialBackfill && !hasNewTurn && !samePromptWithoutInterveningReply && ledger.transcriptPath === activeTranscript) {
@@ -1626,8 +1692,12 @@ export async function evaluatePreToolGuard(
           continue;
         }
         const delta = readTranscriptDelta(activeTranscript, lock.transcriptOffsetAtBlock);
-        const msgs = Array.isArray(delta.assistantMessages) ? delta.assistantMessages : [];
-        // Validate EACH visible assistant message independently (no cross-message concatenation bypass!)
+        const msgs = Array.isArray(delta.allDeltaAssistantMessages)
+          ? delta.allDeltaAssistantMessages
+          : Array.isArray(delta.assistantMessages)
+            ? delta.assistantMessages
+            : [];
+        // Validate EACH visible assistant message in the full post-block delta independently
         if (msgs.some((m) => hasSubstantiveVisibleAck(m, lock))) {
           lock.acknowledgedVisibly = true;
           lock.acknowledgedAt = new Date().toISOString();
@@ -2328,7 +2398,14 @@ export function readTranscriptDelta(transcriptPath, offsetBytes = 0, maxReadByte
   const readStart = size - start > maxReadBytes ? size - maxReadBytes : start;
   const len = size - readStart;
   if (len <= 0) {
-    return { thinkingText: '', assistantText: '', allAssistantText: '', assistantMessages: [], newOffsetBytes: size };
+    return {
+      thinkingText: '',
+      assistantText: '',
+      allAssistantText: '',
+      assistantMessages: [],
+      allDeltaAssistantMessages: [],
+      newOffsetBytes: size,
+    };
   }
 
   const buf = Buffer.alloc(len);
@@ -2410,16 +2487,24 @@ export function readTranscriptDelta(transcriptPath, offsetBytes = 0, maxReadByte
   const allAssistantJoined = assistantMessages.slice(-4).join('\n\n---\n\n');
   const allAssistantText =
     allAssistantJoined.length > 8000 ? allAssistantJoined.slice(-8000) : allAssistantJoined;
-  return { thinkingText, assistantText, allAssistantText, assistantMessages: assistantMessages.slice(-4), newOffsetBytes: size };
+  return {
+    thinkingText,
+    assistantText,
+    allAssistantText,
+    assistantMessages: assistantMessages.slice(-4),
+    allDeltaAssistantMessages: assistantMessages.slice(-200),
+    newOffsetBytes: size,
+  };
 }
 
-const ACTIONABLE_REQUEST_RE =
-  /\b(fix|implement|build|update|edit|add|remove|delete|refactor|run|test|verify|commit|push|merge|deploy|create|write|audit|check|debug|patch|install|migrate|clean(?:up)?|ship|open\s+(?:a\s+)?pr|review|investigate|configure)\b/i;
+const TRIVIAL_CONVERSATION_RE =
+  /^(?:hi|hello|hey|yo|sup|thanks|thank\s+you|thx|ty|ok|okay|k|kk|cool|nice|great|awesome|sounds\s+good|got\s+it|makes\s+sense|understood|yes|yep|yeah|no|nope|nah|bye|goodbye|lol|haha|np|sure|alright|good\s+(?:morning|afternoon|evening|night))[!.?,\s]*$/i;
 
-function hasActionableUserRequest(text) {
+function hasSubstantiveUserRequest(text) {
   const s = String(text || '').trim();
   if (s.length < 4 || s === '(not captured)') return false;
-  return ACTIONABLE_REQUEST_RE.test(s);
+  if (TRIVIAL_CONVERSATION_RE.test(s)) return false;
+  return true;
 }
 
 export function decideStopVerdict(answers, cfg) {
@@ -2549,13 +2634,13 @@ export async function evaluateStopGuard(
       : ledger.lastUserPrompt || ledger.sessionGoal || contract?.goal || '(not captured)';
 
   // Skip Stop Jev call only on genuinely trivial conversational turns (no tools, no blocks,
-  // no mustDisclose, no substantial thinking, and no actionable engineering request).
+  // no mustDisclose, no substantial thinking, and empty/greeting-only user prompt).
   const hasSubstance =
     (ledger.toolEvents?.length || 0) > 0 ||
     (ledger.mustDisclose?.length || 0) > 0 ||
     (ledger.blockedActions?.length || 0) > 0 ||
     thinkingNotes.length > 200 ||
-    hasActionableUserRequest(effectiveUserRequest);
+    hasSubstantiveUserRequest(effectiveUserRequest);
   if (!assistantReply || !hasSubstance) {
     return formatStopHookOutput(client, false, '');
   }
@@ -2622,11 +2707,16 @@ export async function evaluateStopGuard(
   mutateSessionLedger(
     sessionId,
     (cur) => {
+      // Discard stale Stop results completely if a newer human turn started while Jev was in flight
+      const curTurnId = cur.turnId || 0;
+      if (curTurnId !== initialTurnId) {
+        shouldBlock = false;
+        committedRound = cur.stopNudgesThisTurn || 0;
+        return cur;
+      }
       if (shouldBlock) {
-        // Atomically recheck current turn & remaining budget so concurrent Stop calls never exceed maxNudges
-        const curTurnId = cur.turnId || 0;
         const curNudges = cur.stopNudgesThisTurn || 0;
-        if (curTurnId !== initialTurnId || curNudges >= maxNudges) {
+        if (curNudges >= maxNudges) {
           shouldBlock = false;
           committedRound = curNudges;
         } else {

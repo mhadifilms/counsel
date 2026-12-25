@@ -13,10 +13,14 @@
 import { createHash, randomUUID } from 'node:crypto';
 import {
   appendFileSync,
+  closeSync,
   existsSync,
   mkdirSync,
+  openSync,
   readFileSync,
   renameSync,
+  statSync,
+  unlinkSync,
   writeFileSync,
 } from 'node:fs';
 import { homedir } from 'node:os';
@@ -288,15 +292,59 @@ export function writeSessionLedger(sessionId, ledger, { homeDir = homedir(), env
   return p;
 }
 
+function acquireFileLock(lockPath, timeoutMs = 1500) {
+  mkdirSync(dirname(lockPath), { recursive: true });
+  const deadline = Date.now() + timeoutMs;
+  while (true) {
+    try {
+      const fd = openSync(lockPath, 'wx');
+      try {
+        writeFileSync(fd, `${process.pid}\n`, 'utf8');
+      } finally {
+        closeSync(fd);
+      }
+      return true;
+    } catch (err) {
+      if (err?.code !== 'EEXIST') return false;
+      // Clear stale lockfiles left by crashed processes (>5s old)
+      try {
+        const st = statSync(lockPath);
+        if (Date.now() - st.mtimeMs > 5000) {
+          unlinkSync(lockPath);
+          continue;
+        }
+      } catch {
+        continue;
+      }
+      if (Date.now() >= deadline) return false;
+      // Short synchronous sleep via Atomics.wait (0 CPU burn)
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5);
+    }
+  }
+}
+
 /**
- * Re-reads the latest ledger immediately before mutating so concurrent hooks
- * completing during a Jev await never clobber each other's toolEvents/mustDisclose.
+ * Cross-process serialized read-modify-write on the per-session ledger so concurrent
+ * hook processes completing during a Jev await never clobber toolEvents, locks, or
+ * Stop nudge budgets.
  */
 export function mutateSessionLedger(sessionId, mutator, { homeDir = homedir(), env = process.env } = {}) {
-  const latest = readSessionLedger(sessionId, { homeDir, env });
-  const next = mutator(latest) || latest;
-  writeSessionLedger(sessionId, next, { homeDir, env });
-  return next;
+  const lockPath = `${getSessionLedgerPath(sessionId, homeDir, env)}.lock`;
+  const locked = acquireFileLock(lockPath);
+  try {
+    const latest = readSessionLedger(sessionId, { homeDir, env });
+    const next = mutator(latest) || latest;
+    writeSessionLedger(sessionId, next, { homeDir, env });
+    return next;
+  } finally {
+    if (locked) {
+      try {
+        unlinkSync(lockPath);
+      } catch {
+        // already removed
+      }
+    }
+  }
 }
 
 export function appendAuditRecord(record, { homeDir = homedir(), env = process.env } = {}) {
