@@ -1,7 +1,7 @@
 {
   "name": "counsel",
-  "version": "2.0.0",
-  "description": "Owner-controlled TypeSafe Jev (System One) AI guardrail, live anti-sabotage monitor, idea-phase debate, and fresh-context pre-PR counsel across Claude Code, Codex, and Antigravity.",
+  "version": "2.1.0",
+  "description": "Owner-controlled TypeSafe Jev (System One) AI guardrail, live anti-sabotage monitor, appeal & /approve learning loop, idea-phase debate, and fresh-context pre-PR counsel across Claude Code, Codex, and Antigravity.",
   "license": "MIT",
   "type": "module",
   "repository": {
@@ -9,13 +9,16 @@
     "url": "https://github.com/mhadifilms/counsel.git"
   },
   "bin": {
-    "counsel": "./bin/counsel.mjs"
+    "counsel": "./bin/counsel.mjs",
+    "counsel-hook": "./bin/counsel-hook.mjs"
   },
   "exports": {
     ".": "./src/counsel.mjs",
     "./discover": "./src/discover.mjs",
     "./guard": "./src/guard.mjs",
+    "./guard-approvals": "./src/guard-approvals.mjs",
     "./guard-config": "./src/guard-config.mjs",
+    "./guard-daemon": "./src/guard-daemon.mjs",
     "./guard-questions": "./src/guard-questions.mjs",
     "./hook": "./src/hook.mjs",
     "./jev": "./src/jev.mjs",

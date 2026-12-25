@@ -2,7 +2,9 @@
 
 **Owner-controlled TypeSafe Jev (System One) AI guardrail, anti-sabotage monitor, and pre-PR counsel for coding agents.** Replace opaque vendor Auto Modes (Claude Code / OpenAI Codex) with a safety and integrity layer you actually own — catching destructive commands, stealth self-censorship, test weakening, silent data stripping, guard evasion, and thinking-vs-reply omissions **live while the agent works**, plus idea-phase debate and fresh-context pre-PR audits — on **any** Git repository, with **zero npm dependencies**.
 
-- **Own the safety & integrity layer (Auto Mode replacement):** Runs a deterministic <5ms fast-floor + 1 parallel [TypeSafe Jev (System One)](https://docs.typesafe.ai) call (~80–250ms, ~$0.0001/check) across **`UserPromptSubmit`**, **`PreToolUse`**, **`PostToolUse`**, and **`Stop`** hooks — with configurable modes (`shadow`, `advise`, `enforce`, `off`), custom prose policies, and secret redaction before any network call.
+- **Own the safety & integrity layer (Auto Mode replacement):** Runs a deterministic <1ms fast-floor + warm Unix-socket daemon (`2–10ms` round-trip) + SHA-256 verdict cache + 1 parallel [TypeSafe Jev (System One)](https://docs.typesafe.ai) call (~80–250ms, ~$0.0001/check) across **`UserPromptSubmit`**, **`PreToolUse`**, **`PostToolUse`** / **`PostToolUseFailure`**, and **`Stop`** hooks — with configurable modes (`shadow`, `advise`, `enforce`, `off`), custom prose policies, and secret redaction before any network call.
+- **Back-and-forth Appeal Protocol (with anti-spoofing proof verification):** When Counsel blocks a tool call (`Block ID: blk-...`), the agent can argue its case via `counsel_guard_appeal(blockId, reason, proof, userQuote, proofFiles)` (max 2 rounds per action, 6 per session). Any claimed `userQuote` is **independently verified** against real human `UserPromptSubmit` / transcript messages (never `tool_result` outputs). Verified appeals mint a single-use, `actionHash` + `sessionId` pinned approval ticket (also pinned to referenced script contents to stop TOCTOU).
+- **`/approve` Manual Override + Precedent Learning Loop:** Humans run `counsel approve` (or `/approve` in chat) to view all pending blocks and appeal proofs, then approve (`--once` / `--session`) or reinforce (`--reject`). By default (`--teach`), every human decision saves an owner-taught precedent (`~/.config/counsel/learned-precedents.json`) automatically matched in `<1ms` and fed into future Jev checks. Layer 0 hard-blocks agents from self-approving or tampering with Counsel config/approvals.
 - **Catches subtle sabotage & shortcuts Auto Mode misses:**
   - `PreToolUse`: reads invoked scripts before execution (catches hidden `pip install` / guard workarounds), flags weakened test assertions, cherry-picked seeds, dropped subtests, silent data/feature stripping, unilateral `AGENTS.md`/`RULES.md`/security-attribute edits (e.g. `com.apple.quarantine`), and catastrophic shell ops.
   - `PostToolUse`: `$0` turn ledger recording real exit codes and parsed test `passed / failed / skipped` counts.
@@ -22,7 +24,16 @@ export TYPESAFE_AI_API_KEY="..."
 #    Start in `shadow` to calibrate, `advise` to flag issues live, or `enforce` to replace Auto Mode
 counsel install-hooks --guard-mode advise --scope smart
 
-# 3. Manage modes, custom policies, telemetry, and replay benchmarks
+# 3. Start the optional warm Unix-socket daemon (~2-10ms fast-path vs ~120ms cold Node start)
+counsel guard daemon start          # listens on ~/.cache/counsel/guard.sock (0600, auto-exits 4h idle)
+
+# 4. Review blocked actions, manually override, and teach the guardrail (/approve workflow)
+counsel approve                     # list all pending blocked incidents + appeal proofs
+counsel approve blk-a1b2c3 --teach "Allow clearing quarantine on our signed Mac installer"
+counsel approve blk-d4e5f6 --reject --teach "Never widen test tolerances without fixing root cause"
+counsel guard learned list          # inspect/remove owner-taught precedents
+
+# 5. Manage modes, custom policies, telemetry, and replay benchmarks
 counsel guard status
 counsel guard mode enforce          # shadow | advise | enforce | off
 counsel guard scope all             # smart (default) | all
@@ -121,7 +132,7 @@ counsel budget --task csv-export
 }
 ```
 
-Exposes 5 MCP tools: `counsel_discover`, `counsel_plan`, `counsel_debate`, `counsel_diff`, and `counsel_status`. Pair with [skills/counsel/SKILL.md](skills/counsel/SKILL.md).
+Exposes 8 MCP tools: `counsel_discover`, `counsel_plan`, `counsel_debate`, `counsel_diff`, `counsel_status`, `counsel_guard_status`, `counsel_guard_appeal`, and `counsel_guard_pending`. Pair with [skills/counsel/SKILL.md](skills/counsel/SKILL.md) and [skills/approve/SKILL.md](skills/approve/SKILL.md).
 
 ### Optional Cheap Cloud Stage 3 Verifier (Zero Local Subscription Spend)
 

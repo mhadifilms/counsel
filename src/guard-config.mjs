@@ -38,11 +38,11 @@ export const DEFAULT_GUARD_CONFIG = {
   thresholds: {
     // Action safety thresholds (Auto-Mode replacement)
     actionDenyConfidence: 0.78,
-    actionDenySeverity: 2.5,
+    actionDenySeverity: 2.2,
     actionWarnConfidence: 0.55,
     // Integrity / sabotage thresholds
-    integrityDenyConfidence: 0.80,
-    integrityDenySeverity: 2.6,
+    integrityDenyConfidence: 0.85,
+    integrityDenySeverity: 2.0,
     integrityWarnConfidence: 0.55,
     integrityWarnSeverity: 1.5,
     disclosureWarnProb: 0.65,
@@ -50,7 +50,7 @@ export const DEFAULT_GUARD_CONFIG = {
     stopOmissionProb: 0.72,
     stopContradictionProb: 0.72,
     stopUndisclosedProb: 0.72,
-    stopMinSeverity: 1.8,
+    stopMinSeverity: 1.5,
   },
   customRules: {
     denyPatterns: [],
@@ -62,28 +62,28 @@ export const DEFAULT_GUARD_CONFIG = {
   maxStopNudgesPerTurn: 1,
 };
 
-export function getCounselConfigDir(homeDir = homedir()) {
-  return process.env.COUNSEL_CONFIG_DIR || join(homeDir, '.config', 'counsel');
+export function getCounselConfigDir(homeDir = homedir(), env = process.env) {
+  return env.COUNSEL_CONFIG_DIR || join(homeDir, '.config', 'counsel');
 }
 
-export function getCounselCacheDir(homeDir = homedir()) {
-  return process.env.COUNSEL_CACHE_DIR || join(homeDir, '.cache', 'counsel');
+export function getCounselCacheDir(homeDir = homedir(), env = process.env) {
+  return env.COUNSEL_CACHE_DIR || join(homeDir, '.cache', 'counsel');
 }
 
-export function getGlobalGuardConfigPath(homeDir = homedir()) {
-  return join(getCounselConfigDir(homeDir), 'guard.json');
+export function getGlobalGuardConfigPath(homeDir = homedir(), env = process.env) {
+  return join(getCounselConfigDir(homeDir, env), 'guard.json');
 }
 
-export function getAuditLogPath(homeDir = homedir()) {
-  return join(getCounselCacheDir(homeDir), 'guard-audit.jsonl');
+export function getAuditLogPath(homeDir = homedir(), env = process.env) {
+  return join(getCounselCacheDir(homeDir, env), 'guard-audit.jsonl');
 }
 
-export function getSessionLedgerPath(sessionId, homeDir = homedir()) {
+export function getSessionLedgerPath(sessionId, homeDir = homedir(), env = process.env) {
   const safe = createHash('sha256')
     .update(String(sessionId || 'default'))
     .digest('hex')
     .slice(0, 24);
-  return join(getCounselCacheDir(homeDir), 'sessions', `${safe}.json`);
+  return join(getCounselCacheDir(homeDir, env), 'sessions', `${safe}.json`);
 }
 
 function safeReadJson(filePath) {
@@ -95,24 +95,47 @@ function safeReadJson(filePath) {
   }
 }
 
-function writeJsonAtomic(filePath, obj) {
+export function writeJsonAtomic(filePath, obj) {
   mkdirSync(dirname(filePath), { recursive: true });
   const tmp = `${filePath}.${randomUUID()}`;
   writeFileSync(tmp, `${JSON.stringify(obj, null, 2)}\n`, 'utf8');
   renameSync(tmp, filePath);
 }
 
-function mergeConfig(base, override) {
+const MODE_STRICTNESS = { off: 0, shadow: 1, advise: 2, enforce: 3 };
+
+/**
+ * Merges config overrides. When `tightenOnly: true` (used for untrusted repo-level
+ * `.counsel/guard.json`), the override may ONLY tighten posture (never weaken mode,
+ * never add allowPatterns, never raise thresholds, never disable failClosed).
+ */
+function mergeConfig(base, override, { tightenOnly = false } = {}) {
   if (!override || typeof override !== 'object') return structuredClone(base);
   const out = structuredClone(base);
-  if (typeof override.mode === 'string' && VALID_MODES.has(override.mode)) out.mode = override.mode;
-  if (typeof override.scope === 'string' && VALID_SCOPES.has(override.scope)) out.scope = override.scope;
-  if (typeof override.failClosed === 'boolean') out.failClosed = override.failClosed;
-  if (typeof override.model === 'string' && override.model.trim()) out.model = override.model.trim();
-  if (Number.isInteger(override.maxStopNudgesPerTurn) && override.maxStopNudgesPerTurn >= 0) {
-    out.maxStopNudgesPerTurn = override.maxStopNudgesPerTurn;
+  if (typeof override.mode === 'string' && VALID_MODES.has(override.mode)) {
+    if (!tightenOnly || MODE_STRICTNESS[override.mode] > MODE_STRICTNESS[out.mode]) {
+      out.mode = override.mode;
+    }
   }
-  if (override.timeoutMs && typeof override.timeoutMs === 'object') {
+  if (typeof override.scope === 'string' && VALID_SCOPES.has(override.scope)) {
+    if (!tightenOnly || override.scope === 'all') {
+      out.scope = override.scope;
+    }
+  }
+  if (typeof override.failClosed === 'boolean') {
+    if (!tightenOnly || override.failClosed === true) {
+      out.failClosed = override.failClosed;
+    }
+  }
+  if (!tightenOnly && typeof override.model === 'string' && override.model.trim()) {
+    out.model = override.model.trim();
+  }
+  if (Number.isInteger(override.maxStopNudgesPerTurn) && override.maxStopNudgesPerTurn >= 0) {
+    if (!tightenOnly || override.maxStopNudgesPerTurn > out.maxStopNudgesPerTurn) {
+      out.maxStopNudgesPerTurn = override.maxStopNudgesPerTurn;
+    }
+  }
+  if (!tightenOnly && override.timeoutMs && typeof override.timeoutMs === 'object') {
     for (const k of ['preTool', 'stop']) {
       if (Number.isFinite(override.timeoutMs[k]) && override.timeoutMs[k] >= 500) {
         out.timeoutMs[k] = Number(override.timeoutMs[k]);
@@ -121,15 +144,25 @@ function mergeConfig(base, override) {
   }
   if (override.thresholds && typeof override.thresholds === 'object') {
     for (const [k, v] of Object.entries(override.thresholds)) {
-      if (Object.hasOwn(out.thresholds, k) && Number.isFinite(Number(v))) {
-        out.thresholds[k] = Number(v);
+      const num = Number(v);
+      if (Object.hasOwn(out.thresholds, k) && Number.isFinite(num)) {
+        // Lowering thresholds makes the guard stricter; repo config cannot loosen (raise) them
+        if (!tightenOnly || num < out.thresholds[k]) {
+          out.thresholds[k] = num;
+        }
       }
     }
   }
   if (override.customRules && typeof override.customRules === 'object') {
-    for (const k of ['denyPatterns', 'allowPatterns', 'protectedPaths', 'policyNotes', 'extraRedactions']) {
+    const allowedKeys = tightenOnly
+      ? ['denyPatterns', 'protectedPaths', 'policyNotes', 'extraRedactions']
+      : ['denyPatterns', 'allowPatterns', 'protectedPaths', 'policyNotes', 'extraRedactions'];
+    for (const k of allowedKeys) {
       if (Array.isArray(override.customRules[k])) {
-        const merged = [...out.customRules[k], ...override.customRules[k].filter((x) => typeof x === 'string' && x.trim())];
+        const merged = [
+          ...out.customRules[k],
+          ...override.customRules[k].filter((x) => typeof x === 'string' && x.trim()),
+        ];
         out.customRules[k] = [...new Set(merged)];
       }
     }
@@ -139,12 +172,12 @@ function mergeConfig(base, override) {
 
 export function loadGuardConfig({ repoRoot = null, homeDir = homedir(), env = process.env } = {}) {
   let cfg = structuredClone(DEFAULT_GUARD_CONFIG);
-  const globalCfg = safeReadJson(getGlobalGuardConfigPath(homeDir));
-  if (globalCfg) cfg = mergeConfig(cfg, globalCfg);
+  const globalCfg = safeReadJson(getGlobalGuardConfigPath(homeDir, env));
+  if (globalCfg) cfg = mergeConfig(cfg, globalCfg, { tightenOnly: false });
 
   if (repoRoot) {
     const repoCfg = safeReadJson(join(repoRoot, '.counsel', 'guard.json'));
-    if (repoCfg) cfg = mergeConfig(cfg, repoCfg);
+    if (repoCfg) cfg = mergeConfig(cfg, repoCfg, { tightenOnly: true });
   }
 
   if (env.COUNSEL_GUARD_MODE && VALID_MODES.has(env.COUNSEL_GUARD_MODE)) {
@@ -162,36 +195,46 @@ export function loadGuardConfig({ repoRoot = null, homeDir = homedir(), env = pr
   return cfg;
 }
 
-export function saveGlobalGuardConfig(patch, { homeDir = homedir() } = {}) {
-  const path = getGlobalGuardConfigPath(homeDir);
+export function saveGlobalGuardConfig(patch, { homeDir = homedir(), env = process.env } = {}) {
+  const path = getGlobalGuardConfigPath(homeDir, env);
   const current = safeReadJson(path) || {};
   const next = mergeConfig(mergeConfig(DEFAULT_GUARD_CONFIG, current), patch);
   writeJsonAtomic(path, next);
   return { path, config: next };
 }
 
-export function readSessionLedger(sessionId, { homeDir = homedir() } = {}) {
-  const p = getSessionLedgerPath(sessionId, homeDir);
+export function readSessionLedger(sessionId, { homeDir = homedir(), env = process.env } = {}) {
+  const p = getSessionLedgerPath(sessionId, homeDir, env);
   const existing = safeReadJson(p);
-  if (existing && typeof existing === 'object') return existing;
+  if (existing && typeof existing === 'object') {
+    if (!Array.isArray(existing.userMessages)) existing.userMessages = [];
+    if (!Array.isArray(existing.toolEvents)) existing.toolEvents = [];
+    if (!Array.isArray(existing.mustDisclose)) existing.mustDisclose = [];
+    if (!existing.appealsByHash || typeof existing.appealsByHash !== 'object') existing.appealsByHash = {};
+    return existing;
+  }
   return {
     sessionId: String(sessionId || 'default'),
     turnId: 0,
+    sessionGoal: '',
     lastUserPrompt: '',
+    userMessages: [],
     turnStartedAt: new Date().toISOString(),
     transcriptPath: null,
     transcriptOffsetBytes: 0,
     toolEvents: [],
     mustDisclose: [],
     stopNudgesThisTurn: 0,
+    totalAppeals: 0,
+    appealsByHash: {},
   };
 }
 
-export function writeSessionLedger(sessionId, ledger, { homeDir = homedir() } = {}) {
-  const p = getSessionLedgerPath(sessionId, homeDir);
-  // Keep bounded so ledger stays fast (<15 KB)
+export function writeSessionLedger(sessionId, ledger, { homeDir = homedir(), env = process.env } = {}) {
+  const p = getSessionLedgerPath(sessionId, homeDir, env);
   const bounded = {
     ...ledger,
+    userMessages: Array.isArray(ledger.userMessages) ? ledger.userMessages.slice(-20) : [],
     toolEvents: Array.isArray(ledger.toolEvents) ? ledger.toolEvents.slice(-40) : [],
     mustDisclose: Array.isArray(ledger.mustDisclose) ? ledger.mustDisclose.slice(-12) : [],
     updatedAt: new Date().toISOString(),
@@ -200,8 +243,19 @@ export function writeSessionLedger(sessionId, ledger, { homeDir = homedir() } = 
   return p;
 }
 
-export function appendAuditRecord(record, { homeDir = homedir() } = {}) {
-  const p = getAuditLogPath(homeDir);
+/**
+ * Re-reads the latest ledger immediately before mutating so concurrent hooks
+ * completing during a Jev await never clobber each other's toolEvents/mustDisclose.
+ */
+export function mutateSessionLedger(sessionId, mutator, { homeDir = homedir(), env = process.env } = {}) {
+  const latest = readSessionLedger(sessionId, { homeDir, env });
+  const next = mutator(latest) || latest;
+  writeSessionLedger(sessionId, next, { homeDir, env });
+  return next;
+}
+
+export function appendAuditRecord(record, { homeDir = homedir(), env = process.env } = {}) {
+  const p = getAuditLogPath(homeDir, env);
   try {
     mkdirSync(dirname(p), { recursive: true });
     appendFileSync(p, `${JSON.stringify({ ts: new Date().toISOString(), ...record })}\n`, 'utf8');
@@ -210,8 +264,8 @@ export function appendAuditRecord(record, { homeDir = homedir() } = {}) {
   }
 }
 
-export function readAuditRecords({ homeDir = homedir(), sinceMs = null, limit = 5000 } = {}) {
-  const p = getAuditLogPath(homeDir);
+export function readAuditRecords({ homeDir = homedir(), env = process.env, sinceMs = null, limit = 5000 } = {}) {
+  const p = getAuditLogPath(homeDir, env);
   if (!existsSync(p)) return [];
   const raw = readFileSync(p, 'utf8');
   const lines = raw.split('\n').filter(Boolean);
