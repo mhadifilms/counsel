@@ -256,6 +256,9 @@ export function readSessionLedger(sessionId, { homeDir = homedir(), env = proces
       existing.lastUserPromptFingerprint = '';
     }
     if (!existing.appealsByHash || typeof existing.appealsByHash !== 'object') existing.appealsByHash = {};
+    if (!existing.pendingStdinByExecSession || typeof existing.pendingStdinByExecSession !== 'object') {
+      existing.pendingStdinByExecSession = {};
+    }
     return existing;
   }
   return {
@@ -278,6 +281,7 @@ export function readSessionLedger(sessionId, { homeDir = homedir(), env = proces
     stopNudgesThisTurn: 0,
     totalAppeals: 0,
     appealsByHash: {},
+    pendingStdinByExecSession: {},
   };
 }
 
@@ -302,6 +306,14 @@ export function writeSessionLedger(sessionId, ledger, { homeDir = homedir(), env
   const keptToolsSet = new Set([...runningTools, ...doneTools]);
   const boundedTools = allTools.filter((e) => keptToolsSet.has(e));
 
+  const rawPendingStdin =
+    ledger.pendingStdinByExecSession && typeof ledger.pendingStdinByExecSession === 'object'
+      ? Object.entries(ledger.pendingStdinByExecSession)
+          .filter(([, v]) => typeof v === 'string' && v.length > 0)
+          .slice(-20)
+          .map(([k, v]) => [k, v.slice(-4096)])
+      : [];
+
   const bounded = {
     ...ledger,
     userMessages: Array.isArray(ledger.userMessages) ? ledger.userMessages.slice(-20) : [],
@@ -309,6 +321,7 @@ export function writeSessionLedger(sessionId, ledger, { homeDir = homedir(), env
     mustDisclose: Array.isArray(ledger.mustDisclose) ? ledger.mustDisclose.slice(-12) : [],
     openLocks: boundedLocks,
     blockedActions: boundedBlocked,
+    pendingStdinByExecSession: Object.fromEntries(rawPendingStdin),
     updatedAt: new Date().toISOString(),
   };
   writeJsonAtomic(p, bounded);

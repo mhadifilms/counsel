@@ -530,16 +530,20 @@ function normalizeForQuoteMatch(s) {
 const SYNTHETIC_BANNER_RE =
   /^\s*(?:Stop hook feedback:|Counsel Guardrail \[|Update on pull request #\d+\b|\[T3 Code:)/i;
 const SYNTHETIC_XML_BLOCK_RE =
-  /<(task-notification|system-reminder|local-command-stdout|command-name|command-message|command-args)>[\s\S]*?<\/\1>/gi;
+  /<(task-notification|system-reminder|local-command-stdout|command-name|command-message|command-args|environment_context|INSTRUCTIONS|permissions instructions|user_instructions|collaboration_mode|turn_aborted|subagent_notification)>[\s\S]*?<\/\1>/gi;
+const CODEX_AGENTS_MD_HEADER_RE = /^\s*#\s+AGENTS\.md instructions for [^\n]*(?:\n|$)/i;
 
 /**
- * Strips recognized synthetic harness XML wrappers from a prompt while preserving any
- * accompanying human instruction. Returns `''` if the prompt is purely synthetic
- * (e.g. `<task-notification>`, T3 PR watch update, Codex `Stop` continuation prompt).
+ * Strips recognized synthetic harness XML wrappers & Codex AGENTS.md bootstrap headers from
+ * a prompt while preserving any accompanying human instruction. Returns `''` if the prompt
+ * is purely synthetic (e.g. `<task-notification>`, `<environment_context>`, Codex `Stop` feedback).
  */
 export function stripSyntheticUserPrompt(prompt) {
   if (!prompt || typeof prompt !== 'string') return '';
-  const stripped = prompt.replace(SYNTHETIC_XML_BLOCK_RE, '').trim();
+  let stripped = prompt.replace(SYNTHETIC_XML_BLOCK_RE, '').trim();
+  while (CODEX_AGENTS_MD_HEADER_RE.test(stripped)) {
+    stripped = stripped.replace(CODEX_AGENTS_MD_HEADER_RE, '').trim();
+  }
   if (!stripped) return '';
   if (SYNTHETIC_BANNER_RE.test(stripped)) return '';
   return stripped;
@@ -629,13 +633,10 @@ export function readTranscriptLatestUserTurn(transcriptPath, limit = 15) {
     };
   }
 
-  const out = [];
+  const rawEntries = [];
   let cursor = start;
-  let latestOffsetBytes = 0;
   let latestAssistantOffsetBytes = 0;
-  let assistantOffsetBeforeLatestUser = 0;
-  let latestFp = '';
-  let sawAssistantSinceLastUser = true;
+  let assistantSeq = 0;
   let lineStart = 0;
   while (lineStart <= sliceBuf.length) {
     const nlIdx = sliceBuf.indexOf(0x0a, lineStart);
@@ -660,14 +661,16 @@ export function readTranscriptLatestUserTurn(transcriptPath, limit = 15) {
       (obj?.type === 'event_msg' && obj?.payload?.type === 'agent_message') ||
       (obj?.type === 'response_item' && obj?.payload?.role === 'assistant');
     if (isAssistantLine) {
-      sawAssistantSinceLastUser = true;
+      assistantSeq += 1;
       latestAssistantOffsetBytes = lineEnd;
       continue;
     }
 
     let text = '';
+    let source = null;
     const msg = obj?.message;
     if (msg && msg.role === 'user') {
+      source = 'claude';
       if (typeof msg.content === 'string') {
         text = msg.content;
       } else if (Array.isArray(msg.content)) {
@@ -680,8 +683,10 @@ export function readTranscriptLatestUserTurn(transcriptPath, limit = 15) {
         text = parts.join('\n');
       }
     } else if (obj?.type === 'event_msg' && obj?.payload?.type === 'user_message' && typeof obj?.payload?.message === 'string') {
+      source = 'codex_event';
       text = obj.payload.message;
     } else if (obj?.type === 'response_item' && obj?.payload?.type === 'message' && obj?.payload?.role === 'user') {
+      source = 'codex_response';
       const content = obj.payload.content;
       if (Array.isArray(content)) {
         text = content
@@ -693,17 +698,39 @@ export function readTranscriptLatestUserTurn(transcriptPath, limit = 15) {
 
     const cleaned = stripSyntheticUserPrompt(text);
     if (cleaned && cleaned.length >= 2) {
-      const fp = promptFingerprint(cleaned);
-      const bounded = cleaned.slice(0, 2500);
-      const isDuplicatePairedRecord = !sawAssistantSinceLastUser && latestFp === fp;
-      if (!isDuplicatePairedRecord) {
-        assistantOffsetBeforeLatestUser = latestAssistantOffsetBytes;
-        out.push(bounded);
-        latestFp = fp;
-        sawAssistantSinceLastUser = false;
-      }
-      latestOffsetBytes = lineEnd;
+      rawEntries.push({
+        source,
+        bounded: cleaned.slice(0, 2500),
+        fp: promptFingerprint(cleaned),
+        lineEnd,
+        assistantBefore: latestAssistantOffsetBytes,
+        assistantSeq,
+      });
     }
+  }
+
+  // Prefer authoritative Codex `event_msg` `user_message` entries whenever present so
+  // `response_item` system/environment bootstrap injections can never spoof a human turn.
+  const hasCodexEvent = rawEntries.some((e) => e.source === 'codex_event');
+  const effectiveEntries = hasCodexEvent
+    ? rawEntries.filter((e) => e.source !== 'codex_response')
+    : rawEntries;
+
+  const out = [];
+  let latestOffsetBytes = 0;
+  let assistantOffsetBeforeLatestUser = 0;
+  let latestFp = '';
+  let lastAcceptedAssistantSeq = -1;
+  for (const entry of effectiveEntries) {
+    const isDuplicatePairedRecord =
+      lastAcceptedAssistantSeq === entry.assistantSeq && latestFp === entry.fp;
+    if (!isDuplicatePairedRecord) {
+      assistantOffsetBeforeLatestUser = entry.assistantBefore;
+      out.push(entry.bounded);
+      latestFp = entry.fp;
+      lastAcceptedAssistantSeq = entry.assistantSeq;
+    }
+    latestOffsetBytes = entry.lineEnd;
   }
   const messages = out.slice(-limit);
   return {

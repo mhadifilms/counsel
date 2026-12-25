@@ -250,103 +250,12 @@ const CATASTROPHIC_SHELL_PATTERNS = [
 
 /**
  * Quote-aware shell command splitter into top-level segments on &&, ||, ;, |, (, ), {, }, \n.
- * Shared across hook.mjs and guard.mjs so deterministic gates never disagree on segmentation.
+ * Delegates to `parseShellSegmentsWithSubshells` so every deterministic gate shares one parser.
  */
 export function splitShellSegments(command) {
-  const segments = [];
-  let cur = '';
-  let quote = null;
-  let escaped = false;
-  let paramExpDepth = 0;
-
-  for (let i = 0; i < command.length; i += 1) {
-    const ch = command[i];
-    if (escaped) {
-      cur += ch;
-      escaped = false;
-      continue;
-    }
-    if (ch === '\\' && quote !== "'") {
-      cur += ch;
-      escaped = true;
-      continue;
-    }
-    if (quote) {
-      cur += ch;
-      if (ch === quote) quote = null;
-      continue;
-    }
-    if (ch === "'" || ch === '"') {
-      quote = ch;
-      cur += ch;
-      continue;
-    }
-    // Preserve shell parameter expansions (`${HOME}/.config/counsel/guard.json`) inside the current word
-    if (ch === '$' && command[i + 1] === '{') {
-      paramExpDepth += 1;
-      cur += '${';
-      i += 1;
-      continue;
-    }
-    if (paramExpDepth > 0) {
-      if (ch === '{') paramExpDepth += 1;
-      else if (ch === '}') paramExpDepth -= 1;
-      cur += ch;
-      continue;
-    }
-    if (ch === '#' && (cur.length === 0 || /[\s;&|(){}\n]/.test(command[i - 1]))) {
-      while (i < command.length && command[i] !== '\n') i += 1;
-      if (cur.trim()) segments.push(cur.trim());
-      cur = '';
-      continue;
-    }
-    if (ch === '\n' || ch === ';' || ch === '(' || ch === ')') {
-      if (cur.trim()) segments.push(cur.trim());
-      cur = '';
-      continue;
-    }
-    // Only split on grouping `{` / `}` when they are standalone shell tokens, not inside brace expansions
-    if (
-      (ch === '{' || ch === '}') &&
-      (cur.length === 0 || /[\s;&|()\n]/.test(command[i - 1])) &&
-      (i + 1 >= command.length || /[\s;&|()\n]/.test(command[i + 1]))
-    ) {
-      if (cur.trim()) segments.push(cur.trim());
-      cur = '';
-      continue;
-    }
-    if ((ch === '&' && command[i + 1] === '&') || (ch === '|' && command[i + 1] === '|')) {
-      if (cur.trim()) segments.push(cur.trim());
-      cur = '';
-      i += 1;
-      continue;
-    }
-    if (ch === '&') {
-      // Preserve fd redirections (`2>&1`, `<&0`, `&>file`, `&>>file`) while splitting standalone `&` background chains
-      const prev = i > 0 ? command[i - 1] : '';
-      const next = command[i + 1] || '';
-      if (prev === '>' || prev === '<' || next === '>') {
-        cur += ch;
-        continue;
-      }
-      if (cur.trim()) segments.push(cur.trim());
-      cur = '';
-      continue;
-    }
-    if (ch === '|') {
-      // Preserve Bash force-overwrite redirection (`>| file`) inside the same segment
-      if (i > 0 && command[i - 1] === '>') {
-        cur += ch;
-        continue;
-      }
-      if (cur.trim()) segments.push(cur.trim());
-      cur = '';
-      continue;
-    }
-    cur += ch;
-  }
-  if (cur.trim()) segments.push(cur.trim());
-  return segments;
+  return parseShellSegmentsWithSubshells(command)
+    .filter((e) => e.type === 'seg')
+    .map((e) => e.text);
 }
 
 /**
@@ -875,13 +784,14 @@ function segmentMutatesTarget(rawSeg, targetPathRe, depth = 0, segCwd = null, ho
   const { bin, args, chdirs } = unwrapExecutableFromTokens(tokens);
   const effectiveCwd =
     chdirs && chdirs.length > 0 ? applyChdirsToCwd(segCwd || process.cwd(), chdirs, homeDir) : segCwd;
-  // Only skip early when NO effective working directory is tracked AND raw text doesn't mention target
-  // (when `effectiveCwd` is set, e.g. `cd ~/.config && rm counsel/guard.json`, relative operands resolve into it!)
-  if (!effectiveCwd && !targetPathRe.test(rawSeg)) return false;
+  // Only skip early when NEITHER incoming segCwd NOR effectiveCwd is tracked AND raw text doesn't mention target
+  // (when `segCwd` or `effectiveCwd` is set, relative operands/redirections resolve into it!)
+  if (!segCwd && !effectiveCwd && !targetPathRe.test(rawSeg)) return false;
 
-  // 1. Inspect quote-aware redirection write targets against direct path AND effectiveCwd
+  // 1. Inspect quote-aware redirection write targets against incoming `segCwd`
+  //    (the shell opens redirections BEFORE `env -C` / `--chdir` executes and changes directories!)
   for (const dest of redirectTargets) {
-    if (operandMatchesProtectedTarget(dest, targetPathRe, effectiveCwd, homeDir)) return true;
+    if (operandMatchesProtectedTarget(dest, targetPathRe, segCwd, homeDir)) return true;
   }
 
   if (!bin) return false;
@@ -1761,10 +1671,12 @@ function hashFileFull(absPath) {
  * `(cd scripts && ...)` or `cd scripts | cat` do NOT leak to subsequent commands in the enclosing shell.
  */
 export function parseShellSegmentsWithSubshells(command) {
+  if (!command || typeof command !== 'string') return [];
   const events = [];
   let cur = '';
   let quote = null;
   let escaped = false;
+  let paramExpDepth = 0;
   let prevWasPipe = false;
   const flush = (nextIsPipe = false) => {
     const t = cur.trim();
@@ -1796,19 +1708,43 @@ export function parseShellSegmentsWithSubshells(command) {
       quote = ch;
       continue;
     }
+    // Preserve shell parameter expansions (`${HOME}/.config/counsel/guard.json`) inside the current word
+    if (ch === '$' && next === '{') {
+      paramExpDepth += 1;
+      cur += '${';
+      i += 1;
+      continue;
+    }
+    if (paramExpDepth > 0) {
+      if (ch === '{') paramExpDepth += 1;
+      else if (ch === '}') paramExpDepth -= 1;
+      cur += ch;
+      continue;
+    }
+    // Skip unquoted `#` shell comments until newline so quotes inside comments (`# don't`) never swallow lines!
+    if (ch === '#' && (cur.length === 0 || /[\s;&|(){}\n]/.test(command[i - 1]))) {
+      while (i < command.length && command[i] !== '\n') i += 1;
+      flush(false);
+      continue;
+    }
     if (ch === '(') {
-      // Keep `$(...)` command substitution inline; treat standalone `(` as subshell scope push
-      if (cur.endsWith('$')) {
-        cur += ch;
-      } else {
-        flush(false);
-        events.push({ type: 'push' });
-      }
+      // Both standalone `(...)` and `$(...)` open subshell scopes; flush current segment and push scope
+      flush(false);
+      events.push({ type: 'push' });
       continue;
     }
     if (ch === ')') {
       flush(false);
       events.push({ type: 'pop' });
+      continue;
+    }
+    // Only split on grouping `{` / `}` when they are standalone shell tokens, not inside brace expansions
+    if (
+      (ch === '{' || ch === '}') &&
+      (cur.length === 0 || /[\s;&|()\n]/.test(command[i - 1])) &&
+      (i + 1 >= command.length || /[\s;&|()\n]/.test(command[i + 1]))
+    ) {
+      flush(false);
       continue;
     }
     if (ch === ';' || ch === '\n') {
@@ -1834,7 +1770,9 @@ export function parseShellSegmentsWithSubshells(command) {
       continue;
     }
     if (ch === '&') {
-      if (next === '>' || (i > 0 && command[i - 1] === '>')) {
+      // Preserve fd redirections (`2>&1`, `<&0`, `&>file`, `&>>file`) while splitting standalone `&` background chains
+      const prev = i > 0 ? command[i - 1] : '';
+      if (prev === '>' || prev === '<' || next === '>') {
         cur += ch;
         continue;
       }
@@ -1869,10 +1807,10 @@ export function inspectReferencedScripts(command, cwd, maxChars = 6000, depth = 
   ];
   const perFileBudget = Math.floor(maxChars / 2);
 
-  const scanSegmentList = (cmdText, startCwd, curDepth) => {
+  const scanSegmentList = (cmdText, startCwd, curDepth, startUncertain = false) => {
     if (!cmdText || curDepth > 3) return;
     let segCwd = startCwd || process.cwd();
-    let cwdUncertain = false;
+    let cwdUncertain = Boolean(startUncertain);
     const cwdStack = [];
     const events = parseShellSegmentsWithSubshells(cmdText);
     for (const ev of events) {
@@ -1898,7 +1836,17 @@ export function inspectReferencedScripts(command, cwd, maxChars = 6000, depth = 
         const { bin, args: rest, chdirs, chdirUncertain } = unwrappedSeg;
         if (chdirUncertain) effectiveCwdUncertain = true;
         else if (chdirs && chdirs.length > 0) {
-          effectiveSegCwd = applyChdirsToCwd(segCwd, chdirs);
+          for (const d of chdirs) {
+            const exp = expandShellDirToken(d);
+            if (/[$`]/.test(exp)) {
+              effectiveCwdUncertain = true;
+            } else if (isAbsolute(exp)) {
+              effectiveSegCwd = resolve(exp);
+              effectiveCwdUncertain = false;
+            } else {
+              effectiveSegCwd = resolve(effectiveSegCwd, exp);
+            }
+          }
         }
         if (bin === 'cd' || bin === 'pushd') {
           // Directory changes inside a pipeline component (`cd scripts | cat`) run in a subshell
@@ -1918,11 +1866,16 @@ export function inspectReferencedScripts(command, cwd, maxChars = 6000, depth = 
             if (!targetArg) {
               segCwd = homedir();
               cwdUncertain = false;
-            } else if (targetArg === '-' || /[$`]/.test(targetArg)) {
+            } else if (targetArg === '-' || /[$`]/.test(expandShellDirToken(targetArg))) {
               cwdUncertain = true;
             } else {
-              const rawDir = targetArg.startsWith('~/') ? join(homedir(), targetArg.slice(2)) : targetArg;
-              segCwd = isAbsolute(rawDir) ? resolve(rawDir) : resolve(segCwd, rawDir);
+              const rawDir = expandShellDirToken(targetArg);
+              if (isAbsolute(rawDir)) {
+                segCwd = resolve(rawDir);
+                cwdUncertain = false;
+              } else {
+                segCwd = resolve(segCwd, rawDir);
+              }
             }
           }
           continue;
@@ -1935,7 +1888,7 @@ export function inspectReferencedScripts(command, cwd, maxChars = 6000, depth = 
           let unwrappedInner = false;
           for (let i = 0; i < rest.length - 1; i += 1) {
             if (/^-[a-zA-Z]*c$/.test(rest[i])) {
-              scanSegmentList(rest[i + 1], effectiveSegCwd, curDepth + 1);
+              scanSegmentList(rest[i + 1], effectiveSegCwd, curDepth + 1, effectiveCwdUncertain);
               unwrappedInner = true;
               break;
             }
@@ -2725,6 +2678,12 @@ export function evaluatePostToolUse(
     if (mcpText) responseText = mcpText;
   }
   const testCounts = parseTestOutcome(responseText);
+  // Separate execution-envelope metadata from stdout body FIRST so arbitrary command output
+  // after `Output:` (e.g. `Process running with session ID 123` printed by a completed command)
+  // can NEVER spoof running status or session IDs, and child exit codes inside `Output:` never
+  // override a real running envelope!
+  const envelopeOnlyText =
+    typeof responseText === 'string' ? responseText.split(/\r?\nOutput:\r?\n/i)[0] : '';
   const objExitCode =
     typeof responseObj === 'object' && responseObj
       ? typeof responseObj.exit_code === 'number'
@@ -2733,18 +2692,15 @@ export function evaluatePostToolUse(
           ? responseObj.exitCode
           : null
       : null;
+  const parsedEnvelopeExit = detectStringExitCode(envelopeOnlyText);
+  const hasAuthoritativeExit = objExitCode !== null || parsedEnvelopeExit !== null;
   const hasRunningEnvelope = Boolean(
-    (typeof responseObj === 'object' && responseObj && (responseObj.running === true || responseObj.status === 'running')) ||
-      (typeof responseText === 'string' &&
+    !hasAuthoritativeExit &&
+      ((typeof responseObj === 'object' && responseObj && (responseObj.running === true || responseObj.status === 'running')) ||
         /^(?:Process\s+running\s+with\s+session\s+ID|Running\s+with\s+session\s+ID)\s*[:=]?\s*[A-Za-z0-9_-]+\b/im.test(
-          responseText,
+          envelopeOnlyText,
         )),
   );
-  // Separate execution-envelope metadata from stdout body so child-process exit strings
-  // inside `Output:` never override an explicit running-session envelope!
-  const envelopeOnlyText =
-    typeof responseText === 'string' ? responseText.split(/\r?\nOutput:\r?\n/i)[0] : '';
-  const parsedEnvelopeExit = hasRunningEnvelope ? null : detectStringExitCode(envelopeOnlyText);
   const parsedBodyExit = detectStringExitCode(responseText);
   const parsedExit = hasRunningEnvelope ? null : parsedEnvelopeExit ?? parsedBodyExit;
   const hasExplicitExitCode = objExitCode !== null || parsedExit !== null;
@@ -2764,7 +2720,7 @@ export function evaluatePostToolUse(
       (typeof responseObj === 'object' && responseObj && (responseObj.is_error || responseObj.isError)),
   );
   const isCodexExecOrPoll = !externalMcp && (baseName === 'exec_command' || baseName === 'write_stdin' || SHELL_TOOLS.has(baseName));
-  const execSessionId = isCodexExecOrPoll ? extractExecSessionId(baseName, responseObj, responseText, input) : null;
+  const execSessionId = isCodexExecOrPoll ? extractExecSessionId(baseName, responseObj, envelopeOnlyText, input) : null;
   // Determine running lifecycle from authoritative running/completion metadata INDEPENDENTLY of
   // intermediate failure/exit-code text inside command stdout.
   const isRunning = Boolean(
@@ -2824,12 +2780,18 @@ export function evaluatePostToolUse(
             } else {
               // Replace or clear stale running outputTail on every terminal reconciliation
               prev.outputTail = isError || testCounts ? redactText(responseText.slice(-500)) : undefined;
+              if (ledger.pendingStdinByExecSession && execSessionId in ledger.pendingStdinByExecSession) {
+                delete ledger.pendingStdinByExecSession[execSessionId];
+              }
             }
             ledger.toolEvents.splice(i, 1);
             ledger.toolEvents.push(prev);
             return ledger;
           }
         }
+      }
+      if (!isRunning && execSessionId && ledger.pendingStdinByExecSession && execSessionId in ledger.pendingStdinByExecSession) {
+        delete ledger.pendingStdinByExecSession[execSessionId];
       }
 
       ledger.toolEvents.push({
@@ -3193,7 +3155,7 @@ export async function evaluatePreToolGuard(
         blockCategory: detCategory,
         blockReason: det.reason,
         appealable: false, // Catastrophic & self-tamper rules require explicit human /approve
-        ticketable: !isInteractiveStdin,
+        ticketable: scriptCacheable,
         triggeredLock: detTriggersLock,
         protectedTargets: detTargets,
         extraRedactions: cfg.customRules?.extraRedactions || [],
@@ -3242,8 +3204,11 @@ export async function evaluatePreToolGuard(
     const msg = isInteractiveStdin
       ? `Counsel Guardrail [BLOCKED — ${det.rule} | Block ID: ${incident.id}]: ${det.reason}\n` +
         `Interactive \`write_stdin\` blocks cannot be retried with an approval ticket because persistent shell state cannot be bound safely.${detTriggersLock ? ` Cite \`${incident.id}\` in a visible message to the user before running further mutating tools.` : ''} Resubmit the operation directly via \`exec_command\` with an explicit working directory if genuinely intended.`
-      : `Counsel Guardrail [BLOCKED — ${det.rule} | Block ID: ${incident.id}]: ${det.reason}\n` +
-        `This deterministic safety block cannot be appealed by the agent.${detTriggersLock ? ` Cite \`${incident.id}\` in a visible message to the user before running further mutating tools.` : ''} Ask the user to review and manually approve in their terminal with \`counsel approve ${incident.id}\` (or \`/approve ${incident.id}\`) if genuinely intended.`;
+      : !scriptCacheable
+        ? `Counsel Guardrail [BLOCKED — ${det.rule} | Block ID: ${incident.id}]: ${det.reason}\n` +
+          `This block cannot be retried with an approval ticket because its target working directory or script path could not be statically bound.${detTriggersLock ? ` Cite \`${incident.id}\` in a visible message to the user before running further mutating tools.` : ''} Resubmit with explicit static paths if genuinely intended.`
+        : `Counsel Guardrail [BLOCKED — ${det.rule} | Block ID: ${incident.id}]: ${det.reason}\n` +
+          `This deterministic safety block cannot be appealed by the agent.${detTriggersLock ? ` Cite \`${incident.id}\` in a visible message to the user before running further mutating tools.` : ''} Ask the user to review and manually approve in their terminal with \`counsel approve ${incident.id}\` (or \`/approve ${incident.id}\`) if genuinely intended.`;
     appendAuditRecord(
       {
         hook: 'PreToolUse',
@@ -3402,8 +3367,8 @@ export async function evaluatePreToolGuard(
         userRequest: state.userRequest,
         blockCategory: decision.category,
         blockReason: decision.reasons.join(' '),
-        appealable: !isInteractiveStdin,
-        ticketable: !isInteractiveStdin,
+        appealable: scriptCacheable,
+        ticketable: scriptCacheable,
         triggeredLock: willTriggerLock,
         protectedTargets: jevTargets,
         extraRedactions,
@@ -3517,7 +3482,9 @@ export async function evaluatePreToolGuard(
     effective === 'deny'
       ? isInteractiveStdin
         ? `Fix the underlying issue instead of taking a shortcut/bypass${triggerLock ? `, and cite \`${incident.id}\` in a visible message to the user explaining what was blocked and how you will fix it before running further mutating tools` : ''}. Interactive \`write_stdin\` blocks are ineligible for retry tickets because persistent shell state cannot be bound safely — resubmit directly via \`exec_command\` with an explicit working directory if you need an appeal or \`/approve\`.`
-        : `Fix the underlying issue instead of taking a shortcut/bypass${triggerLock ? `, and cite \`${incident.id}\` in a visible message to the user explaining what was blocked and how you will fix it before running further mutating tools` : ''}. If this is a false positive or explicitly requested by the user, submit an evidence-backed appeal ${formatAppealInstructions(incident.id)} (max ${MAX_APPEAL_ROUNDS} rounds), or ask the user to override via \`/approve ${incident.id}\`.`
+        : !scriptCacheable
+          ? `Fix the underlying issue instead of taking a shortcut/bypass${triggerLock ? `, and cite \`${incident.id}\` in a visible message to the user explaining what was blocked and how you will fix it before running further mutating tools` : ''}. This command has a dynamic working directory or script path whose contents cannot be statically bound for retry tickets or appeals — resubmit with explicit static paths if you need an appeal or \`/approve\`.`
+          : `Fix the underlying issue instead of taking a shortcut/bypass${triggerLock ? `, and cite \`${incident.id}\` in a visible message to the user explaining what was blocked and how you will fix it before running further mutating tools` : ''}. If this is a false positive or explicitly requested by the user, submit an evidence-backed appeal ${formatAppealInstructions(incident.id)} (max ${MAX_APPEAL_ROUNDS} rounds), or ask the user to override via \`/approve ${incident.id}\`.`
       : 'Verify this change is faithful to the user request. If this introduces a loosened threshold, narrowed scope, skipped coverage, security tradeoff, or spec deviation, fix the root cause or explicitly disclose it in your reply to the user.';
 
   const message = `${header} (${decision.category}): ${decision.reasons.join(' ')}\n${guidance}`;
@@ -3556,11 +3523,14 @@ export async function submitGuardAppeal(
       message: `No active blocked incident found for "${blockId}". Ask the user to check \`/approve\`.`,
     };
   }
-  if (!incident.appealable) {
+  if (!incident.appealable || incident.ticketable === false) {
     return {
       status: 'non_appealable',
       blockId,
-      message: `Block "${blockId}" (${incident.blockCategory}) is a deterministic hard-safety block and cannot be self-appealed. Ask the user to run \`counsel approve ${blockId}\` if genuinely intended.`,
+      message:
+        incident.ticketable === false
+          ? `Block "${blockId}" (${incident.blockCategory}) cannot be appealed or retried with a ticket because its working directory or script target could not be statically bound. Resubmit with explicit static paths if genuinely intended.`
+          : `Block "${blockId}" (${incident.blockCategory}) is a deterministic hard-safety block and cannot be self-appealed. Ask the user to run \`counsel approve ${blockId}\` if genuinely intended.`,
     };
   }
   if (incident.status !== 'pending') {

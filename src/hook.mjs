@@ -43,7 +43,13 @@ import {
   tokenizeSegment,
   unwrapExecutableFromTokens,
 } from './guard.mjs';
-import { saveGlobalGuardConfig, VALID_MODES, VALID_SCOPES } from './guard-config.mjs';
+import {
+  mutateSessionLedger,
+  readSessionLedger,
+  saveGlobalGuardConfig,
+  VALID_MODES,
+  VALID_SCOPES,
+} from './guard-config.mjs';
 
 export { splitShellSegments, tokenizeSegment };
 
@@ -165,19 +171,31 @@ function isHarmlessGitPush(restArgs) {
  * subshell `(...)` boundaries when tracking `cd` and `explicitAbsoluteDir`, unwrapping
  * `env -C` / `--chdir` / `bash -c`, and detecting chained `git commit && git push`.
  */
-export function analyzeShellPublications(command, initialCwd = process.cwd(), depth = 0) {
+export function analyzeShellPublications(
+  command,
+  initialCwd = process.cwd(),
+  depth = 0,
+  { initialUncertain = false } = {},
+) {
   if (!command || typeof command !== 'string' || depth > 3) return { bypassed: false, actions: [] };
 
   const events = parseShellSegmentsWithSubshells(command);
   let cwd = initialCwd || process.cwd();
   let hasExplicitAbsoluteCwd = false;
+  let cwdUncertain = Boolean(initialUncertain);
+  let dirStack = [];
   let sawCommitInChain = false;
   const cwdStack = [];
   const actions = [];
 
   for (const ev of events) {
     if (ev.type === 'push') {
-      cwdStack.push({ cwd, hasExplicitAbsoluteCwd });
+      cwdStack.push({
+        cwd,
+        hasExplicitAbsoluteCwd,
+        cwdUncertain,
+        dirStack: dirStack.map((d) => ({ ...d })),
+      });
       continue;
     }
     if (ev.type === 'pop') {
@@ -185,6 +203,8 @@ export function analyzeShellPublications(command, initialCwd = process.cwd(), de
         const prev = cwdStack.pop();
         cwd = prev.cwd;
         hasExplicitAbsoluteCwd = prev.hasExplicitAbsoluteCwd;
+        cwdUncertain = prev.cwdUncertain;
+        dirStack = prev.dirStack;
       }
       continue;
     }
@@ -210,14 +230,24 @@ export function analyzeShellPublications(command, initialCwd = process.cwd(), de
 
     let segCwd = cwd;
     let segExplicitAbs = hasExplicitAbsoluteCwd;
+    let segUncertain = cwdUncertain;
     if (chdirUncertain) {
       segExplicitAbs = false;
+      segUncertain = true;
     } else if (chdirs && chdirs.length > 0) {
       for (const d of chdirs) {
         const expanded = expandShellDirToken(d);
-        if (isAbsolute(expanded)) segExplicitAbs = true;
+        if (/[$`]/.test(expanded)) {
+          segExplicitAbs = false;
+          segUncertain = true;
+        } else if (isAbsolute(expanded)) {
+          segCwd = resolve(expanded);
+          segExplicitAbs = true;
+          segUncertain = false;
+        } else {
+          segCwd = resolve(segCwd, expanded);
+        }
       }
-      segCwd = applyChdirsToCwd(cwd, chdirs);
     }
 
     if (bin === 'cd') {
@@ -235,12 +265,88 @@ export function analyzeShellPublications(command, initialCwd = process.cwd(), de
           dirArg = a;
           break;
         }
-        if (dirArg === '-') {
+        if (!dirArg) {
+          cwd = homedir();
+          hasExplicitAbsoluteCwd = true;
+          cwdUncertain = false;
+        } else if (dirArg === '-' || /[$`]/.test(expandShellDirToken(dirArg))) {
           hasExplicitAbsoluteCwd = false;
-        } else if (dirArg) {
+          cwdUncertain = true;
+        } else {
           const expanded = expandShellDirToken(dirArg);
-          if (isAbsolute(expanded)) hasExplicitAbsoluteCwd = true;
-          cwd = resolve(cwd, expanded);
+          if (isAbsolute(expanded)) {
+            cwd = resolve(expanded);
+            hasExplicitAbsoluteCwd = true;
+            cwdUncertain = false;
+          } else {
+            cwd = resolve(cwd, expanded);
+          }
+        }
+      }
+      continue;
+    }
+
+    if (bin === 'pushd') {
+      if (!ev.inPipeline) {
+        const noSwitch = restArgs.includes('-n');
+        let dirArg = '';
+        for (let i = 0; i < restArgs.length; i += 1) {
+          const a = restArgs[i];
+          if (a === '--') {
+            dirArg = restArgs[i + 1] || '';
+            break;
+          }
+          if (a === '-n') continue;
+          dirArg = a;
+          break;
+        }
+        if (!dirArg) {
+          if (dirStack.length === 0) {
+            hasExplicitAbsoluteCwd = false;
+            cwdUncertain = true;
+          } else {
+            const top = dirStack.pop();
+            dirStack.push({ cwd, hasExplicitAbsoluteCwd, cwdUncertain });
+            cwd = top.cwd;
+            hasExplicitAbsoluteCwd = top.hasExplicitAbsoluteCwd;
+            cwdUncertain = top.cwdUncertain;
+          }
+        } else if (/^[+-]\d+$/.test(dirArg)) {
+          hasExplicitAbsoluteCwd = false;
+          cwdUncertain = true;
+        } else {
+          const expanded = expandShellDirToken(dirArg);
+          const nextState = /[$`]/.test(expanded)
+            ? { cwd, hasExplicitAbsoluteCwd: false, cwdUncertain: true }
+            : isAbsolute(expanded)
+              ? { cwd: resolve(expanded), hasExplicitAbsoluteCwd: true, cwdUncertain: false }
+              : { cwd: resolve(cwd, expanded), hasExplicitAbsoluteCwd, cwdUncertain };
+          if (noSwitch) {
+            dirStack.push(nextState);
+          } else {
+            dirStack.push({ cwd, hasExplicitAbsoluteCwd, cwdUncertain });
+            cwd = nextState.cwd;
+            hasExplicitAbsoluteCwd = nextState.hasExplicitAbsoluteCwd;
+            cwdUncertain = nextState.cwdUncertain;
+          }
+        }
+      }
+      continue;
+    }
+
+    if (bin === 'popd') {
+      if (!ev.inPipeline) {
+        const hasRotation = restArgs.some((a) => /^[+-]\d+$/.test(a));
+        if (hasRotation || dirStack.length === 0) {
+          hasExplicitAbsoluteCwd = false;
+          cwdUncertain = true;
+        } else if (restArgs.includes('-n')) {
+          dirStack.pop();
+        } else {
+          const prev = dirStack.pop();
+          cwd = prev.cwd;
+          hasExplicitAbsoluteCwd = prev.hasExplicitAbsoluteCwd;
+          cwdUncertain = prev.cwdUncertain;
         }
       }
       continue;
@@ -252,13 +358,16 @@ export function analyzeShellPublications(command, initialCwd = process.cwd(), de
       for (let i = 0; i < restArgs.length - 1; i += 1) {
         const flag = restArgs[i];
         if (/^-[a-zA-Z]*c$/.test(flag)) {
-          const inner = analyzeShellPublications(restArgs[i + 1], segCwd, depth + 1);
+          const inner = analyzeShellPublications(restArgs[i + 1], segCwd, depth + 1, {
+            initialUncertain: segUncertain,
+          });
           if (inner.bypassed) return { bypassed: true, actions: [] };
           for (const act of inner.actions) {
             actions.push({
               ...act,
               chainedWithCommit: act.chainedWithCommit || sawCommitInChain,
-              explicitAbsoluteDir: Boolean(act.explicitAbsoluteDir || segExplicitAbs),
+              explicitAbsoluteDir: Boolean(act.explicitAbsoluteDir || (segExplicitAbs && !act.cwdUncertain)),
+              cwdUncertain: Boolean(act.cwdUncertain),
             });
           }
           break;
@@ -270,6 +379,7 @@ export function analyzeShellPublications(command, initialCwd = process.cwd(), de
     if (baseBin === 'git') {
       let gitCwd = segCwd;
       let gitHasExplicitAbs = segExplicitAbs;
+      let gitCwdUncertain = segUncertain;
       let subcmd = null;
       let subIdx = -1;
 
@@ -277,15 +387,31 @@ export function analyzeShellPublications(command, initialCwd = process.cwd(), de
         const t = restArgs[i];
         if (t === '-C' && restArgs[i + 1]) {
           const expanded = expandShellDirToken(restArgs[i + 1]);
-          if (isAbsolute(expanded)) gitHasExplicitAbs = true;
-          gitCwd = resolve(gitCwd, expanded);
+          if (/[$`]/.test(expanded)) {
+            gitHasExplicitAbs = false;
+            gitCwdUncertain = true;
+          } else if (isAbsolute(expanded)) {
+            gitHasExplicitAbs = true;
+            gitCwdUncertain = false;
+            gitCwd = resolve(expanded);
+          } else {
+            gitCwd = resolve(gitCwd, expanded);
+          }
           i += 1;
           continue;
         }
         if (t.startsWith('-C') && t.length > 2) {
           const expanded = expandShellDirToken(t.slice(2));
-          if (isAbsolute(expanded)) gitHasExplicitAbs = true;
-          gitCwd = resolve(gitCwd, expanded);
+          if (/[$`]/.test(expanded)) {
+            gitHasExplicitAbs = false;
+            gitCwdUncertain = true;
+          } else if (isAbsolute(expanded)) {
+            gitHasExplicitAbs = true;
+            gitCwdUncertain = false;
+            gitCwd = resolve(expanded);
+          } else {
+            gitCwd = resolve(gitCwd, expanded);
+          }
           continue;
         }
         if ((t === '-c' || t === '--git-dir' || t === '--work-tree') && restArgs[i + 1]) {
@@ -313,6 +439,7 @@ export function analyzeShellPublications(command, initialCwd = process.cwd(), de
           targetDir: gitCwd,
           chainedWithCommit: sawCommitInChain,
           explicitAbsoluteDir: gitHasExplicitAbs,
+          cwdUncertain: gitCwdUncertain,
         });
       }
     }
@@ -324,6 +451,7 @@ export function analyzeShellPublications(command, initialCwd = process.cwd(), de
         targetDir: segCwd,
         chainedWithCommit: sawCommitInChain,
         explicitAbsoluteDir: segExplicitAbs,
+        cwdUncertain: segUncertain,
       });
     }
   }
@@ -392,6 +520,22 @@ export function evaluatePreToolUse(event, { client: explicitClient = null, homeD
     process.cwd();
 
   let gatedActions = [];
+  let pendingStdinUpdate = null;
+
+  const commitPendingStdin = () => {
+    if (!pendingStdinUpdate) return;
+    const { hookSessionId, execKey, trailingPending } = pendingStdinUpdate;
+    mutateSessionLedger(
+      hookSessionId,
+      (cur) => {
+        cur.pendingStdinByExecSession = cur.pendingStdinByExecSession || {};
+        if (trailingPending) cur.pendingStdinByExecSession[execKey] = trailingPending.slice(-4096);
+        else delete cur.pendingStdinByExecSession[execKey];
+        return cur;
+      },
+      { homeDir, env },
+    );
+  };
 
   if (SHELL_TOOL_NAMES.has(toolBase)) {
     const cmd = getShellCommand(toolInput);
@@ -406,13 +550,59 @@ export function evaluatePreToolUse(event, { client: explicitClient = null, homeD
           ? toolInput.input
           : '';
     if (stdinChars !== '') {
+      // Assemble split interactive `write_stdin` chunks per `execSessionId` so commands split
+      // across calls (e.g. `git pu` + `sh origin feature\n`) cannot bypass the Pre-Push Gate!
+      const hookSessionId =
+        event?.session_id || event?.sessionId || event?.conversation_id || event?.conversationId || 'default';
+      const rawExecId = toolInput?.session_id ?? toolInput?.sessionId ?? toolInput?.process_id ?? toolInput?.processId;
+      const execKey =
+        rawExecId !== undefined && rawExecId !== null && String(rawExecId).trim()
+          ? String(rawExecId).trim()
+          : '_default';
+      const ledger = readSessionLedger(hookSessionId, { homeDir, env });
+      const prevPending = String(ledger.pendingStdinByExecSession?.[execKey] || '');
+
+      // Block terminal line-editing control bytes (`ESC`, BS, DEL) when they could rewrite a pending
+      // partial shell line into a publication command across chunks.
+      if (/[\x1b\x08\x7f]/.test(stdinChars)) {
+        if (prevPending.length > 0 || /\b(?:git|gh|push|pr|create|cd|pushd|popd)\b/i.test(prevPending + stdinChars)) {
+          return formatHookResponse(
+            client,
+            'deny',
+            `Counsel Pre-Push Gate blocked interactive \`write_stdin\` containing terminal line-editing control bytes: partial command edits cannot be verified safely across chunks. Run git/PR commands directly via \`exec_command\` instead.`,
+          );
+        }
+      }
+
+      const normalizedChars = stdinChars.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+      let combinedForAnalysis = '';
+      let trailingPending = prevPending;
+      for (const ch of normalizedChars) {
+        if (ch === '\x03' || ch === '\x15') {
+          trailingPending = '';
+          combinedForAnalysis += '\n';
+        } else if (ch === '\n') {
+          combinedForAnalysis += `${trailingPending}\n`;
+          trailingPending = '';
+        } else {
+          trailingPending += ch;
+        }
+      }
+      if (trailingPending) {
+        combinedForAnalysis += trailingPending;
+      }
+
       // An interactive shell may have changed working directories via earlier `write_stdin`
       // calls (e.g. `cd /other-repo`), so EVERY publication in `write_stdin` MUST carry an
       // explicit absolute target directory (`git -C /abs/repo push` or `cd /abs/repo && git push`).
-      const analyzed = analyzeShellPublications(stdinChars, fallbackCwd);
-      if (analyzed.bypassed) return formatHookResponse(client, 'allow');
+      const analyzed = analyzeShellPublications(combinedForAnalysis, fallbackCwd);
+      pendingStdinUpdate = { hookSessionId, execKey, trailingPending };
+      if (analyzed.bypassed) {
+        commitPendingStdin();
+        return formatHookResponse(client, 'allow');
+      }
       for (const act of analyzed.actions) {
-        if (!act.explicitAbsoluteDir) {
+        if (!act.explicitAbsoluteDir || act.cwdUncertain) {
           return formatHookResponse(
             client,
             'deny',
@@ -438,10 +628,18 @@ export function evaluatePreToolUse(event, { client: explicitClient = null, homeD
   }
 
   if (gatedActions.length === 0) {
+    commitPendingStdin();
     return formatHookResponse(client, 'allow');
   }
 
   for (const gated of gatedActions) {
+    if (gated.cwdUncertain) {
+      return formatHookResponse(
+        client,
+        'deny',
+        `Counsel Pre-Push Gate blocked \`${gated.action}\` because the target repository directory could not be determined statically (dynamic \`cd\`/\`pushd\`/\`popd\` or \`-C\`). Pass an explicit repository path (\`git -C /abs/path/to/repo push\`) or run \`${gated.action}\` directly from the repo directory after stamping HEAD with \`counsel_diff(prePr=true)\`.`,
+      );
+    }
     // Resolve target git repository
     const targetDir = gated.targetDir || fallbackCwd;
     const repoRoot = git(targetDir, ['rev-parse', '--show-toplevel'], { allowFail: true }).trim();
@@ -561,6 +759,7 @@ export function evaluatePreToolUse(event, { client: explicitClient = null, homeD
     );
   }
 
+  commitPendingStdin();
   return formatHookResponse(client, 'allow');
 }
 
@@ -601,12 +800,40 @@ function resolveFastHookBin(binPath) {
   return existsSync(fastCandidate) ? fastCandidate : resolvedBin;
 }
 
-function buildHookCommand(binPath, eventName, client) {
+function buildHookCommand(binPath, eventName, client, { pushGateOnly = false } = {}) {
   const fastBin = resolveFastHookBin(binPath);
+  const extra = pushGateOnly ? ' --push-gate-only' : '';
   if (fastBin.endsWith('counsel-hook.mjs')) {
-    return `node "${fastBin}" --event ${eventName} --client ${client}`;
+    return `node "${fastBin}" --event ${eventName} --client ${client}${extra}`;
   }
-  return `node "${fastBin}" hook --event ${eventName} --client ${client}`;
+  return `node "${fastBin}" hook --event ${eventName} --client ${client}${extra}`;
+}
+
+function removeCounselEventHook(filePath, eventName) {
+  const writeTarget = resolveExistingSymlinkTarget(filePath);
+  if (!existsSync(writeTarget)) return false;
+  const config = JSON.parse(readFileSync(writeTarget, 'utf8'));
+  if (!config.hooks || typeof config.hooks !== 'object' || !Array.isArray(config.hooks[eventName])) {
+    return false;
+  }
+  let changed = false;
+  const nextList = [];
+  for (const existing of config.hooks[eventName]) {
+    if (!existing || !Array.isArray(existing.hooks)) {
+      nextList.push(existing);
+      continue;
+    }
+    const nonCounsel = existing.hooks.filter((h) => !isCounselHookCommand(h));
+    if (nonCounsel.length !== existing.hooks.length) changed = true;
+    if (nonCounsel.length > 0) {
+      nextList.push({ ...existing, hooks: nonCounsel });
+    }
+  }
+  if (!changed) return false;
+  if (nextList.length > 0) config.hooks[eventName] = nextList;
+  else delete config.hooks[eventName];
+  writeJsonAtomic(writeTarget, config);
+  return true;
 }
 
 function resolveExistingSymlinkTarget(filePath) {
@@ -657,7 +884,9 @@ function upsertAntigravityHooks(filePath, binPath, { includeRuntimeGuard = true 
         hooks: [
           {
             type: 'command',
-            command: buildHookCommand(binPath, 'PreToolUse', 'antigravity'),
+            command: buildHookCommand(binPath, 'PreToolUse', 'antigravity', {
+              pushGateOnly: !includeRuntimeGuard,
+            }),
             timeout: 15,
           },
         ],
@@ -678,6 +907,7 @@ export async function evaluateHookEvent(
   {
     eventName = null,
     client = null,
+    pushGateOnly = false,
     homeDir = homedir(),
     env = process.env,
     callJevImpl,
@@ -690,6 +920,11 @@ export async function evaluateHookEvent(
     event?.hookEventName ||
     event?.event ||
     'PreToolUse';
+
+  if (pushGateOnly) {
+    if (resolvedEvent !== 'PreToolUse') return null;
+    return evaluatePreToolUse(event, { client, homeDir, env });
+  }
 
   if (resolvedEvent === 'UserPromptSubmit') {
     return evaluateUserPromptSubmit(event, { homeDir, env });
@@ -759,9 +994,13 @@ export function installHooks({
       hooks: [
         {
           type: 'command',
-          command: buildHookCommand(resolvedBin, 'PreToolUse', 'codex'),
+          command: buildHookCommand(resolvedBin, 'PreToolUse', 'codex', {
+            pushGateOnly: !includeRuntimeGuard,
+          }),
           timeout: 15,
-          statusMessage: 'Checking Counsel pre-push & Jev guardrails',
+          statusMessage: includeRuntimeGuard
+            ? 'Checking Counsel pre-push & Jev guardrails'
+            : 'Checking Counsel pre-push gate',
         },
       ],
     };
@@ -796,6 +1035,10 @@ export function installHooks({
           },
         ],
       });
+    } else {
+      for (const ev of ['UserPromptSubmit', 'PostToolUse', 'PostToolUseFailure', 'Stop']) {
+        removeCounselEventHook(resolvedHooksTarget, ev);
+      }
     }
 
     installed.rules.push(upsertRuleBlock(join(codexDir, 'AGENTS.md')));
@@ -859,6 +1102,10 @@ export function installHooks({
             upsertEventHook(upsertTarget, 'Stop', {
               hooks: [{ type: 'command', command: buildHookCommand(resolvedBin, 'Stop', 'codex'), timeout: 15 }],
             });
+          } else {
+            for (const ev of ['UserPromptSubmit', 'PostToolUse', 'PostToolUseFailure', 'Stop']) {
+              removeCounselEventHook(upsertTarget, ev);
+            }
           }
         } else if (action === 'symlink') {
           symlinkSync(hooksPath, acctHooks);
@@ -890,7 +1137,9 @@ export function installHooks({
     hooks: [
       {
         type: 'command',
-        command: buildHookCommand(resolvedBin, 'PreToolUse', 'claude'),
+        command: buildHookCommand(resolvedBin, 'PreToolUse', 'claude', {
+          pushGateOnly: !includeRuntimeGuard,
+        }),
         timeout: 15,
       },
     ],
@@ -943,6 +1192,10 @@ export function installHooks({
         const cmdDir = join(dir, 'commands');
         mkdirSync(cmdDir, { recursive: true });
         writeFileSync(join(cmdDir, 'approve.md'), approveCmdBody, 'utf8');
+      }
+    } else {
+      for (const ev of ['UserPromptSubmit', 'PostToolUse', 'PostToolUseFailure', 'Stop']) {
+        removeCounselEventHook(settingsPath, ev);
       }
     }
     installed.rules.push(upsertRuleBlock(join(dir, 'CLAUDE.md')));

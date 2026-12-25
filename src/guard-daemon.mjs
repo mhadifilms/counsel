@@ -190,6 +190,7 @@ export function serveDaemon({ homeDir = homedir(), env = process.env, idleMs = I
         const response = await evaluateHookEvent(req.event, {
           eventName: req.eventName || null,
           client: req.client || null,
+          pushGateOnly: Boolean(req.pushGateOnly),
           homeDir,
           env: { ...env, ...(req.envOverrides || {}) },
         });

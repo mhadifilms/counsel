@@ -15,6 +15,7 @@ import { join } from 'node:path';
 function parseFlags(argv) {
   let eventName = null;
   let client = null;
+  let pushGateOnly = false;
   for (let i = 0; i < argv.length; i += 1) {
     if (argv[i] === '--event' && argv[i + 1]) {
       eventName = argv[i + 1];
@@ -22,9 +23,11 @@ function parseFlags(argv) {
     } else if (argv[i] === '--client' && argv[i + 1]) {
       client = argv[i + 1];
       i += 1;
+    } else if (argv[i] === '--push-gate-only') {
+      pushGateOnly = true;
     }
   }
-  return { eventName, client };
+  return { eventName, client, pushGateOnly };
 }
 
 function tryWarmDaemon(sockPath, payload) {
@@ -79,7 +82,7 @@ function tryWarmDaemon(sockPath, payload) {
 }
 
 async function main() {
-  const { eventName, client } = parseFlags(process.argv.slice(2));
+  const { eventName, client, pushGateOnly } = parseFlags(process.argv.slice(2));
   const chunks = [];
   for await (const chunk of process.stdin) chunks.push(chunk);
   const raw = Buffer.concat(chunks).toString('utf8').trim();
@@ -113,7 +116,7 @@ async function main() {
     if (process.env[k] !== undefined) envOverrides[k] = process.env[k];
   }
 
-  const daemonRes = await tryWarmDaemon(sockPath, { event, eventName, client, envOverrides });
+  const daemonRes = await tryWarmDaemon(sockPath, { event, eventName, client, pushGateOnly, envOverrides });
   if (daemonRes.hit) {
     if (daemonRes.response) {
       process.stdout.write(`${JSON.stringify(daemonRes.response)}\n`);
@@ -127,7 +130,7 @@ async function main() {
 
   // Fallback: direct lightweight in-process evaluation
   const { evaluateHookEvent } = await import('../src/hook.mjs');
-  const response = await evaluateHookEvent(event, { eventName, client });
+  const response = await evaluateHookEvent(event, { eventName, client, pushGateOnly });
   if (response) {
     process.stdout.write(`${JSON.stringify(response)}\n`);
   }

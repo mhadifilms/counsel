@@ -422,6 +422,7 @@ counsel install-hooks
       options: {
         client: { type: 'string' },
         event: { type: 'string' },
+        'push-gate-only': { type: 'boolean' },
       },
     });
     const chunks = [];
@@ -437,6 +438,7 @@ counsel install-hooks
     const response = await evaluateHookEvent(event, {
       eventName: values.event || null,
       client: values.client || null,
+      pushGateOnly: Boolean(values['push-gate-only']),
     });
     if (response) {
       process.stdout.write(`${JSON.stringify(response)}\n`);

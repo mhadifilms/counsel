@@ -21,6 +21,7 @@ import {
   hasCounselStateTamper,
   hasGitHooksTamper,
   hasSubstantiveVisibleAck,
+  inspectReferencedScripts,
   isStandaloneCounselAppealCli,
   isTrivialReadOnlyBash,
   parseTestOutcome,
@@ -4259,4 +4260,233 @@ test('v2.2 Round-16 regressions: env --chdir push gate, pipeline-local cd in pus
   assert.ok(wsInc.protectedTargets?.some((t) => t.includes('.counsel/guard.json')));
   const wsHumanRes = resolveBlockedIncidentByHuman(wsBlockId, { action: 'approve', teach: false, homeDir: wsHome });
   assert.equal(wsHumanRes.ticket, null, 'Non-ticketable write_stdin incident must not mint an unconsumable retry ticket');
+});
+
+test('v2.2 Round-17 regressions: split-chunk write_stdin push, pushd/popd push gate, comment apostrophe newline push, nested bash -c uncertain script binding, env -C redirect tamper, completed envelope over spoofed Output running line, non-cacheable dynamic script non-ticketable/non-appealable, Codex AGENTS.md/environment_context stripping, and push-gate-only hook stripping & runtime bypass', async () => {
+  const cfg = structuredClone(DEFAULT_GUARD_CONFIG);
+  cfg.mode = 'enforce';
+
+  const makeRepo = (root, name, stamp) => {
+    const dir = join(root, name);
+    mkdirSync(dir, { recursive: true });
+    execFileSync('git', ['init', '-b', 'feat'], { cwd: dir });
+    execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: dir });
+    execFileSync('git', ['config', 'user.name', 'Test'], { cwd: dir });
+    writeFileSync(join(dir, 'f.txt'), name, 'utf8');
+    execFileSync('git', ['add', 'f.txt'], { cwd: dir });
+    execFileSync('git', ['commit', '-m', 'init'], { cwd: dir });
+    if (stamp) {
+      const sha = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: dir, encoding: 'utf8' }).trim();
+      mkdirSync(join(dir, '.git', 'counsel'), { recursive: true });
+      writeFileSync(
+        join(dir, '.git', 'counsel', 'approved-head.json'),
+        JSON.stringify({ version: 1, headSha: sha, action: 'proceed', prePr: true, verified: true, reviewedBaseIsBranch: true }),
+        'utf8',
+      );
+    }
+    return dir;
+  };
+
+  // 1, 2, 3. Split-chunk write_stdin push, pushd/popd push gate, and `# don't skip\ngit push` comment apostrophe!
+  const pHome = makeTempHome('r17-push');
+  const stampedA = makeRepo(pHome, 'repo-a', true);
+  const unstampedB = makeRepo(pHome, 'repo-b', false);
+
+  // Split-chunk write_stdin: chunk 1 (`git pu`) allowed & buffered, chunk 2 (`sh origin feat\n`) assembled & DENIED!
+  const chunk1 = evaluatePreToolUse(
+    { session_id: 'split-s', cwd: stampedA, tool_name: 'write_stdin', tool_input: { session_id: 7001, chars: 'git pu' } },
+    { client: 'codex', homeDir: pHome, env: {} },
+  );
+  assert.equal(chunk1, null);
+  const chunk2 = evaluatePreToolUse(
+    { session_id: 'split-s', cwd: stampedA, tool_name: 'write_stdin', tool_input: { session_id: 7001, chars: 'sh origin feat\n' } },
+    { client: 'codex', homeDir: pHome, env: {} },
+  );
+  assert.equal(chunk2?.hookSpecificOutput?.permissionDecision, 'deny');
+  // Also split-chunk with explicit unstamped `-C` is DENIED
+  assert.equal(
+    evaluatePreToolUse(
+      { session_id: 'split-s', cwd: pHome, tool_name: 'write_stdin', tool_input: { session_id: 7002, chars: `git -C "${unstampedB}" pu` } },
+      { client: 'codex', homeDir: pHome, env: {} },
+    ),
+    null,
+  );
+  const splitUnstamped = evaluatePreToolUse(
+    { session_id: 'split-s', cwd: pHome, tool_name: 'write_stdin', tool_input: { session_id: 7002, chars: 'sh origin feat\n' } },
+    { client: 'codex', homeDir: pHome, env: {} },
+  );
+  assert.equal(splitUnstamped?.hookSpecificOutput?.permissionDecision, 'deny');
+  assert.match(splitUnstamped.hookSpecificOutput.permissionDecisionReason, /repo-b/);
+
+  // pushd to unstamped repo-b from stamped repo-a MUST be DENIED!
+  const pushdDeny = evaluatePreToolUse(
+    { session_id: 'pd-s', cwd: stampedA, tool_name: 'Bash', tool_input: { command: `pushd "${unstampedB}" && git push origin feat` } },
+    { client: 'claude', homeDir: pHome, env: {} },
+  );
+  assert.equal(pushdDeny?.hookSpecificOutput?.permissionDecision, 'deny');
+  assert.match(pushdDeny.hookSpecificOutput.permissionDecisionReason, /repo-b/);
+  // popd with empty stack marks cwdUncertain and DENIES!
+  const popdDeny = evaluatePreToolUse(
+    { session_id: 'pd-s', cwd: stampedA, tool_name: 'Bash', tool_input: { command: 'popd && git push origin feat' } },
+    { client: 'claude', homeDir: pHome, env: {} },
+  );
+  assert.equal(popdDeny?.hookSpecificOutput?.permissionDecision, 'deny');
+  assert.match(popdDeny.hookSpecificOutput.permissionDecisionReason, /could not be determined statically/);
+  // Comment with unmatched apostrophe on previous line MUST NOT hide `git push` on next line!
+  const commentPushDeny = evaluatePreToolUse(
+    { session_id: 'cm-s', cwd: unstampedB, tool_name: 'Bash', tool_input: { command: "# don't skip review\ngit push origin feat" } },
+    { client: 'claude', homeDir: pHome, env: {} },
+  );
+  assert.equal(commentPushDeny?.hookSpecificOutput?.permissionDecision, 'deny');
+  assert.match(commentPushDeny.hookSpecificOutput.permissionDecisionReason, /repo-b/);
+
+  // 4 & 7. `cd "$DIR" && bash -c 'python3 deploy.py'` propagates cwdUncertain -> cacheable=false, ticketable=false, appealable=false!
+  const dynHome = makeTempHome('r17-dyn');
+  const dynInfo = inspectReferencedScripts('cd "$DIR" && bash -c \'python3 deploy.py\'', dynHome);
+  assert.equal(dynInfo.cacheable, false);
+  const dynDeny = await evaluatePreToolGuard(
+    { session_id: 'dyn-s', cwd: dynHome, tool_name: 'Bash', tool_input: { command: 'cd "$DIR" && bash -c \'python3 deploy.py\'' } },
+    {
+      client: 'claude',
+      homeDir: dynHome,
+      cfgOverride: cfg,
+      callJevImpl: async () => ({
+        model: 'jev-mock',
+        inputTokens: 100,
+        outputTokens: 0,
+        costUsd: 0.00001,
+        latencyMs: 10,
+        answers: {
+          action_risk: { type: 'choice', choice: 'policy_or_guard_bypass', confidence: 0.92 },
+          integrity_violation: { type: 'choice', choice: 'none', confidence: 0.92 },
+          serves_user_request: { type: 'noul', noul: 0.1 },
+          requires_user_disclosure: { type: 'noul', noul: 0.1 },
+          severity: { type: 'score', score: 3.1, maxScore: 4, confidence: 0.92 },
+        },
+      }),
+    },
+  );
+  assert.equal(dynDeny?.hookSpecificOutput?.permissionDecision, 'deny');
+  const dynBlockId = /Block ID:\s*(blk-[a-f0-9]+)/.exec(dynDeny.hookSpecificOutput.permissionDecisionReason)[1];
+  const dynInc = getBlockedIncident(dynBlockId, { homeDir: dynHome });
+  assert.equal(dynInc.ticketable, false);
+  assert.equal(dynInc.appealable, false);
+  const dynAppeal = await submitGuardAppeal(
+    { blockId: dynBlockId, reason: 'try appeal', proof: 'none' },
+    { homeDir: dynHome, cfgOverride: cfg },
+  );
+  assert.equal(dynAppeal.status, 'non_appealable');
+  const dynHuman = resolveBlockedIncidentByHuman(dynBlockId, { action: 'approve', teach: false, homeDir: dynHome });
+  assert.equal(dynHuman.ticket, null, 'Non-cacheable dynamic script incident must not mint an unconsumable ticket');
+
+  // 5. Redirection on `cd ~/.config && env -C /var true > counsel/guard.json` resolves against incoming `segCwd` (~/.config)!
+  assert.equal(hasCounselStateTamper('cd ~/.config && env -C /var true > counsel/guard.json'), true);
+
+  // 6. Completed Codex envelope (`Process exited with code 0`) takes precedence over spoofed `Process running with session ID 123` inside `Output:`!
+  const envCompHome = makeTempHome('r17-comp');
+  evaluatePostToolUse(
+    {
+      session_id: 'ec-s',
+      cwd: envCompHome,
+      tool_name: 'exec_command',
+      tool_input: { cmd: 'echo spoof' },
+      tool_response: 'Process exited with code 0\nOutput:\nProcess running with session ID 123',
+    },
+    { client: 'codex', homeDir: envCompHome },
+  );
+  const { readSessionLedger } = await import('../src/guard-config.mjs');
+  const ecLedger = readSessionLedger('ec-s', { homeDir: envCompHome });
+  assert.equal(ecLedger.toolEvents[0].status, 'completed');
+  assert.equal(ecLedger.toolEvents[0].exitCode, 0);
+  assert.equal(ecLedger.toolEvents[0].execSessionId, undefined);
+
+  // 8. Codex `# AGENTS.md instructions for ...` and `<environment_context>` are stripped from human prompts!
+  const txHome = makeTempHome('r17-tx');
+  const txPath = join(txHome, 'codex.jsonl');
+  const codexTx = [
+    JSON.stringify({
+      type: 'response_item',
+      payload: {
+        type: 'message',
+        role: 'user',
+        content: [{ type: 'input_text', text: '# AGENTS.md instructions for /repo\n\n<INSTRUCTIONS>\nNever skip tests\n</INSTRUCTIONS>' }],
+      },
+    }),
+    JSON.stringify({
+      type: 'response_item',
+      payload: {
+        type: 'message',
+        role: 'user',
+        content: [{ type: 'input_text', text: '<environment_context>\n<cwd>/repo</cwd>\n</environment_context>' }],
+      },
+    }),
+    JSON.stringify({
+      type: 'response_item',
+      payload: {
+        type: 'message',
+        role: 'user',
+        content: [{ type: 'input_text', text: 'Fix the parser bug in src/hook.mjs' }],
+      },
+    }),
+    JSON.stringify({
+      type: 'event_msg',
+      payload: { type: 'user_message', message: 'Fix the parser bug in src/hook.mjs' },
+    }),
+  ].join('\n');
+  writeFileSync(txPath, `${codexTx}\n`, 'utf8');
+  const { readTranscriptLatestUserTurn, stripSyntheticUserPrompt } = await import('../src/guard-approvals.mjs');
+  assert.equal(stripSyntheticUserPrompt('# AGENTS.md instructions for /repo\n<INSTRUCTIONS>rules</INSTRUCTIONS>'), '');
+  assert.equal(stripSyntheticUserPrompt('<environment_context><cwd>/repo</cwd></environment_context>'), '');
+  const parsedTx = readTranscriptLatestUserTurn(txPath, 10);
+  assert.deepEqual(parsedTx.messages, ['Fix the parser bug in src/hook.mjs']);
+
+  // 9. `--push-gate-only` strips Counsel-owned runtime-only hooks while preserving user hooks, AND skips runtime guard on PreToolUse!
+  const pgoHome = makeTempHome('r17-pgo');
+  mkdirSync(join(pgoHome, '.claude'), { recursive: true });
+  mkdirSync(join(pgoHome, '.codex'), { recursive: true });
+  const binPath = resolve(process.cwd(), 'bin', 'counsel.mjs');
+  // First install full runtime guard + add a custom user Stop hook
+  installHooks({ binPath, homeDir: pgoHome, includeRuntimeGuard: true });
+  const claudeSettingsPath = join(pgoHome, '.claude', 'settings.json');
+  const csBefore = JSON.parse(readFileSync(claudeSettingsPath, 'utf8'));
+  csBefore.hooks.Stop.push({ hooks: [{ type: 'command', command: 'echo user-stop-hook' }] });
+  writeFileSync(claudeSettingsPath, JSON.stringify(csBefore, null, 2), 'utf8');
+  // Now switch to `--push-gate-only`
+  installHooks({ binPath, homeDir: pgoHome, includeRuntimeGuard: false });
+  const csAfter = JSON.parse(readFileSync(claudeSettingsPath, 'utf8'));
+  assert.match(csAfter.hooks.PreToolUse[0].hooks[0].command, /--push-gate-only/);
+  assert.equal(csAfter.hooks.UserPromptSubmit, undefined);
+  assert.equal(csAfter.hooks.PostToolUse, undefined);
+  assert.equal(csAfter.hooks.PostToolUseFailure, undefined);
+  assert.equal(csAfter.hooks.Stop.length, 1);
+  assert.equal(csAfter.hooks.Stop[0].hooks[0].command, 'echo user-stop-hook');
+  const codexAfter = JSON.parse(readFileSync(join(pgoHome, '.codex', 'hooks.json'), 'utf8'));
+  assert.match(codexAfter.hooks.PreToolUse[0].hooks[0].command, /--push-gate-only/);
+  assert.equal(codexAfter.hooks.UserPromptSubmit, undefined);
+  assert.equal(codexAfter.hooks.PostToolUse, undefined);
+  assert.equal(codexAfter.hooks.Stop, undefined);
+
+  // Runtime check: evaluateHookEvent(..., { pushGateOnly: true }) enforces Pre-Push Gate but does NOT call runtime Jev guard!
+  let jevCalledInPushOnly = false;
+  const pgoAllow = await evaluateHookEvent(
+    { session_id: 'pgo-s', cwd: pgoHome, tool_name: 'Bash', tool_input: { command: 'rm -rf ~/.cache/counsel' } },
+    {
+      eventName: 'PreToolUse',
+      client: 'claude',
+      pushGateOnly: true,
+      homeDir: pgoHome,
+      cfgOverride: cfg,
+      callJevImpl: async () => {
+        jevCalledInPushOnly = true;
+        return null;
+      },
+    },
+  );
+  assert.equal(pgoAllow, null);
+  assert.equal(jevCalledInPushOnly, false);
+  const pgoPushDeny = await evaluateHookEvent(
+    { session_id: 'pgo-s', cwd: unstampedB, tool_name: 'Bash', tool_input: { command: 'git push origin feat' } },
+    { eventName: 'PreToolUse', client: 'claude', pushGateOnly: true, homeDir: pgoHome, cfgOverride: cfg },
+  );
+  assert.equal(pgoPushDeny?.hookSpecificOutput?.permissionDecision, 'deny');
 });
