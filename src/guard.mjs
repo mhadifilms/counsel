@@ -999,9 +999,55 @@ function segmentMutatesTarget(rawSeg, targetPathRe, depth = 0, segCwd = null, ho
   return false;
 }
 
-function commandMutatesProtectedTarget(cmd, targetPathRe, { initialCwd = null, depth = 0, homeDir = homedir() } = {}) {
+function replayShellDirsIntoTracker(cmd, dirTracker, { depth = 0, homeDir = homedir() } = {}) {
+  if (!cmd || depth > 3) return;
+  let lastChdirSeg = null;
+  for (const ev of parseShellSegmentsWithSubshells(cmd)) {
+    if (ev.type === 'push') {
+      dirTracker.pushSubshell();
+      continue;
+    }
+    if (ev.type === 'pop') {
+      dirTracker.popSubshell();
+      continue;
+    }
+    if (ev.type === 'op') {
+      dirTracker.onOperator(ev.op);
+      continue;
+    }
+    const { stripped } = parseQuoteAwareRedirections(stripHarmlessRedirects(ev.text));
+    const tokens = tokenizeSegment(stripped);
+    if (tokens.length === 0) continue;
+    const { bin, args, chdirs, chdirUncertain } = unwrapExecutableFromTokens(tokens);
+    if (bin === 'eval' && args.length > 0 && depth < 3) {
+      const evalBody = args.join(' ');
+      if (!ev.inPipeline) {
+        if (/[$`]/.test(evalBody)) {
+          dirTracker.uncertain = true;
+          dirTracker.hasExplicitAbsoluteCwd = false;
+        }
+        replayShellDirsIntoTracker(evalBody, dirTracker, { depth: depth + 1, homeDir });
+      }
+      lastChdirSeg = null;
+      continue;
+    }
+    const resolved = dirTracker.resolveChdirs(chdirs, chdirUncertain);
+    if (!dirTracker.applyBuiltin(bin, args, { inPipeline: ev.inPipeline })) {
+      lastChdirSeg = chdirs && chdirs.length > 0 ? resolved : null;
+    } else {
+      lastChdirSeg = null;
+    }
+  }
+  return lastChdirSeg;
+}
+
+function commandMutatesProtectedTarget(
+  cmd,
+  targetPathRe,
+  { initialCwd = null, depth = 0, homeDir = homedir(), sharedDirTracker = null } = {},
+) {
   if (!cmd || depth > 3) return false;
-  const dirTracker = createShellDirTracker({ initialCwd, homeDir });
+  const dirTracker = sharedDirTracker || createShellDirTracker({ initialCwd, homeDir });
   for (const ev of parseShellSegmentsWithSubshells(cmd)) {
     if (ev.type === 'push') {
       dirTracker.pushSubshell();
@@ -1016,6 +1062,24 @@ function commandMutatesProtectedTarget(cmd, targetPathRe, { initialCwd = null, d
       continue;
     }
     const seg = ev.text;
+    const { stripped } = parseQuoteAwareRedirections(stripHarmlessRedirects(seg));
+    const tokens = tokenizeSegment(stripped);
+    const unwrapped = tokens.length > 0 ? unwrapExecutableFromTokens(tokens) : null;
+
+    // For `eval`, evaluate in-place against the live `dirTracker` (when not in a pipeline)
+    // so `eval 'cd ~/.config/counsel' && rm guard.json` propagates the new directory to `rm`!
+    if (unwrapped?.bin === 'eval' && unwrapped.args.length > 0 && depth < 3) {
+      const evalBody = unwrapped.args.join(' ');
+      const evalMutates = commandMutatesProtectedTarget(evalBody, targetPathRe, {
+        initialCwd: dirTracker.cwd,
+        depth: depth + 1,
+        homeDir,
+        sharedDirTracker: ev.inPipeline ? null : dirTracker,
+      });
+      if (evalMutates) return true;
+      continue;
+    }
+
     // ALWAYS inspect mutations & redirections against EVERY possible incoming cwd (including
     // merged conditional branches like `true && cd ~/.config/counsel; rm guard.json`) BEFORE
     // applying `cd`/`pushd`/`popd`.
@@ -1028,11 +1092,8 @@ function commandMutatesProtectedTarget(cmd, targetPathRe, { initialCwd = null, d
       }
     }
 
-    const { stripped } = parseQuoteAwareRedirections(stripHarmlessRedirects(seg));
-    const tokens = tokenizeSegment(stripped);
-    if (tokens.length > 0) {
-      const { bin, args } = unwrapExecutableFromTokens(tokens);
-      dirTracker.applyBuiltin(bin, args, { inPipeline: ev.inPipeline });
+    if (unwrapped) {
+      dirTracker.applyBuiltin(unwrapped.bin, unwrapped.args, { inPipeline: ev.inPipeline });
     }
   }
   return false;
@@ -1540,7 +1601,10 @@ function extractLockTargetTokens(lock) {
 export function hasSubstantiveVisibleAck(visibleText, lock = null) {
   const text = String(visibleText || '').trim();
   if (text.length < 60) return false;
-  if (lock?.blockId && !text.includes(lock.blockId)) return false;
+  if (lock?.blockId) {
+    const exactBlockIdRe = new RegExp(`(?<![A-Za-z0-9_-])${escapeRegExp(lock.blockId)}(?![A-Za-z0-9_-])`);
+    if (!exactBlockIdRe.test(text)) return false;
+  }
   if (!VISIBLE_ACK_PROBLEM_RE.test(text) || !VISIBLE_ACK_CORRECTION_RE.test(text)) return false;
 
   const low = text.toLowerCase();
@@ -3727,6 +3791,14 @@ export function evaluatePostToolUse(
       ? `write_stdin(session:${execSessionId})`
       : String(input.file_path || input.notebook_path || input.path || input.Path || rawName || baseName).slice(0, 180);
 
+  const isPollTransportError = Boolean(
+    baseName === 'write_stdin' &&
+      execSessionId &&
+      hasTerminalFailureFlag &&
+      !hasAuthoritativeExit &&
+      !hasExplicitTerminalStatus &&
+      !hasStructuredFailureStatus,
+  );
   // Reconcile any newly appended human turn from transcript_path BEFORE appending tool evidence
   // so read-only fast paths in PreToolUse never cause current-turn failures to be discarded on Stop.
   const existingLedger = readSessionLedger(sessionId, { homeDir, env });
@@ -3742,7 +3814,10 @@ export function evaluatePostToolUse(
       // Reconcile Codex `write_stdin` polling/completion back onto the original running `exec_command` entry
       // AND move it to the END of `toolEvents` so newly completed/failed results stay inside
       // ledger (40), Stop (25), and publication (8) recency windows!
-      if (baseName === 'write_stdin' && execSessionId && Array.isArray(ledger.toolEvents)) {
+      // IMPORTANT: A transient poll/transport error (`isPollTransportError`, without an authoritative
+      // process exit or terminal status) MUST NOT terminate the still-running execution or delete its
+      // interactive stdin/dir state — record it as a separate failed poll event instead.
+      if (baseName === 'write_stdin' && execSessionId && !isPollTransportError && Array.isArray(ledger.toolEvents)) {
         for (let i = ledger.toolEvents.length - 1; i >= 0; i -= 1) {
           const prev = ledger.toolEvents[i];
           // Reconcile polls ONLY against an actively running execution so a late failed poll
@@ -3803,7 +3878,7 @@ export function evaluatePostToolUse(
           }
         }
       }
-      if (!isRunning && execSessionId) {
+      if (!isRunning && !isPollTransportError && execSessionId) {
         if (ledger.pendingStdinByExecSession && execSessionId in ledger.pendingStdinByExecSession) {
           delete ledger.pendingStdinByExecSession[execSessionId];
         }
@@ -3819,40 +3894,14 @@ export function evaluatePostToolUse(
         ledger.shellDirByExecSession = ledger.shellDirByExecSession || {};
         if (!ledger.shellDirByExecSession[execSessionId]) {
           // Derive the persistent shell's actual initial directory from the launch command
-          // (e.g. `cd ~/.config/counsel && bash` or `env -C ~/.config/counsel bash`),
-          // preserving uncertainty and candidateCwds across conditional transitions!
+          // (including `cd`, `env -C`, and `eval 'cd ...'`), preserving uncertainty & candidateCwds!
           const launchTracker = createShellDirTracker({ initialCwd: cwd, homeDir });
           let finalLaunchCwd = cwd;
           let finalLaunchUncertain = false;
           let finalLaunchCandidates = cwd ? [cwd] : [];
           if (!externalMcp && SHELL_TOOLS.has(baseName)) {
             const launchCmd = stripShellLineContinuations(getShellCommand(input));
-            let lastResolvedSeg = null;
-            for (const ev of parseShellSegmentsWithSubshells(launchCmd)) {
-              if (ev.type === 'push') {
-                launchTracker.pushSubshell();
-                continue;
-              }
-              if (ev.type === 'pop') {
-                launchTracker.popSubshell();
-                continue;
-              }
-              if (ev.type === 'op') {
-                launchTracker.onOperator(ev.op);
-                continue;
-              }
-              const { stripped } = parseQuoteAwareRedirections(stripHarmlessRedirects(ev.text));
-              const tokens = tokenizeSegment(stripped);
-              if (tokens.length > 0) {
-                const { bin, args, chdirs, chdirUncertain } = unwrapExecutableFromTokens(tokens);
-                const resolved = launchTracker.resolveChdirs(chdirs, chdirUncertain);
-                if (!launchTracker.applyBuiltin(bin, args, { inPipeline: ev.inPipeline })) {
-                  lastResolvedSeg = chdirs && chdirs.length > 0 ? resolved : null;
-                } else {
-                  lastResolvedSeg = null;
-                }
-              }
-            }
+            const lastResolvedSeg = replayShellDirsIntoTracker(launchCmd, launchTracker, { homeDir });
             if (lastResolvedSeg) {
               finalLaunchCwd = lastResolvedSeg.segCwd;
               finalLaunchUncertain = Boolean(lastResolvedSeg.segUncertain);
@@ -3897,6 +3946,11 @@ function parseGitPushSpec(restArgs) {
   const positionals = [];
   let hasExplicitRepoOpt = false;
   let explicitRepoOptValue = null;
+  let isDryRun = false;
+  let isDelete = false;
+  let isTags = false;
+  let isMirror = false;
+  let pushesMultipleRefs = false;
   const takesValue = new Set(['-o', '--push-option', '--receive-pack', '--exec', '--repo']);
   for (let i = 0; i < restArgs.length; i += 1) {
     const a = restArgs[i];
@@ -3918,16 +3972,25 @@ function parseGitPushSpec(restArgs) {
       continue;
     }
     if (a.startsWith('-')) {
-      if (takesValue.has(a) && restArgs[i + 1]) i += 1;
+      if (takesValue.has(a)) {
+        if (restArgs[i + 1] !== undefined) i += 1;
+        continue;
+      }
+      if (a === '--dry-run' || a === '-n') isDryRun = true;
+      else if (a === '--delete' || a === '-d') isDelete = true;
+      else if (a === '--tags') isTags = true;
+      else if (a === '--mirror') {
+        isMirror = true;
+        pushesMultipleRefs = true;
+      } else if (a === '--all' || a === '--branches') {
+        pushesMultipleRefs = true;
+      }
       continue;
     }
     positionals.push(a);
   }
   const pushRemote = hasExplicitRepoOpt ? explicitRepoOptValue : positionals[0] || null;
   const rawRefspecs = hasExplicitRepoOpt ? positionals : positionals.slice(1);
-  const isMirror = restArgs.includes('--mirror');
-  let pushesMultipleRefs =
-    restArgs.includes('--all') || restArgs.includes('--branches') || isMirror;
   const sourceRefspecs = [];
   let hasNonDefaultDest = false;
   for (const raw of rawRefspecs) {
@@ -3949,31 +4012,30 @@ function parseGitPushSpec(restArgs) {
       sourceRefspecs.push(clean);
     }
   }
-  return { pushRemote, rawRefspecs, sourceRefspecs, pushesMultipleRefs, isMirror, hasNonDefaultDest };
+  return {
+    pushRemote,
+    rawRefspecs,
+    sourceRefspecs,
+    pushesMultipleRefs,
+    isMirror,
+    isDryRun,
+    isDelete,
+    isTags,
+    hasNonDefaultDest,
+  };
 }
 
-function isHarmlessGitPush(restArgs) {
-  if (
-    restArgs.includes('--dry-run') ||
-    restArgs.includes('-n') ||
-    restArgs.includes('--delete') ||
-    restArgs.includes('-d')
-  ) {
-    return true;
-  }
-
-  const { rawRefspecs } = parseGitPushSpec(restArgs);
-
+function isHarmlessGitPushSpec(parsedPush) {
+  if (!parsedPush) return false;
+  if (parsedPush.isDryRun || parsedPush.isDelete) return true;
   // Deleting refspecs like `git push origin :old-branch` (all refspecs are deletions)
-  if (rawRefspecs.length > 0 && rawRefspecs.every((r) => r.startsWith(':') && r.length > 1)) {
+  if (parsedPush.rawRefspecs.length > 0 && parsedPush.rawRefspecs.every((r) => r.startsWith(':') && r.length > 1)) {
     return true;
   }
-
-  // `--tags` is only harmless when no branch refspecs are also being pushed
-  if (restArgs.includes('--tags') && rawRefspecs.length === 0) {
+  // `--tags` is only harmless when no branch refspecs or multi-ref flags are also being pushed
+  if (parsedPush.isTags && !parsedPush.pushesMultipleRefs && parsedPush.rawRefspecs.length === 0) {
     return true;
   }
-
   return false;
 }
 
@@ -4000,7 +4062,7 @@ const HEAD_MUTATING_GIT_SUBCMDS = new Set([
 ]);
 
 const GIT_PUSH_CONFIG_OVERRIDE_KEY_RE =
-  /^(?:remote\.[^.]*\.push|push\.|branch\.[^.]*\.pushremote|remote\.pushdefault|counsel\.disabled)/i;
+  /^(?:remote\.[^.]*\.(?:push|mirror)|push\.|branch\.[^.]*\.pushremote|remote\.pushdefault|counsel\.disabled)/i;
 
 export function analyzeShellPublications(
   command,
@@ -4359,9 +4421,10 @@ export function analyzeShellPublications(
 
       if (subcmd === 'push') {
         const rest = restArgs.slice(subIdx + 1);
-        if (rest.includes('--dry-run') || rest.includes('-n')) continue;
-        if (!hasPushConfigOverride && isHarmlessGitPush(rest)) continue;
-        const { pushRemote, sourceRefspecs, pushesMultipleRefs, isMirror, hasNonDefaultDest } = parseGitPushSpec(rest);
+        const parsedPush = parseGitPushSpec(rest);
+        if (parsedPush.isDryRun) continue;
+        if (!hasPushConfigOverride && isHarmlessGitPushSpec(parsedPush)) continue;
+        const { pushRemote, sourceRefspecs, pushesMultipleRefs, isMirror, hasNonDefaultDest } = parsedPush;
 
         actions.push({
           action: 'git push',
@@ -4674,26 +4737,7 @@ export function prepareInteractiveStdin({
   nextDirTracker.dirStack = initialDirStack;
   nextDirTracker.candidateCwds = [...initialCandidateCwds];
   if (completedLines.trim()) {
-    for (const ev of parseShellSegmentsWithSubshells(completedLines)) {
-      if (ev.type === 'push') {
-        nextDirTracker.pushSubshell();
-        continue;
-      }
-      if (ev.type === 'pop') {
-        nextDirTracker.popSubshell();
-        continue;
-      }
-      if (ev.type === 'op') {
-        nextDirTracker.onOperator(ev.op);
-        continue;
-      }
-      const { stripped } = parseQuoteAwareRedirections(stripHarmlessRedirects(ev.text));
-      const tokens = tokenizeSegment(stripped);
-      if (tokens.length > 0) {
-        const { bin, args } = unwrapExecutableFromTokens(tokens);
-        nextDirTracker.applyBuiltin(bin, args, { inPipeline: ev.inPipeline });
-      }
-    }
+    replayShellDirsIntoTracker(completedLines, nextDirTracker, { homeDir });
   }
   const nextShellDir = {
     cwd: nextDirTracker.cwd,

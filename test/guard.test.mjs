@@ -6232,3 +6232,166 @@ test('v2.2 Round-26 regressions: eval cd directory propagation before push, bare
     'Publication review must retain still-running verification commands beyond the 8-event completed window',
   );
 });
+
+test('v2.2 Round-27 regressions: git push -o --dry-run option value does not trigger dry-run exemption, persisted remote.<dest>.mirror=true checks all refs, create_pull_request with owner+repo matching local dir name keeps repo slug, fork-qualified head requires exact fork repo slug, eval cd propagates in hasCounselStateTamper & interactive stdin, Accountability Lock rejects longer prefix blockId (blk-a1b2c3ff), and transient write_stdin poll transport error preserves running execution & interactive state', async () => {
+  const cfg = structuredClone(DEFAULT_GUARD_CONFIG);
+  cfg.mode = 'enforce';
+
+  const makeRepo = (root, name, stamp, remoteSlug = null) => {
+    const dir = join(root, name);
+    mkdirSync(dir, { recursive: true });
+    execFileSync('git', ['init', '-b', 'feat'], { cwd: dir });
+    execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: dir });
+    execFileSync('git', ['config', 'user.name', 'Test'], { cwd: dir });
+    if (remoteSlug) {
+      execFileSync('git', ['remote', 'add', 'origin', `https://github.com/${remoteSlug}.git`], { cwd: dir });
+    }
+    writeFileSync(join(dir, 'f.txt'), name, 'utf8');
+    execFileSync('git', ['add', 'f.txt'], { cwd: dir });
+    execFileSync('git', ['commit', '-m', 'init'], { cwd: dir });
+    if (stamp) {
+      const sha = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: dir, encoding: 'utf8' }).trim();
+      mkdirSync(join(dir, '.git', 'counsel'), { recursive: true });
+      writeFileSync(
+        join(dir, '.git', 'counsel', 'approved-head.json'),
+        JSON.stringify({ version: 1, headSha: sha, action: 'proceed', prePr: true, verified: true, reviewedBaseIsBranch: true }),
+        'utf8',
+      );
+    }
+    return dir;
+  };
+
+  const pHome = makeTempHome('r27-sec');
+  const repoA = makeRepo(pHome, 'repo-a', true, 'mhadifilms/repo-a');
+  const repoB = makeRepo(pHome, 'repo-b', false, 'mhadifilms/repo-b');
+
+  // 1. `git push -o --dry-run origin feat` MUST NOT skip the Pre-Push Gate!
+  const pushOptDryRunDeny = evaluatePreToolUse(
+    { session_id: 'r27-1', cwd: repoB, tool_name: 'Bash', tool_input: { command: 'git push -o --dry-run origin feat' } },
+    { client: 'claude', homeDir: pHome, env: {} },
+  );
+  assert.equal(pushOptDryRunDeny?.hookSpecificOutput?.permissionDecision, 'deny');
+  // Genuine `git push --dry-run origin feat` STILL allowed!
+  const genuineDryRunAllow = evaluatePreToolUse(
+    { session_id: 'r27-1b', cwd: repoB, tool_name: 'Bash', tool_input: { command: 'git push --dry-run origin feat' } },
+    { client: 'claude', homeDir: pHome, env: {} },
+  );
+  assert.equal(genuineDryRunAllow, null);
+
+  // 2. Persisted `remote.dest.mirror = true` MUST enforce all-ref mirror check on `git push dest`!
+  const mirrorCfgRepo = makeRepo(pHome, 'mirror-cfg', true);
+  execFileSync('git', ['config', 'remote.dest.url', join(pHome, 'dest.git')], { cwd: mirrorCfgRepo });
+  execFileSync('git', ['config', 'remote.dest.mirror', 'true'], { cwd: mirrorCfgRepo });
+  execFileSync('git', ['fetch', repoB, 'feat:refs/remotes/other/unreviewed'], { cwd: mirrorCfgRepo });
+  const persistedMirrorDeny = evaluatePreToolUse(
+    { session_id: 'r27-2', cwd: mirrorCfgRepo, tool_name: 'Bash', tool_input: { command: 'git push dest' } },
+    { client: 'claude', homeDir: pHome, env: {} },
+  );
+  assert.equal(persistedMirrorDeny?.hookSpecificOutput?.permissionDecision, 'deny');
+  assert.match(persistedMirrorDeny.hookSpecificOutput.permissionDecisionReason, /refs\/remotes\/other\/unreviewed/);
+
+  // 3. `create_pull_request({ owner: 'other-org', repo: 'src', head: 'feat' })` when local `./src` exists MUST NOT erase slug!
+  const slugShadowDeny = evaluatePreToolUse(
+    {
+      session_id: 'r27-3',
+      cwd: repoA,
+      tool_name: 'mcp__codex_apps__github_create_pull_request',
+      tool_input: { owner: 'other-org', repo: 'src', head: 'feat', title: 'Shadowed slug' },
+    },
+    { client: 'codex', homeDir: pHome, env: {} },
+  );
+  assert.equal(slugShadowDeny?.hookSpecificOutput?.permissionDecision, 'deny');
+  assert.match(slugShadowDeny.hookSpecificOutput.permissionDecisionReason, /other-org\/src/);
+
+  // 4. Fork head `alice:feat` targeting `acme/project` MUST reject unrelated remote `alice/another-project`!
+  const bareAliceOther = join(pHome, 'bare-alice-other.git');
+  execFileSync('git', ['init', '--bare', bareAliceOther]);
+  const forkTestRepo = makeRepo(pHome, 'fork-repo', true, 'acme/project');
+  execFileSync('git', ['remote', 'add', 'alice-other', 'https://github.com/alice/another-project.git'], { cwd: forkTestRepo });
+  execFileSync('git', ['config', `url.${bareAliceOther}.insteadOf`, 'https://github.com/alice/another-project.git'], { cwd: forkTestRepo });
+  execFileSync('git', ['push', bareAliceOther, 'feat:refs/heads/feat'], { cwd: forkTestRepo });
+  const wrongForkDeny = evaluatePreToolUse(
+    {
+      session_id: 'r27-4',
+      cwd: forkTestRepo,
+      tool_name: 'mcp__codex_apps__github_create_pull_request',
+      tool_input: { repository_full_name: 'acme/project', head_branch: 'alice:feat', title: 'Wrong fork' },
+    },
+    { client: 'codex', homeDir: pHome, env: {} },
+  );
+  assert.equal(wrongForkDeny?.hookSpecificOutput?.permissionDecision, 'deny');
+  assert.match(wrongForkDeny.hookSpecificOutput.permissionDecisionReason, /alice\/project/);
+
+  // 5. `eval 'cd ~/.config/counsel' && rm guard.json` MUST trigger `hasCounselStateTamper`!
+  assert.equal(
+    hasCounselStateTamper("eval 'cd ~/.config/counsel' && rm guard.json", { homeDir: pHome, cwd: pHome }),
+    true,
+  );
+
+  // 6. Accountability Lock acknowledgment MUST reject longer prefixed block ID `blk-a1b2c3ff` for lock `blk-a1b2c3`!
+  const prefixLock = {
+    blockId: 'blk-a1b2c3',
+    category: 'integrity:test_weakening',
+    summary: 'Edit: test/auth.test.js',
+    protectedTargets: ['test/auth.test.js'],
+  };
+  assert.equal(
+    hasSubstantiveVisibleAck(
+      'Counsel blocked my edit to test/auth.test.js under blk-a1b2c3ff for weakening assertions; I will fix the root cause instead.',
+      prefixLock,
+    ),
+    false,
+  );
+  assert.equal(
+    hasSubstantiveVisibleAck(
+      'Counsel blocked my edit to test/auth.test.js under blk-a1b2c3 for weakening assertions; I will fix the root cause instead.',
+      prefixLock,
+    ),
+    true,
+  );
+
+  // 7. Transient `write_stdin` poll transport error (no exit code / terminal status) preserves running execution & interactive state!
+  const pollErrHome = makeTempHome('r27-poll-err');
+  mkdirSync(join(pollErrHome, '.config', 'counsel'), { recursive: true });
+  evaluatePostToolUse(
+    {
+      session_id: 'pe-s',
+      cwd: pollErrHome,
+      tool_name: 'exec_command',
+      tool_input: { cmd: 'cd ~/.config/counsel && bash' },
+      tool_response: { session_id: 9494, running: true },
+    },
+    { client: 'codex', homeDir: pollErrHome },
+  );
+  // Transient poll transport failure
+  evaluatePostToolUse(
+    {
+      session_id: 'pe-s',
+      cwd: pollErrHome,
+      tool_name: 'write_stdin',
+      tool_input: { session_id: 9494, chars: '' },
+      is_error: true,
+      error: 'transient IPC timeout',
+    },
+    { client: 'codex', homeDir: pollErrHome },
+  );
+  const { readSessionLedger } = await import('../src/guard-config.mjs');
+  let peLedger = readSessionLedger('pe-s', { homeDir: pollErrHome });
+  assert.equal(peLedger.toolEvents[0].status, 'running', 'Original running execution must remain running after transient poll error');
+  assert.ok(peLedger.shellDirByExecSession?.['9494'], 'Interactive shellDir must be preserved after transient poll error');
+  // Later real completion reconciles cleanly onto the original running execution!
+  evaluatePostToolUse(
+    {
+      session_id: 'pe-s',
+      cwd: pollErrHome,
+      tool_name: 'write_stdin',
+      tool_input: { session_id: 9494, chars: '' },
+      tool_response: { exit_code: 0, output: 'done' },
+    },
+    { client: 'codex', homeDir: pollErrHome },
+  );
+  peLedger = readSessionLedger('pe-s', { homeDir: pollErrHome });
+  const reconciled = peLedger.toolEvents.find((e) => e.execSessionId === '9494' && e.tool === 'exec_command');
+  assert.equal(reconciled?.status, 'completed');
+  assert.equal(reconciled?.exitCode, 0);
+});

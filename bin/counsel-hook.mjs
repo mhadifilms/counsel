@@ -124,22 +124,40 @@ async function main() {
     return;
   }
   // Do NOT double-run an in-flight Jev call or ledger mutation if the daemon accepted the request and timed out.
-  // For mandatory publication PreToolUse checks (push / PR creation), fail CLOSED instead of silently allowing!
+  // For PreToolUse calls that cannot be proved strictly read-only/lock-exempt via canonical classification
+  // (including edits/patches under lock, non-empty write_stdin, non-readonly shell, and PR/push actions),
+  // fail CLOSED so a busy/timed-out daemon can NEVER silently permit an unverified mutation or publication!
   if (daemonRes.reason === 'response_timeout') {
     const resolvedEvt = eventName || event?.hook_event_name || event?.hookEventName || event?.event || 'PreToolUse';
     if (resolvedEvt === 'PreToolUse') {
       const isAg = client === 'antigravity' || Boolean(event?.toolCall);
-      const rawTool = String(isAg ? event?.toolCall?.name : event?.tool_name || '');
-      const toolIn = (isAg ? event?.toolCall?.args : event?.tool_input) || {};
-      const wrapperTarget = /(^|[_.])tool_call$/i.test(rawTool) ? String(toolIn.name || '') : '';
-      const isPrTool =
-        /(^|[_.])(?:pull_request_create|create_pull_request)$/i.test(rawTool) ||
-        /(^|[_.])(?:pull_request_create|create_pull_request)$/i.test(wrapperTarget);
-      const shellCmd = String(toolIn.command || toolIn.cmd || toolIn.CommandLine || toolIn.chars || toolIn.input || '');
-      const mayPublish = pushGateOnly || isPrTool || /\b(?:git\b[^\n]*\bpush\b|gh\b[^\n]*\bpr\s+create\b)/i.test(shellCmd);
-      if (mayPublish) {
+      let isProvablyReadOnly = false;
+      try {
+        const { classifyDeterministic } = await import('../src/guard.mjs');
+        const { loadGuardConfig } = await import('../src/guard-config.mjs');
+        const rawTool = String(isAg ? event?.toolCall?.name : event?.tool_name || '');
+        const toolIn = (isAg ? event?.toolCall?.args : event?.tool_input) || {};
+        const baseName = rawTool.trim().split('__').pop().split('.').pop().toLowerCase();
+        const cwd =
+          toolIn.workdir ||
+          toolIn.cwd ||
+          event?.cwd ||
+          (Array.isArray(event?.workspacePaths) ? event.workspacePaths[0] : null) ||
+          process.cwd();
+        const cfg = loadGuardConfig();
+        const det = classifyDeterministic({ rawName: rawTool, baseName, input: toolIn, cwd, cfg });
+        isProvablyReadOnly =
+          det.action === 'allow' &&
+          (det.by === 'readonly_tool' ||
+            det.by === 'readonly_bash' ||
+            det.by === 'counsel_tool' ||
+            det.by === 'counsel_appeal_cli');
+      } catch {
+        isProvablyReadOnly = false;
+      }
+      if (!isProvablyReadOnly) {
         const reason =
-          'Counsel Pre-Push Gate timed out waiting for daemon verification of a mandatory push/PR publication. Retry the command after verifying Counsel review status (`counsel diff --pre-pr`).';
+          'Counsel Guardrail timed out waiting for daemon verification on a potentially mutating or publication tool call (fail-closed to protect Pre-Push Gate and Accountability Locks). Retry once the daemon is free.';
         const denyOut = isAg
           ? { decision: 'deny', reason }
           : {

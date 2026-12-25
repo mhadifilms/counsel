@@ -348,11 +348,19 @@ export function evaluatePreToolUse(
     (isToolCallWrapper(rawToolName) && isPullRequestCreateTool(toolInput.name))
   ) {
     const innerArgs = isToolCallWrapper(rawToolName) ? toolInput.arguments || {} : toolInput;
-    // GitHub MCP `create_pull_request` passes `repo` as a slug ("counsel"), not a filesystem path;
-    // only use `innerArgs.repo` / `innerArgs.cwd` as targetDir when they are actual directories on disk!
-    const repoPathArg = typeof innerArgs.repo === 'string' && existsSync(innerArgs.repo) ? innerArgs.repo : null;
-    const cwdPathArg = typeof innerArgs.cwd === 'string' && existsSync(innerArgs.cwd) ? innerArgs.cwd : null;
     const ownerArg = typeof innerArgs.owner === 'string' ? innerArgs.owner.trim() : '';
+    // GitHub MCP `create_pull_request` passes `owner` + `repo` as repository slugs (e.g. `repo: "src"`),
+    // never filesystem paths! Only treat `innerArgs.repo` as a local path when `owner` is absent AND
+    // the value is an explicit filesystem path (`/`, `./`, `../`, `~/`) that exists on disk.
+    const isExplicitLocalPath = (v) =>
+      typeof v === 'string' &&
+      (isAbsolute(v) || v.startsWith('./') || v.startsWith('../') || v.startsWith('~/')) &&
+      existsSync(expandTilde(v));
+    const repoPathArg = !ownerArg && isExplicitLocalPath(innerArgs.repo) ? expandTilde(innerArgs.repo) : null;
+    const cwdPathArg =
+      [innerArgs.cwd, innerArgs.repoPath, innerArgs.repo_path, innerArgs.workdir].find(
+        (v) => typeof v === 'string' && v.trim() && existsSync(expandTilde(v.trim())),
+      ) || null;
     const repoSlugArg =
       typeof innerArgs.repo === 'string' && !repoPathArg ? innerArgs.repo.trim() : '';
     const fullNameArg =
@@ -528,13 +536,23 @@ export function evaluatePreToolUse(
         headOwner = wantBranch.slice(0, colonIdx).trim().toLowerCase();
         wantBranch = wantBranch.slice(colonIdx + 1).trim();
       }
+      const baseRepoSlug = gated.requestedRepoSlug
+        ? normalizeRequestedRepoSlug(gated.requestedRepoSlug)
+        : localRemotes.find((r) => r.name === 'upstream')?.slug || localRemotes[0]?.slug || null;
+      const baseRepoName = baseRepoSlug ? baseRepoSlug.split('/')[1] : null;
+      const explicitHeadRepoSlug = gated.requestedHeadRepo ? normalizeRequestedRepoSlug(gated.requestedHeadRepo) : null;
+      const expectedForkSlug =
+        explicitHeadRepoSlug || (headOwner && baseRepoName ? `${headOwner}/${baseRepoName}` : null);
       if (headOwner) {
-        // Fork-qualified head `other-owner:branch` MUST match a local remote owned by `headOwner`!
-        const hasMatchingOwnerRemote = localRemotes.some((r) => r.slug.split('/')[0] === headOwner);
-        if (!hasMatchingOwnerRemote) {
+        // Fork-qualified head `alice:feature` MUST match the exact fork repository (`alice/<project>` or
+        // explicit `head_repo`), NEVER an unrelated repository owned by `alice`!
+        const hasMatchingForkRemote = expectedForkSlug
+          ? localRemotes.some((r) => r.slug === expectedForkSlug)
+          : localRemotes.some((r) => r.slug.split('/')[0] === headOwner);
+        if (!hasMatchingForkRemote) {
           return finish(
             'deny',
-            `Counsel Pre-Push Gate blocked \`${gated.action}\` for fork head \`${gated.requestedHead}\`: the current checkout "${repoRoot}" has no remote owned by \`${headOwner}\`, so its approval cannot authorize commits from that fork.`,
+            `Counsel Pre-Push Gate blocked \`${gated.action}\` for fork head \`${gated.requestedHead}\`: the current checkout "${repoRoot}" has no remote matching fork \`${expectedForkSlug || headOwner}\`, so its approval cannot authorize commits from that fork.`,
           );
         }
       }
@@ -548,11 +566,10 @@ export function evaluatePreToolUse(
         );
       }
       // Verify the source remote branch commit matches reviewed local HEAD!
-      // For GitHub MCP PR creation (which opens directly from remote commits without pushing),
-      // perform an authoritative live `git ls-remote` check so stale local `refs/remotes/*`
-      // can NEVER authorize a diverged remote branch!
-      const sourceRemotes = gated.requestedHeadRepo
-        ? localRemotes.filter((r) => r.slug === normalizeRequestedRepoSlug(gated.requestedHeadRepo))
+      // For explicit PR heads (both MCP and `gh pr create --head`), query the EXACT source repository
+      // (fork slug when owner-qualified, else target repo slug) via live `git ls-remote` or GitHub API.
+      const sourceRemotes = expectedForkSlug
+        ? localRemotes.filter((r) => r.slug === expectedForkSlug)
         : headOwner
           ? localRemotes.filter((r) => r.slug.split('/')[0] === headOwner)
           : gated.requestedRepoSlug
@@ -621,6 +638,14 @@ export function evaluatePreToolUse(
       if (gated.pushRemote && branchRemote && gated.pushRemote !== branchRemote) {
         pushesToDifferentRemote = true;
       }
+      const configuredMirror = targetRemote
+        ? git(repoRoot, ['config', '--bool', '--get', `remote.${targetRemote}.mirror`], { allowFail: true }).trim() ===
+          'true'
+        : false;
+      const effectiveIsMirror = Boolean(gated.isMirror || configuredMirror);
+      if (effectiveIsMirror) {
+        effectivePushesMultipleRefs = true;
+      }
       if (!hasExplicitCliRefspecs && !effectivePushesMultipleRefs) {
         const configuredPushSpecs = targetRemote
           ? git(repoRoot, ['config', '--get-all', `remote.${targetRemote}.push`], { allowFail: true })
@@ -659,7 +684,7 @@ export function evaluatePreToolUse(
           }
         }
       }
-      if (gated.isMirror) {
+      if (effectiveIsMirror) {
         // `git push --mirror` publishes EVERY ref under `refs/` (including `refs/remotes/*`, `refs/notes/*`, etc.)
         const allMirrorRefs = git(repoRoot, ['for-each-ref', '--format=%(refname)\t%(objectname)', 'refs'], {
           allowFail: true,
