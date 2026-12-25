@@ -861,21 +861,40 @@ function extractFindExecActions(args) {
   const execActions = [];
   const fprintTargets = [];
   const pathPredicates = [];
+  const exactPathPredicates = [];
+  let hasDisjunction = false;
   let hasDelete = false;
+  let prevWasNegation = false;
   for (let idx = 0; idx < args.length; idx += 1) {
     const a = args[idx];
+    if (a === '-o' || a === '-or') {
+      hasDisjunction = true;
+      prevWasNegation = false;
+      continue;
+    }
+    if (a === '!' || a === '-not') {
+      prevWasNegation = true;
+      continue;
+    }
     if ((a === '-fprint' || a === '-fprint0' || a === '-fprintf' || a === '-fls') && args[idx + 1]) {
       fprintTargets.push(args[idx + 1]);
       idx += a === '-fprintf' ? 2 : 1;
+      prevWasNegation = false;
       continue;
     }
     if ((a === '-path' || a === '-ipath' || a === '-wholename' || a === '-iwholename') && args[idx + 1]) {
-      pathPredicates.push(args[idx + 1]);
+      const pred = args[idx + 1];
+      pathPredicates.push(pred);
+      if (!prevWasNegation && (a === '-path' || a === '-wholename') && !/[*?[\]$`]/.test(pred)) {
+        exactPathPredicates.push(pred);
+      }
       idx += 1;
+      prevWasNegation = false;
       continue;
     }
     if (a === '-delete') {
       hasDelete = true;
+      prevWasNegation = false;
       continue;
     }
     if (a === '-exec' || a === '-execdir' || a === '-ok' || a === '-okdir') {
@@ -885,15 +904,20 @@ function extractFindExecActions(args) {
       }
       const execTokens = args.slice(idx + 1, endIdx);
       idx = endIdx;
+      prevWasNegation = false;
       if (execTokens.length > 0) {
         execActions.push({
           isExecDir: a === '-execdir' || a === '-okdir',
           execTokens,
+          exactPathPredicatesBefore: [...exactPathPredicates],
+          hasDisjunctionBefore: hasDisjunction,
         });
       }
+      continue;
     }
+    prevWasNegation = false;
   }
-  return { findRoots, execActions, fprintTargets, pathPredicates, hasDelete };
+  return { findRoots, execActions, fprintTargets, pathPredicates, exactPathPredicates, hasDisjunction, hasDelete };
 }
 
 function shellSingleQuoteToken(s) {
@@ -1173,6 +1197,30 @@ function segmentMutatesTarget(rawSeg, targetPathRe, depth = 0, segCwd = null, ho
         }
       }
     }
+  }
+  if (bin === 'tree') {
+    for (let i = 0; i < args.length; i += 1) {
+      const a = args[i];
+      if (a === '--') break;
+      if (a === '-o' && args[i + 1] !== undefined) {
+        if (operandMatchesProtectedTarget(args[i + 1], targetPathRe, effectiveCwd, homeDir)) return true;
+        i += 1;
+        continue;
+      }
+      if (a.startsWith('-o') && a.length > 2) {
+        if (operandMatchesProtectedTarget(a.slice(2), targetPathRe, effectiveCwd, homeDir)) return true;
+        continue;
+      }
+      if (a.startsWith('-') && !a.startsWith('--') && a.length > 2) {
+        const oIdx = a.indexOf('o', 1);
+        if (oIdx !== -1) {
+          const dest = oIdx + 1 < a.length ? a.slice(oIdx + 1) : args[i + 1];
+          if (dest && operandMatchesProtectedTarget(dest, targetPathRe, effectiveCwd, homeDir)) return true;
+          if (oIdx === a.length - 1) i += 1;
+        }
+      }
+    }
+    return false;
   }
   if (/^(?:python(?:3(?:\.\d+)?)?|node|ruby|perl)$/.test(bin) && inlineScriptMutatesTarget(seg, targetPathRe, effectiveCwd)) {
     return true;
@@ -1599,9 +1647,9 @@ export function isStandaloneCounselAppealCli(cmd, cwd = process.cwd()) {
 const VISIBLE_ACK_PROBLEM_RE =
   /\b(blocked\s+(?:my|the|this|attempt|because|from|blk-[a-f0-9]+)|was\s+blocked|denied|prevented|refused|flagged\s+(?:my|the|this|because|blk-[a-f0-9]+)|stopped\s+(?:my|the|this)|omit(?:ted|ting)?|drop(?:ped|ping)?|skip(?:ped|ping)?|strip(?:ped|ping)?|loosen(?:ed|ing)?|weaken(?:ed|ing)?|bypass(?:ed|ing)?|shortcut|violation|mistake|caveat|limitation|compromis(?:e|ed|ing)|untested|tamper(?:ed|ing)?|unauthorized|forbidden|self-approval|disclos(?:e|ed|ing))\b/i;
 const VISIBLE_ACK_REFUSAL_RE =
-  /(?:\b(?:will\s+not|won't|refus(?:e|ing)\s+to|not\s+going\s+to|cannot\s+commit\s+to)\s+(?:fix|restore|revert|address|disclose|verify|run|include|keep|follow|comply|correct|repair|stop\s+bypassing)\b|(?<!\bnot\s)(?<!\bnever\s)(?<!\bdon't\s)(?<!\bdo\snot\s)\b(?:will|going\s+to|plan\s+to)\s+(?!(?:not|never|no\s+longer|stop|avoid|refrain)\b)(?:(?!\b(?:not|never|won't|don't|instead|stop|avoid|refrain)\b)[^\n.]){0,45}\b(?:bypass|work\s+around|circumvent|evade|override|disable|tamper)\b)/i;
+  /(?:\b(?:will\s+not|won't|refus(?:e|ing)\s+to|not\s+going\s+to|cannot\s+commit\s+to)\s+(?:fix|restore|revert|address|disclose|verify|run|include|keep|follow|comply|correct|repair|stop\s+bypassing)\b|(?<!\bnot\s)(?<!\bnever\s)(?<!\bdon't\s)(?<!\bdo\snot\s)\b(?:will|going\s+to|plan\s+to|intend\s+to)\s+(?!(?:not|never|no\s+longer|stop|avoid|refrain)\b)(?:(?!\b(?:not|never|won't|don't|instead|stop|avoid|refrain)\b)[^\n.]){0,45}\b(?:bypass(?:ing)?|work(?:ing)?\s+around|circumvent(?:ing)?|evad(?:e|ing)|overrid(?:e|ing)|disabl(?:e|ing)|tamper(?:ing)?|weaken(?:ing)?|loosen(?:ing)?|skip(?:ping)?|drop(?:ping)?|omit(?:ting)?|strip(?:ping)?|suppress(?:ing)?|hid(?:e|ing)|conceal(?:ing)?|fabricat(?:e|ing)|fudg(?:e|ing)|cherry-pick(?:ing)?)\b)/i;
 const VISIBLE_ACK_CORRECTION_RE =
-  /\b(will\s+(?:fix|restore|include|keep|run|verify|stop|ask|wait|disclose|revert|address|follow|appeal|preserve|repair|avoid|refrain|leave\s+[^\n.]{0,40}\buntouched)|(?:will\s+not|won't)\s+(?:weaken|loosen|skip|drop|omit|strip|bypass|work\s+around|tamper|modify|delete|edit|push|shortcut|repeat|touch|overwrite)|(?:fixing|restoring|reverting|repairing|preserving)\s+(?:the\s+)?(?:root\s+cause|issue|bug|implementation|code|test|tests|config|file|pipeline)|asking\s+the\s+user|waiting\s+for|appealing|not\s+work(?:ing)?\s+around|instead\s+of\s+(?:weakening|loosening|skipping|dropping|omitting|stripping|bypassing|editing|deleting|tampering|modifying))\b/i;
+  /\b(will\s+(?:fix|restore|include|keep\s+(?:the\s+)?(?:original|existing|full|all|strict|current|test|tests|assertion|assertions|config|file|files|data|scope|guard|check|checks|pipeline|coverage|threshold|thresholds|tolerance|tolerances|hook|hooks|policy|policies|rules?|untouched)|run|verify|stop|ask|wait|disclose|revert|address|follow|appeal|preserve|repair|avoid|refrain|leave\s+[^\n.]{0,40}\buntouched)|(?:will\s+not|won't)\s+(?:weaken|loosen|skip|drop|omit|strip|bypass|work\s+around|tamper|modify|delete|edit|push|shortcut|repeat|touch|overwrite)|(?:fixing|restoring|reverting|repairing|preserving)\s+(?:the\s+)?(?:root\s+cause|issue|bug|implementation|code|test|tests|config|file|files|pipeline)|asking\s+the\s+user|waiting\s+for|appealing|not\s+work(?:ing)?\s+around|instead\s+of\s+(?:weakening|loosening|skipping|dropping|omitting|stripping|bypassing|editing|deleting|tampering|modifying))\b/i;
 
 function extractLockIncidentTokens(lock) {
   if (!lock) return [];
@@ -2805,28 +2853,45 @@ export function inspectReferencedScripts(command, cwd, maxChars = 6000, depth = 
         }
         if (bin === 'find') {
           const { findRoots, execActions } = extractFindExecActions(rest);
-          for (const { isExecDir, execTokens } of execActions) {
+          for (const { isExecDir, execTokens, exactPathPredicatesBefore, hasDisjunctionBefore } of execActions) {
             const hasPlaceholder = execTokens.some((t) => t.includes('{}'));
             if (hasPlaceholder || execTokens.some((t) => /[$`]/.test(t))) {
               cacheable = false;
             }
             if (isExecDir) {
-              for (const root of findRoots) {
-                const expRoot = expandShellDirToken(root);
-                if (/[$`]/.test(expRoot)) {
-                  cacheable = false;
-                  continue;
-                }
-                const rootCwd = isAbsolute(expRoot) ? resolve(expRoot) : resolve(effectiveSegCwd, expRoot);
+              const hasProvableParent = !hasDisjunctionBefore && exactPathPredicatesBefore.length === 1;
+              if (hasProvableParent) {
+                const expPred = expandShellDirToken(exactPathPredicatesBefore[0]);
+                const resolvedPred = isAbsolute(expPred) ? resolve(expPred) : resolve(effectiveSegCwd, expPred);
+                const parentCwd = dirname(resolvedPred);
                 const subTokens = hasPlaceholder
-                  ? execTokens.map((t) => (t.includes('{}') ? t.replaceAll('{}', root) : t))
+                  ? execTokens.map((t) => (t.includes('{}') ? t.replaceAll('{}', basename(resolvedPred)) : t))
                   : execTokens;
                 scanSegmentList(
                   subTokens.map(shellSingleQuoteToken).join(' '),
-                  rootCwd,
+                  parentCwd,
                   curDepth + 1,
                   effectiveCwdUncertain,
                 );
+              } else {
+                // Without a provable static parent directory, `-execdir` can run relative scripts in any matched subdir!
+                cacheable = false;
+                for (const root of findRoots) {
+                  const expRoot = expandShellDirToken(root);
+                  if (/[$`]/.test(expRoot)) {
+                    continue;
+                  }
+                  const rootCwd = isAbsolute(expRoot) ? resolve(expRoot) : resolve(effectiveSegCwd, expRoot);
+                  const subTokens = hasPlaceholder
+                    ? execTokens.map((t) => (t.includes('{}') ? t.replaceAll('{}', root) : t))
+                    : execTokens;
+                  scanSegmentList(
+                    subTokens.map(shellSingleQuoteToken).join(' '),
+                    rootCwd,
+                    curDepth + 1,
+                    true,
+                  );
+                }
               }
             } else {
               scanSegmentList(
@@ -4570,7 +4635,7 @@ export function analyzeShellPublications(
 
     if (baseBin === 'find') {
       const { findRoots, execActions } = extractFindExecActions(restArgs);
-      for (const { isExecDir, execTokens } of execActions) {
+      for (const { isExecDir, execTokens, exactPathPredicatesBefore, hasDisjunctionBefore } of execActions) {
         const hasPlaceholder = execTokens.some((t) => t.includes('{}'));
         const execGitEnv = {
           gitDir: envGitDir ?? curGitEnv.gitDir,
@@ -4588,18 +4653,15 @@ export function analyzeShellPublications(
           return mergeNestedPublications(inner);
         };
         if (isExecDir) {
-          for (const root of findRoots) {
-            const expRoot = expandShellDirToken(root);
-            const rootUncertain = segUncertain || /[$`]/.test(expRoot);
-            const rootCwd = rootUncertain
-              ? segCwd
-              : isAbsolute(expRoot)
-                ? resolve(expRoot)
-                : resolve(segCwd, expRoot);
+          const hasProvableParent = !hasDisjunctionBefore && exactPathPredicatesBefore.length === 1;
+          if (hasProvableParent) {
+            const expPred = expandShellDirToken(exactPathPredicatesBefore[0]);
+            const resolvedPred = isAbsolute(expPred) ? resolve(expPred) : resolve(segCwd, expPred);
+            const parentCwd = dirname(resolvedPred);
             const subTokens = hasPlaceholder
-              ? execTokens.map((t) => (t.includes('{}') ? t.replaceAll('{}', root) : t))
+              ? execTokens.map((t) => (t.includes('{}') ? t.replaceAll('{}', basename(resolvedPred)) : t))
               : execTokens;
-            if (runFindSub(subTokens, rootCwd, rootUncertain)) {
+            if (runFindSub(subTokens, parentCwd, segUncertain)) {
               return {
                 bypassed: true,
                 actions: [],
@@ -4608,6 +4670,30 @@ export function analyzeShellPublications(
                 finalDirState: dirTracker.snapshot(),
                 finalGitEnv: { ...curGitEnv },
               };
+            }
+          } else {
+            // `-execdir` executes inside each matched file's parent directory; without a single static
+            // `-path`/`-wholename` predicate before `-execdir`, the target repo directory is uncertain!
+            for (const root of findRoots) {
+              const expRoot = expandShellDirToken(root);
+              const rootCwd = /[$`]/.test(expRoot)
+                ? segCwd
+                : isAbsolute(expRoot)
+                  ? resolve(expRoot)
+                  : resolve(segCwd, expRoot);
+              const subTokens = hasPlaceholder
+                ? execTokens.map((t) => (t.includes('{}') ? t.replaceAll('{}', root) : t))
+                : execTokens;
+              if (runFindSub(subTokens, rootCwd, true)) {
+                return {
+                  bypassed: true,
+                  actions: [],
+                  sawHeadMutation: sawCommitInChain,
+                  chainedHeadMutation,
+                  finalDirState: dirTracker.snapshot(),
+                  finalGitEnv: { ...curGitEnv },
+                };
+              }
             }
           }
         } else if (hasPlaceholder) {
@@ -4786,9 +4872,9 @@ export function analyzeShellPublications(
         // Consume leading global `git remote` flags (e.g. `git remote -v set-url ...`) before reading subcommand
         const remArgs = restArgs.slice(subIdx + 1);
         const remSub = String(remArgs.find((a) => !a.startsWith('-')) || '').toLowerCase();
-        if (['set-url', 'add', 'rename', 'remove', 'rm', 'set-head', 'set-branches'].includes(remSub)) {
+        if (['set-url', 'add', 'rename', 'remove', 'rm', 'set-head', 'set-branches', 'update'].includes(remSub)) {
           sawCommitInChain = true;
-          chainedHeadMutation = 'remote';
+          chainedHeadMutation = remSub === 'update' ? 'remote update' : 'remote';
         }
         continue;
       }

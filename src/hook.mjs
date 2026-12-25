@@ -900,10 +900,19 @@ export function evaluatePreToolUse(
       continue;
     }
 
-    // Allow cleanly when there are zero non-noise source changes vs base
-    const compareRef = gated.kind === 'push' && branch === defaultBase?.replace(/^origin\//, '') && upstreamSha
-      ? upstreamSha
-      : defaultBase;
+    // Allow cleanly when there are zero non-noise source changes vs base.
+    // Never compare a local branch against itself when no independent upstream or remote-tracking base exists!
+    const rawCompareRef =
+      gated.kind === 'push' && branch === defaultBase?.replace(/^origin\//, '') && upstreamSha
+        ? upstreamSha
+        : defaultBase;
+    const isSelfLocalBranchBase = Boolean(
+      rawCompareRef &&
+        branch &&
+        branch !== 'HEAD' &&
+        (rawCompareRef === branch || rawCompareRef === `refs/heads/${branch}`),
+    );
+    const compareRef = isSelfLocalBranchBase ? null : rawCompareRef;
     if (compareRef && !hasSourceChangesSince(repoRoot, compareRef)) {
       continue;
     }

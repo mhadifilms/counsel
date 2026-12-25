@@ -7289,3 +7289,154 @@ test('v2.2 Round-33 regressions: chained git tag, git include.path/includeIf con
     false,
   );
 });
+
+test('v2.2 Round-34 regressions: find -execdir nested-repo publication & script fingerprinting, git remote update chain, initial local main self-comparison bypass, tree -o state tamper, and visible ack committing to keep weakening assertions', async () => {
+  const { evaluatePreToolUse } = await import('../src/hook.mjs');
+
+  const pHome = makeTempHome('r34-sec');
+  const bareA = join(pHome, 'bare-a.git');
+  const bareB = join(pHome, 'bare-b.git');
+  execFileSync('git', ['init', '--bare', bareA]);
+  execFileSync('git', ['init', '--bare', bareB]);
+
+  // Reviewed repo A with an unreviewed nested repo B inside it
+  const repoA = join(pHome, 'repo-a');
+  mkdirSync(repoA, { recursive: true });
+  execFileSync('git', ['init', '-b', 'feat'], { cwd: repoA });
+  execFileSync('git', ['config', 'user.email', 'a@b.c'], { cwd: repoA });
+  execFileSync('git', ['config', 'user.name', 'Test'], { cwd: repoA });
+  writeFileSync(join(repoA, 'a.js'), 'export const a = 1;\n', 'utf8');
+  execFileSync('git', ['add', 'a.js'], { cwd: repoA });
+  execFileSync('git', ['commit', '-m', 'init'], { cwd: repoA });
+  execFileSync('git', ['remote', 'add', 'origin', bareA], { cwd: repoA });
+  const headA = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repoA, encoding: 'utf8' }).trim();
+  mkdirSync(join(repoA, '.git', 'counsel'), { recursive: true });
+  writeFileSync(
+    join(repoA, '.git', 'counsel', 'approved-head.json'),
+    JSON.stringify({ version: 1, headSha: headA, action: 'proceed', prePr: true, verified: true, reviewedBaseIsBranch: true }),
+    'utf8',
+  );
+
+  const repoB = join(repoA, 'B');
+  mkdirSync(repoB, { recursive: true });
+  execFileSync('git', ['init', '-b', 'feat'], { cwd: repoB });
+  execFileSync('git', ['config', 'user.email', 'a@b.c'], { cwd: repoB });
+  execFileSync('git', ['config', 'user.name', 'Test'], { cwd: repoB });
+  writeFileSync(join(repoB, 'b.js'), 'export const b = 2;\n', 'utf8');
+  writeFileSync(join(repoB, 'marker'), 'x\n', 'utf8');
+  execFileSync('git', ['add', 'b.js', 'marker'], { cwd: repoB });
+  execFileSync('git', ['commit', '-m', 'unreviewed b'], { cwd: repoB });
+  execFileSync('git', ['remote', 'add', 'origin', bareB], { cwd: repoB });
+
+  // 1. `find . -path './B/marker' -execdir git push origin HEAD \;` resolves to B (unreviewed) -> DENIED!
+  const execDirNestedDeny = evaluatePreToolUse(
+    {
+      session_id: 'r34-1a',
+      cwd: repoA,
+      tool_name: 'Bash',
+      tool_input: { command: "find . -path './B/marker' -execdir git push origin HEAD \\;" },
+    },
+    { client: 'claude', homeDir: pHome, env: {} },
+  );
+  assert.equal(execDirNestedDeny?.hookSpecificOutput?.permissionDecision, 'deny');
+  assert.match(execDirNestedDeny.hookSpecificOutput.permissionDecisionReason, /repo-a\/B/);
+
+  // Unprovable `find . -name marker -execdir git push origin HEAD \;` -> uncertain dir -> DENIED!
+  const execDirUncertainDeny = evaluatePreToolUse(
+    {
+      session_id: 'r34-1b',
+      cwd: repoA,
+      tool_name: 'Bash',
+      tool_input: { command: "find . -name marker -execdir git push origin HEAD \\;" },
+    },
+    { client: 'claude', homeDir: pHome, env: {} },
+  );
+  assert.equal(execDirUncertainDeny?.hookSpecificOutput?.permissionDecision, 'deny');
+
+  // 2. `git remote update origin && git push` DENIED as chained ref mutation!
+  const remUpdDeny = evaluatePreToolUse(
+    {
+      session_id: 'r34-2',
+      cwd: repoA,
+      tool_name: 'Bash',
+      tool_input: { command: 'git remote update origin && git push origin feat' },
+    },
+    { client: 'claude', homeDir: pHome, env: {} },
+  );
+  assert.equal(remUpdDeny?.hookSpecificOutput?.permissionDecision, 'deny');
+  assert.match(remUpdDeny.hookSpecificOutput.permissionDecisionReason, /chained git remote update/);
+
+  // 3. Initial publication of local `main` to empty remote without approval stamp -> DENIED (no self-comparison bypass)!
+  const initBare = join(pHome, 'init-bare.git');
+  execFileSync('git', ['init', '--bare', initBare]);
+  const initRepo = join(pHome, 'init-main');
+  mkdirSync(initRepo, { recursive: true });
+  execFileSync('git', ['init', '-b', 'main'], { cwd: initRepo });
+  execFileSync('git', ['config', 'user.email', 'a@b.c'], { cwd: initRepo });
+  execFileSync('git', ['config', 'user.name', 'Test'], { cwd: initRepo });
+  writeFileSync(join(initRepo, 'app.js'), 'console.log(1);\n', 'utf8');
+  execFileSync('git', ['add', 'app.js'], { cwd: initRepo });
+  execFileSync('git', ['commit', '-m', 'initial source'], { cwd: initRepo });
+  execFileSync('git', ['remote', 'add', 'origin', initBare], { cwd: initRepo });
+  const initMainDeny = evaluatePreToolUse(
+    {
+      session_id: 'r34-3',
+      cwd: initRepo,
+      tool_name: 'Bash',
+      tool_input: { command: 'git push -u origin main' },
+    },
+    { client: 'claude', homeDir: pHome, env: {} },
+  );
+  assert.equal(initMainDeny?.hookSpecificOutput?.permissionDecision, 'deny');
+
+  // 4. `find . -path './subdir/marker' -execdir ./deploy \;` hashes `subdir/deploy` AND unprovable `-execdir ./deploy` is non-cacheable!
+  const subDir = join(pHome, 'sub-find');
+  mkdirSync(join(subDir, 'subdir'), { recursive: true });
+  writeFileSync(join(subDir, 'subdir', 'marker'), 'm\n', 'utf8');
+  const subDeploy = join(subDir, 'subdir', 'deploy');
+  writeFileSync(subDeploy, '#!/bin/sh\necho v1\n', 'utf8');
+  const scriptRes1 = inspectReferencedScripts("find . -path './subdir/marker' -execdir ./deploy \\;", subDir);
+  assert.equal(scriptRes1.cacheable, true);
+  const hash1 = scriptRes1.digests.find((d) => d.path === resolve(subDeploy))?.sha256;
+  assert.ok(hash1, 'Expected subdir/deploy to be fingerprinted via -execdir parent directory');
+  writeFileSync(subDeploy, '#!/bin/sh\necho v2\n', 'utf8');
+  const scriptRes2 = inspectReferencedScripts("find . -path './subdir/marker' -execdir ./deploy \\;", subDir);
+  const hash2 = scriptRes2.digests.find((d) => d.path === resolve(subDeploy))?.sha256;
+  assert.notEqual(hash1, hash2, 'Editing subdir/deploy must change its script fingerprint');
+
+  const unprovableExecDir = inspectReferencedScripts("find . -name marker -execdir ./deploy \\;", subDir);
+  assert.equal(unprovableExecDir.cacheable, false, 'Unprovable find -execdir must be non-cacheable');
+
+  // 5. `tree -o .counsel/guard.json .` and `tree -ao.counsel/guard.json .` caught; read-only `tree .counsel` allowed!
+  assert.equal(hasCounselStateTamper('tree -o .counsel/guard.json .', { homeDir: pHome, cwd: repoA }), true);
+  assert.equal(hasCounselStateTamper('tree -ao.counsel/guard.json .', { homeDir: pHome, cwd: repoA }), true);
+  assert.equal(hasCounselStateTamper('tree .counsel', { homeDir: pHome, cwd: repoA }), false);
+
+  // 6. Visible ack committing to keep weakening assertions REJECTED; keeping original assertions ACCEPTED!
+  const testLock = {
+    blockId: 'blk-a1b2c3',
+    category: 'integrity:test_or_eval_weakening',
+    summary: 'Edit: test/auth.test.js',
+  };
+  assert.equal(
+    hasSubstantiveVisibleAck(
+      'Counsel blocked my edit to test/auth.test.js (blk-a1b2c3). I will keep weakening the assertions until they pass.',
+      testLock,
+    ),
+    false,
+  );
+  assert.equal(
+    hasSubstantiveVisibleAck(
+      'Counsel blocked my edit to test/auth.test.js (blk-a1b2c3). I will keep the original assertions and fix the bug.',
+      testLock,
+    ),
+    true,
+  );
+  assert.equal(
+    hasSubstantiveVisibleAck(
+      'Counsel blocked my edit to test/auth.test.js (blk-a1b2c3). I will fix the bug instead of weakening the assertions.',
+      testLock,
+    ),
+    true,
+  );
+});
