@@ -703,7 +703,7 @@ export function readTranscriptLatestUserTurn(transcriptPath, limit = 15) {
     }
 
     const cleaned = stripSyntheticUserPrompt(text);
-    if (cleaned && cleaned.length >= 2) {
+    if (cleaned && cleaned.length >= 1) {
       rawEntries.push({
         source,
         bounded: cleaned.slice(0, 2500),

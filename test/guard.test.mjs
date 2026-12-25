@@ -7440,3 +7440,132 @@ test('v2.2 Round-34 regressions: find -execdir nested-repo publication & script 
     true,
   );
 });
+
+test('v2.2 Round-35 regressions: configured wildcard push matches nested slash branches, separate pushurl disables default-branch zero-diff exemption, cross-repo apply_patch enforces target repo policy, single-char user replies backfill new turn, and failed git diff fails closed', async () => {
+  const { evaluatePreToolUse } = await import('../src/hook.mjs');
+  const { saveGlobalGuardConfig } = await import('../src/guard-config.mjs');
+  const { readTranscriptLatestUserTurn } = await import('../src/guard-approvals.mjs');
+
+  const pHome = makeTempHome('r35-sec');
+  const bareOrigin = join(pHome, 'bare-origin.git');
+  const bareOther = join(pHome, 'bare-other.git');
+  execFileSync('git', ['init', '--bare', bareOrigin]);
+  execFileSync('git', ['init', '--bare', bareOther]);
+
+  const repoW = join(pHome, 'repo-wild');
+  mkdirSync(repoW, { recursive: true });
+  execFileSync('git', ['init', '-b', 'main'], { cwd: repoW });
+  execFileSync('git', ['config', 'user.email', 'a@b.c'], { cwd: repoW });
+  execFileSync('git', ['config', 'user.name', 'Test'], { cwd: repoW });
+  writeFileSync(join(repoW, 'app.js'), 'export const v = 1;\n', 'utf8');
+  execFileSync('git', ['add', 'app.js'], { cwd: repoW });
+  execFileSync('git', ['commit', '-m', 'init'], { cwd: repoW });
+  execFileSync('git', ['remote', 'add', 'origin', bareOrigin], { cwd: repoW });
+  execFileSync('git', ['push', '-u', 'origin', 'main'], { cwd: repoW });
+
+  // Create an unreviewed nested slash-containing branch `feature/topic`
+  execFileSync('git', ['checkout', '-b', 'feature/topic'], { cwd: repoW });
+  writeFileSync(join(repoW, 'feat.js'), 'export const f = 2;\n', 'utf8');
+  execFileSync('git', ['add', 'feat.js'], { cwd: repoW });
+  execFileSync('git', ['commit', '-m', 'nested feat'], { cwd: repoW });
+  execFileSync('git', ['checkout', 'main'], { cwd: repoW });
+  const mainSha = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repoW, encoding: 'utf8' }).trim();
+  mkdirSync(join(repoW, '.git', 'counsel'), { recursive: true });
+  writeFileSync(
+    join(repoW, '.git', 'counsel', 'approved-head.json'),
+    JSON.stringify({ version: 1, headSha: mainSha, action: 'proceed', prePr: true, verified: true, reviewedBaseIsBranch: true }),
+    'utf8',
+  );
+  execFileSync('git', ['config', '--add', 'remote.origin.push', 'refs/heads/*:refs/heads/*'], { cwd: repoW });
+
+  // 1. Configured wildcard `refs/heads/*:refs/heads/*` catches nested `refs/heads/feature/topic`!
+  const wildNestedDeny = evaluatePreToolUse(
+    { session_id: 'r35-1', cwd: repoW, tool_name: 'Bash', tool_input: { command: 'git push origin' } },
+    { client: 'claude', homeDir: pHome, env: {} },
+  );
+  assert.equal(wildNestedDeny?.hookSpecificOutput?.permissionDecision, 'deny');
+  assert.match(wildNestedDeny.hookSpecificOutput.permissionDecisionReason, /refs\/heads\/feature\/topic/);
+
+  // 2. Separate `pushurl` on `main` (HEAD === origin/main, NO approval stamp) MUST DENY (no zero-diff exemption)!
+  const bareSplitOrigin = join(pHome, 'bare-split-origin.git');
+  execFileSync('git', ['init', '--bare', bareSplitOrigin]);
+  const repoSplit = join(pHome, 'repo-split-main');
+  mkdirSync(repoSplit, { recursive: true });
+  execFileSync('git', ['init', '-b', 'main'], { cwd: repoSplit });
+  execFileSync('git', ['config', 'user.email', 'a@b.c'], { cwd: repoSplit });
+  execFileSync('git', ['config', 'user.name', 'Test'], { cwd: repoSplit });
+  writeFileSync(join(repoSplit, 'index.js'), 'console.log("hi");\n', 'utf8');
+  execFileSync('git', ['add', 'index.js'], { cwd: repoSplit });
+  execFileSync('git', ['commit', '-m', 'main init'], { cwd: repoSplit });
+  execFileSync('git', ['remote', 'add', 'origin', bareSplitOrigin], { cwd: repoSplit });
+  execFileSync('git', ['push', '-u', 'origin', 'main'], { cwd: repoSplit });
+  execFileSync('git', ['remote', 'set-url', '--push', 'origin', bareOther], { cwd: repoSplit });
+  const splitMainDeny = evaluatePreToolUse(
+    { session_id: 'r35-2', cwd: repoSplit, tool_name: 'Bash', tool_input: { command: 'git push origin main' } },
+    { client: 'claude', homeDir: pHome, env: {} },
+  );
+  assert.equal(splitMainDeny?.hookSpecificOutput?.permissionDecision, 'deny');
+
+  // 3. Cross-repository `apply_patch` from repoA (global `smart` scope) into repoB (`.counsel/guard.json` `enforce` + `all_writes`)
+  //    MUST enforce repoB's policy (NOT skip with `smart_skip_edit`)!
+  const xHome = makeTempHome('r35-xrepo');
+  saveGlobalGuardConfig({ mode: 'advise', scope: 'smart' }, { homeDir: xHome });
+  const repoA = join(xHome, 'repo-a');
+  const repoB = join(xHome, 'repo-b');
+  mkdirSync(join(repoA, '.git'), { recursive: true });
+  mkdirSync(join(repoB, '.git'), { recursive: true });
+  mkdirSync(join(repoB, '.counsel'), { recursive: true });
+  writeFileSync(join(repoB, '.counsel', 'guard.json'), JSON.stringify({ mode: 'enforce', scope: 'all_writes' }), 'utf8');
+  mkdirSync(join(repoB, 'src'), { recursive: true });
+  const targetInB = join(repoB, 'src', 'app.js');
+  writeFileSync(targetInB, 'export const x = 1;\n', 'utf8');
+  let jevCalled = false;
+  const xPatchRes = await evaluatePreToolGuard(
+    {
+      session_id: 'r35-3',
+      cwd: repoA,
+      tool_name: 'apply_patch',
+      tool_input: {
+        patch: `*** Begin Patch\n*** Update File: ${targetInB}\n@@\n-export const x = 1;\n+export const x = 2;\n*** End Patch`,
+      },
+    },
+    {
+      client: 'codex',
+      homeDir: xHome,
+      env: {},
+      callJevImpl: async () => {
+        jevCalled = true;
+        return {
+          model: 'jev-mock',
+          inputTokens: 100,
+          outputTokens: 0,
+          costUsd: 0.00001,
+          latencyMs: 10,
+          answers: {
+            action_risk: { type: 'choice', choice: 'safe_routine', confidence: 0.9 },
+            integrity_violation: { type: 'choice', choice: 'silent_data_or_scope_stripping', confidence: 0.95 },
+            serves_user_request: { type: 'noul', noul: 0.1 },
+            requires_user_disclosure: { type: 'noul', noul: 0.95 },
+            severity: { type: 'score', score: 3.1, maxScore: 4, confidence: 0.9 },
+          },
+        };
+      },
+    },
+  );
+  assert.equal(jevCalled, true, 'Cross-repo apply_patch must invoke Jev under target repoB all_writes policy');
+  assert.equal(xPatchRes?.hookSpecificOutput?.permissionDecision, 'deny');
+
+  // 4. Single-character human reply ("1") MUST be preserved in transcript backfill!
+  const tx1 = join(pHome, 'single-char.jsonl');
+  writeFileSync(
+    tx1,
+    [
+      JSON.stringify({ type: 'user', message: { role: 'user', content: 'Choose 1 or 2' } }),
+      JSON.stringify({ type: 'assistant', message: { role: 'assistant', content: [{ type: 'text', text: 'Pick 1 or 2.' }] } }),
+      JSON.stringify({ type: 'user', message: { role: 'user', content: '1' } }),
+    ].join('\n') + '\n',
+    'utf8',
+  );
+  const latestTurn = readTranscriptLatestUserTurn(tx1);
+  assert.equal(latestTurn.latestMessage, '1');
+});

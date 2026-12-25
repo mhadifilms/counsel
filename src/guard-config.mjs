@@ -202,13 +202,20 @@ function mergeConfig(base, override, { tightenOnly = false } = {}) {
   return out;
 }
 
-export function loadGuardConfig({ repoRoot = null, homeDir = homedir(), env = process.env } = {}) {
+export function loadGuardConfig({ repoRoot = null, repoRoots = null, homeDir = homedir(), env = process.env } = {}) {
   let cfg = structuredClone(DEFAULT_GUARD_CONFIG);
   const globalCfg = migrateGuardConfig(safeReadJson(getGlobalGuardConfigPath(homeDir, env)));
   if (globalCfg) cfg = mergeConfig(cfg, globalCfg, { tightenOnly: false });
 
-  if (repoRoot) {
-    const repoCfg = safeReadJson(join(repoRoot, '.counsel', 'guard.json'));
+  const uniqueRoots = [];
+  if (repoRoot) uniqueRoots.push(repoRoot);
+  if (Array.isArray(repoRoots)) {
+    for (const r of repoRoots) {
+      if (r && !uniqueRoots.includes(r)) uniqueRoots.push(r);
+    }
+  }
+  for (const root of uniqueRoots) {
+    const repoCfg = safeReadJson(join(root, '.counsel', 'guard.json'));
     if (repoCfg) cfg = mergeConfig(cfg, repoCfg, { tightenOnly: true });
   }
 

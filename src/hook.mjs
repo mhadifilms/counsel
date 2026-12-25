@@ -260,7 +260,19 @@ function hasSourceChangesSince(repoRoot, baseRef) {
   if (!baseSha) return true;
   const mergeBase = git(repoRoot, ['merge-base', baseSha, 'HEAD'], { allowFail: true }).trim();
   if (!mergeBase) return true;
-  const files = git(repoRoot, ['diff', '--name-only', mergeBase, 'HEAD', '--'], { allowFail: true })
+  let diffOut = '';
+  try {
+    diffOut = execFileSync('git', ['diff', '--name-only', mergeBase, 'HEAD', '--'], {
+      cwd: repoRoot,
+      encoding: 'utf8',
+      maxBuffer: 32 * 1024 * 1024,
+      stdio: ['ignore', 'pipe', 'ignore'],
+    });
+  } catch {
+    // Fail closed on any diff inspection error (e.g. ENOBUFS, missing object, corrupt tree)
+    return true;
+  }
+  const files = diffOut
     .split('\n')
     .map((s) => s.trim())
     .filter(Boolean);
@@ -737,23 +749,52 @@ export function evaluatePreToolUse(
             const srcRef = colonIdx >= 0 ? clean.slice(0, colonIdx) : clean;
             if (!srcRef) continue; // deletion refspec `:dst`
             if (srcRef.includes('*')) {
-              // Enumerate the ACTUAL source namespace matched by the configured wildcard refspec
-              // (e.g. `refs/remotes/vendor/*:refs/heads/import/*`!) instead of assuming `refs/heads`.
-              if (!srcRef.startsWith('refs/')) {
+              // Enumerate the ACTUAL source namespace WITHOUT a wildcard pattern (because `git for-each-ref`
+              // `*` does not span `/`, whereas Git push refspecs DO match nested slash-containing refs like
+              // `refs/heads/feature/topic`!). Fail closed if enumeration fails or multiple `*` appear.
+              const firstStar = srcRef.indexOf('*');
+              const lastStar = srcRef.lastIndexOf('*');
+              if (!srcRef.startsWith('refs/') || firstStar !== lastStar) {
                 return finish(
                   'deny',
                   `Counsel Pre-Push Gate blocked \`git push\` in "${repoRoot}": configured wildcard \`remote.${targetRemote}.push\` refspec \`${rawSpec}\` cannot be verified safely. Push an explicit reviewed refspec instead.`,
                 );
               }
-              const wildcardRefs = git(repoRoot, ['for-each-ref', '--format=%(refname)\t%(objectname)', srcRef], {
-                allowFail: true,
-              }).trim();
+              const prefix = srcRef.slice(0, firstStar);
+              const suffix = srcRef.slice(firstStar + 1);
+              const lastSlash = prefix.lastIndexOf('/');
+              const enumRoot = lastSlash > 0 ? prefix.slice(0, lastSlash) : 'refs';
+              let wildcardRefs = '';
+              try {
+                wildcardRefs = execFileSync(
+                  'git',
+                  ['for-each-ref', '--format=%(refname)\t%(objectname)', enumRoot],
+                  {
+                    cwd: repoRoot,
+                    encoding: 'utf8',
+                    maxBuffer: 32 * 1024 * 1024,
+                    stdio: ['ignore', 'pipe', 'ignore'],
+                  },
+                ).trim();
+              } catch {
+                return finish(
+                  'deny',
+                  `Counsel Pre-Push Gate blocked \`git push\` in "${repoRoot}": could not enumerate refs for configured wildcard \`remote.${targetRemote}.push\` refspec \`${rawSpec}\`. Push an explicit reviewed refspec instead.`,
+                );
+              }
               if (!wildcardRefs) {
                 continue;
               }
               for (const wLine of wildcardRefs.split('\n')) {
                 const [wRef] = wLine.split('\t');
                 if (!wRef) continue;
+                if (
+                  !wRef.startsWith(prefix) ||
+                  !wRef.endsWith(suffix) ||
+                  wRef.length < prefix.length + suffix.length
+                ) {
+                  continue;
+                }
                 const wCommit = git(repoRoot, ['rev-parse', '--verify', '--quiet', `${wRef}^{commit}`], {
                   allowFail: true,
                 }).trim();
@@ -901,7 +942,8 @@ export function evaluatePreToolUse(
     }
 
     // Allow cleanly when there are zero non-noise source changes vs base.
-    // Never compare a local branch against itself when no independent upstream or remote-tracking base exists!
+    // Never compare a local branch against itself when no independent upstream or remote-tracking base exists,
+    // and never exempt a push targeting a different destination (`pushurl` / alternate remote) via fetch-side refs!
     const rawCompareRef =
       gated.kind === 'push' && branch === defaultBase?.replace(/^origin\//, '') && upstreamSha
         ? upstreamSha
@@ -913,7 +955,7 @@ export function evaluatePreToolUse(
         (rawCompareRef === branch || rawCompareRef === `refs/heads/${branch}`),
     );
     const compareRef = isSelfLocalBranchBase ? null : rawCompareRef;
-    if (compareRef && !hasSourceChangesSince(repoRoot, compareRef)) {
+    if (!(gated.kind === 'push' && pushesToDifferentRemote) && compareRef && !hasSourceChangesSince(repoRoot, compareRef)) {
       continue;
     }
 

@@ -5439,10 +5439,20 @@ export async function evaluatePreToolGuard(
   };
 
   const editPathsForRepo = EDIT_TOOLS.has(baseName) ? extractAllEditPaths(input) : [];
-  const repoRoot =
-    resolveRepoRoot(effectiveCwd || cwd) ||
-    (editPathsForRepo[0] ? resolveRepoRoot(dirname(safeResolveRealPath(editPathsForRepo[0], cwd))) : null);
-  const cfg = cfgOverride || loadGuardConfig({ repoRoot, homeDir, env });
+  const cwdRepoRoot = resolveRepoRoot(effectiveCwd || cwd);
+  const editRepoRoots = [];
+  for (const ep of editPathsForRepo) {
+    const resolvedEp = safeResolveRealPath(ep, effectiveCwd || cwd);
+    const epRepo = resolvedEp ? resolveRepoRoot(dirname(resolvedEp)) : null;
+    if (epRepo && !editRepoRoots.includes(epRepo)) editRepoRoots.push(epRepo);
+  }
+  const repoRoots = [];
+  if (cwdRepoRoot) repoRoots.push(cwdRepoRoot);
+  for (const r of editRepoRoots) {
+    if (!repoRoots.includes(r)) repoRoots.push(r);
+  }
+  const repoRoot = editRepoRoots[0] || cwdRepoRoot || null;
+  const cfg = cfgOverride || loadGuardConfig({ repoRoot, repoRoots, homeDir, env });
   const explicitOwnerDowngrade = Boolean(
     (cfgOverride && cfgOverride.mode !== 'enforce') ||
       (cfgOverride && cfgOverride.accountabilityLock === false) ||
