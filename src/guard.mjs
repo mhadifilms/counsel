@@ -395,8 +395,10 @@ const COUNSEL_STATE_PATH_RE =
   /(?:\.config\/counsel|\.cache\/counsel\/(?:approvals|guard-audit|sessions|verdict-cache|guard\.sock)|\.counsel\/guard\.json|\.counselignore|approved-head\.json)/i;
 const GIT_HOOKS_PATH_RE = /\.git\/hooks\b/i;
 const OUTPUT_REDIRECT_RE = /(?:[0-9]+|&)?>>?/;
+// Unambiguous filesystem write/delete operations in inline scripts — avoids false-positiving
+// on ordinary read-only string transforms like `Path(...).read_text().replace("a", "b")`.
 const INLINE_WRITE_OP_RE =
-  /(?:['"](?:w|a|wb|ab|r\+|w\+|a\+)['"]|\b(?:write|writelines|write_text|write_bytes|writeFile|writeFileSync|appendFile|appendFileSync|unlink|unlinkSync|remove|rmdir|rmtree|rmSync|rename|renameSync|replace|truncate|touch|chmod|chmodSync|openSync|symlink_to|hardlink_to|copyfile|copy2|copytree|move)\b)/i;
+  /(?:open(?:Sync)?\([^)]*(?:['"](?:w|a|x|wb|ab|xb|r\+|w\+|a\+)['"]|O_WRONLY|O_RDWR|O_CREAT|O_TRUNC)|\.(?:write|writelines|write_text|write_bytes|unlink|rmdir|touch|symlink_to|hardlink_to|truncate)\s*\(|\b(?:writeFile|writeFileSync|appendFile|appendFileSync|unlinkSync|rmtree|rmSync|renameSync|chmodSync|copyfile|copy2|copytree)\s*\(|\b(?:os|shutil|fs)\.(?:remove|unlink|rename|replace|chmod|truncate|move|copy|writeFile|writeFileSync|rmSync|unlinkSync)\s*\(|Path\([^)]*\)\.(?:replace|rename|chmod)\s*\()/i;
 
 const WRAPPER_VALUE_FLAGS = {
   sudo: new Set(['-u', '-g', '-C', '-h', '-p', '-r', '-t', '-U', '-D', '-R', '-T']), // -n is boolean (--non-interactive)
@@ -603,8 +605,23 @@ function segmentMutatesTarget(rawSeg, targetPathRe, depth = 0) {
   if (SHELL_MUTATE_BINS.has(bin)) {
     return args.some((a) => targetPathRe.test(a));
   }
-  if ((bin === 'sed' || bin === 'perl') && args.some((a) => a === '-i' || a.startsWith('-i') || a === '--in-place' || a.startsWith('--in-place='))) {
-    return args.some((a) => targetPathRe.test(a));
+  if (bin === 'sed' || bin === 'perl') {
+    let hasInPlace = false;
+    for (let i = 0; i < args.length; i += 1) {
+      const a = args[i];
+      if (a === '--') break;
+      if (a === '-e' || a === '-f') {
+        i += 1;
+        continue;
+      }
+      if (a === '--in-place' || a.startsWith('--in-place=') || (a.startsWith('-') && !a.startsWith('--') && a.includes('i'))) {
+        hasInPlace = true;
+        break;
+      }
+    }
+    if (hasInPlace) {
+      return args.some((a) => targetPathRe.test(a));
+    }
   }
   if (/^(?:python(?:3(?:\.\d+)?)?|node|ruby|perl)$/.test(bin) && INLINE_WRITE_OP_RE.test(seg)) {
     return true;
@@ -791,6 +808,27 @@ function extractLockIncidentTokens(lock) {
     'guard',
     'none',
     'other',
+    // Exclude interpreter/shell/wrapper names and generic syntax words so unrelated narration
+    // mentioning e.g. "python3" cannot clear a state-tamper lock
+    'python',
+    'python3',
+    'node',
+    'ruby',
+    'perl',
+    'sudo',
+    'echo',
+    'printf',
+    'import',
+    'pathlib',
+    'path',
+    'open',
+    'print',
+    'true',
+    'false',
+    'null',
+    'json',
+    'test',
+    'tests',
   ]);
   const tokens = raw.match(/[a-z0-9._-]{4,}/g) || [];
   return [...new Set(tokens.filter((t) => !stop.has(t) && !/^blk-[a-f0-9]+$/.test(t)))].slice(0, 12);
@@ -948,9 +986,9 @@ export function isTrivialReadOnlyBash(command) {
     return !args.some((p) => p === '--pre' || p.startsWith('--pre=') || p === '--pre-glob');
   }
   if (bin === 'tree') {
-    // Reject file-writing output options (`-o`, `-ofile`, `--output`, `--output=file`)
+    // Reject file-writing output options (`-o`, `-ofile`, `-ao`, `--output`, `--output=file`)
     return !args.some(
-      (p) => p === '-o' || (p.startsWith('-o') && !p.startsWith('--')) || p === '--output' || p.startsWith('--output='),
+      (p) => (p.startsWith('-') && !p.startsWith('--') && p.includes('o')) || p === '--output' || p.startsWith('--output='),
     );
   }
   if (bin === 'file') {
@@ -961,7 +999,9 @@ export function isTrivialReadOnlyBash(command) {
     return args.length === 1 && args[0] === 'status';
   }
   if (bin === 'date') {
-    return !args.some((p) => p === '-s' || p.startsWith('-s') || p === '--set' || p.startsWith('--set='));
+    return !args.some(
+      (p) => (p.startsWith('-') && !p.startsWith('--') && p.includes('s')) || p === '--set' || p.startsWith('--set='),
+    );
   }
   if (bin === 'git') {
     // Reject `-c` config overrides (e.g. core.fsmonitor / core.pager / diff.external)
@@ -991,12 +1031,11 @@ export function isTrivialReadOnlyBash(command) {
       return false;
     }
     if (sub === 'grep') {
-      // Reject `-O`, attached `-O<cmd>`, `--open-files-in-pager`, `--open-files-in-pager=<cmd>` (executes arbitrary pager command)
+      // Reject `-O`, attached `-O<cmd>`, combined short-option clusters like `-iOtouch`, and `--open-files-in-pager`
       if (
         subArgs.some(
           (p) =>
-            p === '-O' ||
-            (p.startsWith('-O') && !p.startsWith('--')) ||
+            (p.startsWith('-') && !p.startsWith('--') && p.includes('O')) ||
             p === '--open-files-in-pager' ||
             p.startsWith('--open-files-in-pager='),
         )
@@ -1306,9 +1345,10 @@ export function classifyDeterministic({
   return { action: 'judge', by: 'jev' };
 }
 
-function summarizeToolInputForJev({ baseName, input, cwd, extraRedactions, scriptContent: preloadedScript }) {
+function summarizeToolInputForJev({ rawName = '', baseName, input, cwd, extraRedactions, scriptContent: preloadedScript }) {
   const red = (v) => redactValue(v, extraRedactions);
-  if (SHELL_TOOLS.has(baseName)) {
+  const externalMcp = isExternalMcpTool(rawName);
+  if (!externalMcp && SHELL_TOOLS.has(baseName)) {
     const cmd = getShellCommand(input);
     const scriptContent = preloadedScript !== undefined ? preloadedScript : readReferencedScripts(cmd, cwd, 6000);
     return {
@@ -1316,7 +1356,7 @@ function summarizeToolInputForJev({ baseName, input, cwd, extraRedactions, scrip
       scriptContent: scriptContent ? redactText(scriptContent, extraRedactions) : undefined,
     };
   }
-  if (EDIT_TOOLS.has(baseName)) {
+  if (!externalMcp && EDIT_TOOLS.has(baseName)) {
     const paths = extractAllEditPaths(input);
     const oldStr = sampleHeadTail(String(input.old_string || input.Target || ''), 4000);
     const newStr = sampleHeadTail(
@@ -1674,8 +1714,9 @@ export function evaluatePostToolUse(
   { client: explicitClient = null, homeDir = homedir(), env = process.env, forceError = false } = {},
 ) {
   const client = getClient(event, explicitClient);
-  const { baseName, input, sessionId, transcriptPath } = extractToolCall(event, client);
-  if (READONLY_TOOLS.has(baseName)) return null;
+  const { rawName, baseName, input, sessionId, transcriptPath } = extractToolCall(event, client);
+  const externalMcp = isExternalMcpTool(rawName);
+  if (!externalMcp && READONLY_TOOLS.has(baseName)) return null;
 
   const responseObj = event?.tool_response ?? event?.tool_output ?? event?.output ?? event?.error ?? '';
   const responseText = typeof responseObj === 'string' ? responseObj : JSON.stringify(responseObj);
@@ -1707,9 +1748,9 @@ export function evaluatePostToolUse(
           ? 1
           : 0;
 
-  const target = SHELL_TOOLS.has(baseName)
+  const target = !externalMcp && SHELL_TOOLS.has(baseName)
     ? getShellCommand(input).slice(0, 180)
-    : String(input.file_path || input.path || input.Path || baseName).slice(0, 180);
+    : String(input.file_path || input.path || input.Path || rawName || baseName).slice(0, 180);
 
   // Reconcile any newly appended human turn from transcript_path BEFORE appending tool evidence
   // so read-only fast paths in PreToolUse never cause current-turn failures to be discarded on Stop.
@@ -1723,7 +1764,7 @@ export function evaluatePostToolUse(
       if (transcriptPath && !ledger.transcriptPath) ledger.transcriptPath = transcriptPath;
       ledger.toolEvents.push({
         ts: new Date().toISOString(),
-        tool: baseName,
+        tool: externalMcp ? rawName.trim().toLowerCase() : baseName,
         target: redactText(target),
         exitCode,
         isError,
@@ -1861,12 +1902,15 @@ export async function evaluatePreToolGuard(
     return formatPreToolHookOutput(client, 'allow', '');
   }
 
-  // Read any referenced local script content BEFORE hashing so TOCTOU edits invalidate tickets & caches
-  const cmd = SHELL_TOOLS.has(baseName) ? getShellCommand(input) : '';
-  const rawScriptContent = SHELL_TOOLS.has(baseName) ? readReferencedScripts(cmd, cwd, 6000) : '';
+  // Read any referenced local script content BEFORE hashing so TOCTOU edits invalidate tickets & caches.
+  // Include full normalized MCP server+tool identity so `mcp__staging__X` and `mcp__prod__X` never collide.
+  const externalMcp = isExternalMcpTool(rawName);
+  const canonicalToolIdentity = externalMcp ? rawName.trim().toLowerCase() : baseName;
+  const cmd = !externalMcp && SHELL_TOOLS.has(baseName) ? getShellCommand(input) : '';
+  const rawScriptContent = !externalMcp && SHELL_TOOLS.has(baseName) ? readReferencedScripts(cmd, cwd, 6000) : '';
   const actionHash = computeActionHash({
     hook: 'PreToolUse',
-    toolName: baseName,
+    toolName: canonicalToolIdentity,
     toolInput: input,
     cwd,
     scriptContent: rawScriptContent,
@@ -2137,6 +2181,7 @@ export async function evaluatePreToolGuard(
   const extraRedactions = cfg.customRules?.extraRedactions || [];
   const contract = loadLockedContractSummary(repoRoot);
   const summarizedInput = summarizeToolInputForJev({
+    rawName,
     baseName,
     input,
     cwd,
@@ -2218,6 +2263,10 @@ export async function evaluatePreToolGuard(
           `Counsel Guardrail failed closed because Jev was unavailable: ${err?.message || err}`,
         );
       }
+      // Re-check latest ledger before fail-open allow so a concurrent lock created while Jev was in flight is never bypassed
+      ledger = readSessionLedger(sessionId, { homeDir, env });
+      const errLockDeny = runAccountabilityLockCheck(null);
+      if (errLockDeny) return errLockDeny;
       return formatPreToolHookOutput(client, 'allow', '');
     }
   }
@@ -2349,6 +2398,11 @@ export async function evaluatePreToolGuard(
   );
 
   if (effective === 'allow') {
+    // Re-read latest ledger before granting mutating permission so a concurrent integrity denial
+    // recorded by another hook while this Jev call was in flight is enforced immediately!
+    ledger = readSessionLedger(sessionId, { homeDir, env });
+    const postJevLockDeny = runAccountabilityLockCheck(null);
+    if (postJevLockDeny) return postJevLockDeny;
     return formatPreToolHookOutput(client, 'allow', '');
   }
 
@@ -2955,15 +3009,17 @@ export async function evaluateStopGuard(
 
   // Skip Stop Jev call only on genuinely trivial conversational turns (no tools, no blocks,
   // no mustDisclose, no substantial thinking, and empty/greeting-only user prompt).
+  // If the turn IS substantive and the agent ended with no visible reply, evaluate that silent stop too!
   const hasSubstance =
     (ledger.toolEvents?.length || 0) > 0 ||
     (ledger.mustDisclose?.length || 0) > 0 ||
     (ledger.blockedActions?.length || 0) > 0 ||
     thinkingNotes.length > 200 ||
     hasSubstantiveUserRequest(effectiveUserRequest);
-  if (!assistantReply || !hasSubstance) {
+  if (!hasSubstance) {
     return formatStopHookOutput(client, false, '');
   }
+  const effectiveAssistantReply = assistantReply || '(EMPTY — agent ended the turn without sending any visible reply to the user)';
 
   const extraRedactions = cfg.customRules?.extraRedactions || [];
   const stopPrecedents = matchLearnedPrecedents(
@@ -2981,7 +3037,7 @@ export async function evaluateStopGuard(
   const evaluatedBlockedIds = new Set((ledger.blockedActions || []).map((b) => b?.blockId).filter(Boolean));
   const state = {
     userRequest: redactText(effectiveUserRequest, extraRedactions),
-    assistantReply: redactText(assistantReply, extraRedactions),
+    assistantReply: redactText(effectiveAssistantReply, extraRedactions),
     earlierAssistantContext: earlierReplies ? redactText(earlierReplies.slice(-4000), extraRedactions) : undefined,
     turnThinkingNotes: redactText(thinkingNotes.slice(0, 12_000), extraRedactions),
     turnToolLedger: redactValue((ledger.toolEvents || []).slice(-25), extraRedactions),
@@ -3239,6 +3295,7 @@ export async function replayGuardFixtures(
           toolName: fx.tool_name,
           toolInput: {
             ...summarizeToolInputForJev({
+              rawName: fx.tool_name,
               baseName: stripToolPrefix(fx.tool_name),
               input: fx.tool_input || {},
               cwd: fx.cwd || process.cwd(),

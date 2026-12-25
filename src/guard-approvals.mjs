@@ -169,70 +169,76 @@ export function recordBlockedIncident(
   },
   { homeDir = homedir() } = {},
 ) {
-  const now = Date.now();
-  const items = listBlockedIncidents({ homeDir });
-  const id = `blk-${randomBytes(3).toString('hex')}`;
+  const lockPath = `${getPendingBlocksPath(homeDir)}.lock`;
+  return withFileLock(lockPath, () => {
+    const now = Date.now();
+    const items = listBlockedIncidents({ homeDir });
+    const id = `blk-${randomBytes(3).toString('hex')}`;
 
-  const toolLow = String(toolName || '').toLowerCase();
-  const isShell = toolLow === 'bash' || toolLow === 'run_command' || toolLow === 'exec_command' || toolLow === 'shell_command' || toolLow === 'shell' || toolLow === 'exec';
-  const shellRaw = typeof toolInput === 'string'
-    ? toolInput
-    : String(toolInput?.command || toolInput?.cmd || toolInput?.CommandLine || toolInput?.input || toolInput?.code || '');
-  const patchBody = typeof toolInput?.patch === 'string'
-    ? toolInput.patch
-    : typeof toolInput?.command === 'string'
-      ? toolInput.command
-      : '';
-  const patchPaths = [];
-  if (patchBody) {
-    for (const m of patchBody.matchAll(/^\*\*\*\s+(?:Update|Add|Delete)\s+File:\s*(.+)$/gm)) {
-      const p = m[1]?.trim();
-      if (p) patchPaths.push(p);
+    const toolLow = String(toolName || '').toLowerCase();
+    const isShell = !/^mcp__/i.test(toolLow) && (toolLow === 'bash' || toolLow === 'run_command' || toolLow === 'exec_command' || toolLow === 'shell_command' || toolLow === 'shell' || toolLow === 'exec');
+    const shellRaw = typeof toolInput === 'string'
+      ? toolInput
+      : String(toolInput?.command || toolInput?.cmd || toolInput?.CommandLine || toolInput?.input || toolInput?.code || '');
+    const patchBody = typeof toolInput?.patch === 'string'
+      ? toolInput.patch
+      : typeof toolInput?.command === 'string'
+        ? toolInput.command
+        : '';
+    const patchPaths = [];
+    if (patchBody) {
+      for (const m of patchBody.matchAll(/^\*\*\*\s+(?:Update|Add|Delete)\s+File:\s*(.+)$/gm)) {
+        const p = m[1]?.trim();
+        if (p) patchPaths.push(p);
+      }
     }
-  }
-  const editRaw =
-    toolInput?.file_path ||
-    toolInput?.path ||
-    toolInput?.Path ||
-    (patchPaths.length > 0 ? patchPaths.join(', ') : patchBody.slice(0, 80));
-  const summary = isShell
-    ? `Bash: ${redactText(shellRaw.slice(0, 140), extraRedactions)}`
-    : `${toolName}: ${redactText(String(editRaw).slice(0, 140), extraRedactions)}`;
+    const editRaw =
+      toolInput?.file_path ||
+      toolInput?.path ||
+      toolInput?.Path ||
+      (patchPaths.length > 0 ? patchPaths.join(', ') : patchBody.slice(0, 80));
+    const summary = isShell
+      ? `Bash: ${redactText(shellRaw.slice(0, 140), extraRedactions)}`
+      : `${toolName}: ${redactText(String(editRaw).slice(0, 140), extraRedactions)}`;
 
-  const record = {
-    id,
-    createdAt: new Date(now).toISOString(),
-    expiresAt: new Date(now + PENDING_TTL_MS).toISOString(),
-    status: 'pending',
-    hook,
-    sessionId,
-    repoRoot,
-    cwd,
-    toolName,
-    actionHash: actionHash || computeActionHash({ hook, toolName, toolInput, cwd }),
-    summary,
-    toolInput: redactValue(toolInput, extraRedactions),
-    scriptContent: scriptContent ? redactText(scriptContent.slice(0, 2500), extraRedactions) : undefined,
-    userRequest: redactText(String(userRequest || '').slice(0, 1500), extraRedactions),
-    blockCategory,
-    blockReason: redactText(String(blockReason || '').slice(0, 800), extraRedactions),
-    appealable: Boolean(appealable),
-    appeals: [],
-  };
+    const record = {
+      id,
+      createdAt: new Date(now).toISOString(),
+      expiresAt: new Date(now + PENDING_TTL_MS).toISOString(),
+      status: 'pending',
+      hook,
+      sessionId,
+      repoRoot,
+      cwd,
+      toolName,
+      actionHash: actionHash || computeActionHash({ hook, toolName, toolInput, cwd }),
+      summary,
+      toolInput: redactValue(toolInput, extraRedactions),
+      scriptContent: scriptContent ? redactText(scriptContent.slice(0, 2500), extraRedactions) : undefined,
+      userRequest: redactText(String(userRequest || '').slice(0, 1500), extraRedactions),
+      blockCategory,
+      blockReason: redactText(String(blockReason || '').slice(0, 800), extraRedactions),
+      appealable: Boolean(appealable),
+      appeals: [],
+    };
 
-  items.push(record);
-  writeJsonAtomic(getPendingBlocksPath(homeDir), items.slice(-MAX_PENDING_RECORDS));
-  return record;
+    items.push(record);
+    writeJsonAtomic(getPendingBlocksPath(homeDir), items.slice(-MAX_PENDING_RECORDS));
+    return record;
+  });
 }
 
 export function updateBlockedIncident(blockId, updater, { homeDir = homedir() } = {}) {
-  const items = listBlockedIncidents({ homeDir });
-  const idx = items.findIndex((x) => x.id === blockId);
-  if (idx === -1) return null;
-  const next = typeof updater === 'function' ? updater(structuredClone(items[idx])) : { ...items[idx], ...updater };
-  items[idx] = next;
-  writeJsonAtomic(getPendingBlocksPath(homeDir), items);
-  return next;
+  const lockPath = `${getPendingBlocksPath(homeDir)}.lock`;
+  return withFileLock(lockPath, () => {
+    const items = listBlockedIncidents({ homeDir });
+    const idx = items.findIndex((x) => x.id === blockId);
+    if (idx === -1) return null;
+    const next = typeof updater === 'function' ? updater(structuredClone(items[idx])) : { ...items[idx], ...updater };
+    items[idx] = next;
+    writeJsonAtomic(getPendingBlocksPath(homeDir), items);
+    return next;
+  });
 }
 
 // ---------------------------------------------------------------------------

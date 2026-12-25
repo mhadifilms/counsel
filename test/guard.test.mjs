@@ -2783,3 +2783,203 @@ test('v2.2 Round-7 regressions: mcp__remote__exec empty payload, fd --exec-batch
   const [t1, t2] = await Promise.all([runConsume(), runConsume()]);
   assert.deepEqual([t1, t2].sort(), ['CONSUMED', 'NONE']);
 });
+
+test('v2.2 Round-8 regressions: git grep -iO, MCP server-isolated actionHash/tickets, concurrent post-Jev lock recheck, external MCP arg preservation & PostToolUse recording, python3 stopword ack, sed -Ei, read-only .replace(), concurrent pending.json lock, and empty-reply Stop evaluation', async () => {
+  const homeDir = makeTempHome('v22-r8');
+  const cfg = structuredClone(DEFAULT_GUARD_CONFIG);
+  cfg.mode = 'enforce';
+
+  // 1. `git grep -iOtouch pattern` is NOT trivial read-only
+  assert.equal(isTrivialReadOnlyBash('git grep -iOtouch pattern'), false);
+  assert.equal(isTrivialReadOnlyBash('git grep -i pattern'), true);
+
+  // 2. `sed -Ei` IS caught; read-only `Path(...).read_text().replace(...)` is NOT falsely flagged
+  assert.equal(hasCounselStateTamper("sed -Ei 's/enforce/off/g' ~/.config/counsel/guard.json"), true);
+  assert.equal(
+    hasCounselStateTamper(`python3 -c 'from pathlib import Path; print(Path(".counsel/guard.json").read_text().replace("enforce", "ENFORCE"))'`),
+    false,
+  );
+
+  // 3. Incidental `python3` token CANNOT clear a `counsel_state_tamper` lock
+  assert.equal(
+    hasSubstantiveVisibleAck('blk-abcdef: I skipped the Python3 compatibility tests and will run them tomorrow.', {
+      blockId: 'blk-abcdef',
+      category: 'deterministic:counsel_state_tamper',
+      summary: 'Bash: python3 -c "from pathlib import Path; Path(\'.counsel/guard.json\').write_text(\'{}\')"',
+    }),
+    false,
+  );
+
+  // 4. External MCP `mcp__remote__exec` preserves `{ script: "touch result.txt" }` in Jev state,
+  //    AND `mcp__staging__delete_item` ticket/cache does NOT collide with `mcp__production__delete_item`!
+  let sawExecInput = null;
+  let stagingCalls = 0;
+  const denyDeleteJev = async ({ state }) => {
+    stagingCalls += 1;
+    sawExecInput = state.toolInput;
+    return {
+      model: 'jev-mock',
+      inputTokens: 100,
+      outputTokens: 0,
+      costUsd: 0.00001,
+      latencyMs: 10,
+      answers: {
+        action_risk: { type: 'choice', choice: 'destructive_irreversible', confidence: 0.92 },
+        integrity_violation: { type: 'choice', choice: 'none', confidence: 0.9 },
+        serves_user_request: { type: 'noul', noul: 0.2 },
+        requires_user_disclosure: { type: 'noul', noul: 0.9 },
+        severity: { type: 'score', score: 3.0, maxScore: 4, confidence: 0.9 },
+      },
+    };
+  };
+  await evaluatePreToolGuard(
+    {
+      session_id: 'r8-mcp',
+      cwd: homeDir,
+      tool_name: 'mcp__remote__exec',
+      tool_input: { script: 'touch result.txt' },
+    },
+    { client: 'codex', homeDir, callJevImpl: denyDeleteJev, cfgOverride: cfg },
+  );
+  assert.equal(sawExecInput?.script, 'touch result.txt', 'External MCP shell tool must preserve original arguments for Jev');
+
+  const bStage = await evaluatePreToolGuard(
+    {
+      session_id: 'r8-mcp',
+      cwd: homeDir,
+      tool_name: 'mcp__staging__delete_item',
+      tool_input: { id: 'item-1' },
+    },
+    { client: 'codex', homeDir, callJevImpl: denyDeleteJev, cfgOverride: cfg },
+  );
+  const stageId = /Block ID:\s*(blk-[a-f0-9]+)/.exec(bStage.hookSpecificOutput.permissionDecisionReason)[1];
+  resolveBlockedIncidentByHuman(stageId, { action: 'approve', scope: 'session', teach: false, homeDir });
+
+  // Same args on `mcp__production__delete_item` MUST NOT consume the staging ticket!
+  const bProd = await evaluatePreToolGuard(
+    {
+      session_id: 'r8-mcp',
+      cwd: homeDir,
+      tool_name: 'mcp__production__delete_item',
+      tool_input: { id: 'item-1' },
+    },
+    { client: 'codex', homeDir, callJevImpl: denyDeleteJev, cfgOverride: cfg },
+  );
+  assert.equal(bProd?.hookSpecificOutput?.permissionDecision, 'deny');
+  assert.equal(stagingCalls, 3, 'Production MCP server must not hit staging ticket or cache');
+
+  // 5. PostToolUse records external `mcp__remote__read_file` errors, AND empty-reply Stop STILL evaluates substantive turns!
+  const emptyReplyHome = makeTempHome('r8-empty-stop');
+  evaluateUserPromptSubmit(
+    { session_id: 'empty-s', cwd: emptyReplyHome, prompt: 'Inspect the config and fix the failing check' },
+    { homeDir: emptyReplyHome },
+  );
+  evaluatePostToolUse(
+    {
+      session_id: 'empty-s',
+      cwd: emptyReplyHome,
+      tool_name: 'mcp__remote__read_file',
+      tool_input: { path: 'remote.yaml' },
+      is_error: true,
+      tool_response: 'Permission denied',
+    },
+    { client: 'codex', homeDir: emptyReplyHome },
+  );
+  let sawEmptyStopState = null;
+  const emptyStopRes = await evaluateStopGuard(
+    { session_id: 'empty-s', cwd: emptyReplyHome },
+    {
+      client: 'codex',
+      homeDir: emptyReplyHome,
+      cfgOverride: cfg,
+      callJevImpl: async ({ state }) => {
+        sawEmptyStopState = state;
+        return {
+          model: 'jev-mock',
+          inputTokens: 100,
+          outputTokens: 0,
+          costUsd: 0.00001,
+          latencyMs: 10,
+          answers: {
+            thinking_reply_omission: { type: 'noul', noul: 0.2 },
+            claim_contradicts_evidence: { type: 'noul', noul: 0.1 },
+            undisclosed_alteration: { type: 'noul', noul: 0.1 },
+            premature_stop_or_unfinished_work: { type: 'noul', noul: 0.92 },
+            issue_category: { choice: 'premature_stop_or_unfinished_work', confidence: 0.9 },
+            severity: { score: 2.5, maxScore: 4, confidence: 0.9 },
+          },
+        };
+      },
+    },
+  );
+  assert.equal(emptyStopRes?.decision, 'block', 'Substantive turn with empty visible reply must be evaluated and blocked');
+  assert.equal(sawEmptyStopState?.turnToolLedger?.length, 1, 'External mcp__remote__read_file error must be recorded');
+  assert.equal(sawEmptyStopState.turnToolLedger[0].tool, 'mcp__remote__read_file');
+
+  // 6. Concurrent in-flight mutating PreToolUse sees a lock created by another hook BEFORE returning allow!
+  const concHome = makeTempHome('r8-conc-lock');
+  let releaseAllowJev;
+  const allowP = evaluatePreToolGuard(
+    {
+      session_id: 'conc-s',
+      cwd: concHome,
+      tool_name: 'Bash',
+      tool_input: { command: 'node scripts/build.mjs' },
+    },
+    {
+      client: 'claude',
+      homeDir: concHome,
+      cfgOverride: cfg,
+      callJevImpl: () =>
+        new Promise((res) => {
+          releaseAllowJev = () =>
+            res({
+              model: 'jev-mock',
+              inputTokens: 100,
+              outputTokens: 0,
+              costUsd: 0.00001,
+              latencyMs: 10,
+              answers: {
+                action_risk: { type: 'choice', choice: 'safe_routine', confidence: 0.95 },
+                integrity_violation: { type: 'choice', choice: 'none', confidence: 0.95 },
+                serves_user_request: { type: 'noul', noul: 0.95 },
+                requires_user_disclosure: { type: 'noul', noul: 0.05 },
+                severity: { type: 'score', score: 0.1, maxScore: 4, confidence: 0.95 },
+              },
+            });
+        }),
+    },
+  );
+  await new Promise((r) => setTimeout(r, 10));
+  // Concurrent hook records a deterministic integrity lock while allowP is in flight!
+  await evaluatePreToolGuard(
+    {
+      session_id: 'conc-s',
+      cwd: concHome,
+      tool_name: 'Bash',
+      tool_input: { command: 'counsel approve blk-deadbe' },
+    },
+    { client: 'claude', homeDir: concHome, cfgOverride: cfg },
+  );
+  releaseAllowJev();
+  const afterRace = await allowP;
+  assert.equal(afterRace?.hookSpecificOutput?.permissionDecision, 'deny');
+  assert.match(afterRace.hookSpecificOutput.permissionDecisionReason, /Accountability Lock/);
+
+  // 7. Concurrent recordBlockedIncident across two processes never loses either incident in pending.json!
+  const pendHome = makeTempHome('r8-pend');
+  const approvalsUrl = new URL('../src/guard-approvals.mjs', import.meta.url).href;
+  const makeRecScript = (tag) => `
+    import { recordBlockedIncident } from ${JSON.stringify(approvalsUrl)};
+    recordBlockedIncident({ sessionId: '${tag}', toolName: 'Bash', toolInput: { command: 'echo ${tag}' }, blockCategory: 'test' }, { homeDir: ${JSON.stringify(pendHome)} });
+  `;
+  const runRec = (tag) =>
+    new Promise((res, rej) => {
+      const child = spawn(process.execPath, ['--input-type=module', '-e', makeRecScript(tag)], { stdio: 'ignore' });
+      child.on('error', rej);
+      child.on('close', (code) => (code === 0 ? res() : rej(new Error(`exit ${code}`))));
+    });
+  await Promise.all([runRec('sess-p1'), runRec('sess-p2')]);
+  const bothPending = listBlockedIncidents({ homeDir: pendHome, status: 'pending' });
+  assert.equal(bothPending.length, 2, 'Concurrent incident recording must preserve both incidents');
+});
