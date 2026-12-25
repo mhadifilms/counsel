@@ -252,6 +252,65 @@ function readValidTickets(homeDir) {
   return raw.filter((t) => t && !t.consumed && (!t.expiresAt || Date.parse(t.expiresAt) > now));
 }
 
+function getRejectedBlockIds(homeDir) {
+  const items = listBlockedIncidents({ homeDir });
+  const rejected = new Set();
+  for (const item of items) {
+    if (item?.id && item.status === 'human_rejected') rejected.add(item.id);
+  }
+  return rejected;
+}
+
+function writeMintedTicketUnlocked(
+  {
+    blockId,
+    actionHash,
+    sessionId = null,
+    scope = 'once',
+    source = 'human',
+    requiresDisclosure = false,
+    note = '',
+    ttlMs = null,
+  },
+  homeDir,
+) {
+  const now = Date.now();
+  const tickets = readValidTickets(homeDir);
+  const ticket = {
+    id: `tkt-${randomBytes(3).toString('hex')}`,
+    blockId,
+    actionHash,
+    sessionId: sessionId || null,
+    scope,
+    source,
+    requiresDisclosure: Boolean(requiresDisclosure),
+    note: String(note || '').slice(0, 400),
+    createdAt: new Date(now).toISOString(),
+    expiresAt: new Date(now + (ttlMs ?? (source === 'human' ? HUMAN_TICKET_TTL_MS : APPEAL_TICKET_TTL_MS))).toISOString(),
+    consumed: false,
+  };
+  tickets.push(ticket);
+  writeJsonAtomic(getTicketsPath(homeDir), tickets.slice(-200));
+  return ticket;
+}
+
+function revokeTicketsForBlockUnlocked(blockId, homeDir) {
+  if (!blockId) return 0;
+  const tickets = readValidTickets(homeDir);
+  const remaining = tickets.filter((t) => t.blockId !== blockId);
+  const removed = tickets.length - remaining.length;
+  if (removed > 0) {
+    writeJsonAtomic(getTicketsPath(homeDir), remaining);
+  }
+  return removed;
+}
+
+export function revokeApprovalTicketsForBlock(blockId, { homeDir = homedir() } = {}) {
+  if (!blockId) return 0;
+  const lockPath = `${getTicketsPath(homeDir)}.lock`;
+  return withFileLock(lockPath, () => revokeTicketsForBlockUnlocked(blockId, homeDir));
+}
+
 export function mintApprovalTicket(
   {
     blockId,
@@ -265,62 +324,112 @@ export function mintApprovalTicket(
   },
   { homeDir = homedir() } = {},
 ) {
-  const lockPath = `${getTicketsPath(homeDir)}.lock`;
-  return withFileLock(lockPath, () => {
-    const now = Date.now();
-    const tickets = readValidTickets(homeDir);
-    const ticket = {
-      id: `tkt-${randomBytes(3).toString('hex')}`,
-      blockId,
-      actionHash,
-      sessionId: sessionId || null,
-      scope,
-      source,
-      requiresDisclosure: Boolean(requiresDisclosure),
-      note: String(note || '').slice(0, 400),
-      createdAt: new Date(now).toISOString(),
-      expiresAt: new Date(now + (ttlMs ?? (source === 'human' ? HUMAN_TICKET_TTL_MS : APPEAL_TICKET_TTL_MS))).toISOString(),
-      consumed: false,
+  // Always acquire pending.json.lock -> tickets.json.lock in consistent order to prevent
+  // races with human rejection (and prevent deadlocks).
+  const pendingLockPath = `${getPendingBlocksPath(homeDir)}.lock`;
+  const ticketsLockPath = `${getTicketsPath(homeDir)}.lock`;
+  return withFileLock(pendingLockPath, () => {
+    if (blockId && getRejectedBlockIds(homeDir).has(blockId)) {
+      return null;
+    }
+    return withFileLock(ticketsLockPath, () =>
+      writeMintedTicketUnlocked(
+        { blockId, actionHash, sessionId, scope, source, requiresDisclosure, note, ttlMs },
+        homeDir,
+      ),
+    );
+  });
+}
+
+/**
+ * Atomically commits an appeal round on `pending.json` and, when approved from `pending`
+ * status, mints the single-use approval ticket under the same serialized lock order
+ * (`pending.json.lock` -> `tickets.json.lock`) so concurrent human rejection can never
+ * leave an orphaned usable ticket.
+ */
+export function commitAppealAndMintTicket(
+  { blockId, approved = false, roundEntry = null, ticketSpec = null },
+  { homeDir = homedir() } = {},
+) {
+  const pendingLockPath = `${getPendingBlocksPath(homeDir)}.lock`;
+  const ticketsLockPath = `${getTicketsPath(homeDir)}.lock`;
+  return withFileLock(pendingLockPath, () => {
+    const items = listBlockedIncidents({ homeDir });
+    const idx = items.findIndex((x) => x.id === blockId);
+    if (idx === -1) {
+      return { notFound: true, terminalStatus: null, committedApproved: false, ticket: null };
+    }
+    const rec = items[idx];
+    if (rec.status !== 'pending') {
+      return { notFound: false, terminalStatus: rec.status, committedApproved: false, ticket: null };
+    }
+    const next = {
+      ...rec,
+      status: approved ? 'appealed_approved' : 'pending',
+      appeals: roundEntry ? [...(rec.appeals || []), roundEntry] : [...(rec.appeals || [])],
     };
-    tickets.push(ticket);
-    writeJsonAtomic(getTicketsPath(homeDir), tickets.slice(-200));
-    return ticket;
+    items[idx] = next;
+    writeJsonAtomic(getPendingBlocksPath(homeDir), items);
+
+    let ticket = null;
+    if (approved && ticketSpec) {
+      ticket = withFileLock(ticketsLockPath, () => writeMintedTicketUnlocked(ticketSpec, homeDir));
+    }
+    return { notFound: false, terminalStatus: null, committedApproved: Boolean(approved), ticket };
   });
 }
 
 /**
  * Non-consuming lookup for an active approval ticket pinned to (actionHash, sessionId).
+ * Ignores any ticket whose originating block was rejected by the human owner.
  */
 export function peekApprovalTicket({ actionHash, sessionId = null }, { homeDir = homedir() } = {}) {
   if (!actionHash) return null;
+  const rejectedIds = getRejectedBlockIds(homeDir);
   const tickets = readValidTickets(homeDir);
-  return tickets.find((t) => t.actionHash === actionHash && (!t.sessionId || !sessionId || t.sessionId === sessionId)) || null;
+  return (
+    tickets.find(
+      (t) =>
+        t.actionHash === actionHash &&
+        (!t.sessionId || !sessionId || t.sessionId === sessionId) &&
+        !(t.blockId && rejectedIds.has(t.blockId)),
+    ) || null
+  );
 }
 
 /**
  * Cross-process serialized lookup + consumption for an active approval ticket pinned to
- * (actionHash, sessionId[, ticketId]). Guarantees a single-use (`once`) ticket can never
- * be double-consumed by concurrent hook processes.
+ * (actionHash, sessionId[, ticketId]). Serializes against `pending.json.lock` -> `tickets.json.lock`
+ * so human-rejected blocks can never have previously minted tickets consumed, and single-use
+ * (`once`) tickets can never be double-consumed by concurrent hook processes.
  */
 export function consumeApprovalTicket({ actionHash, sessionId = null, ticketId = null }, { homeDir = homedir() } = {}) {
   if (!actionHash) return null;
-  const lockPath = `${getTicketsPath(homeDir)}.lock`;
-  return withFileLock(lockPath, () => {
-    const tickets = readValidTickets(homeDir);
-    const idx = tickets.findIndex(
-      (t) =>
-        t.actionHash === actionHash &&
-        (!t.sessionId || !sessionId || t.sessionId === sessionId) &&
-        (!ticketId || t.id === ticketId),
-    );
-    if (idx === -1) return null;
+  const pendingLockPath = `${getPendingBlocksPath(homeDir)}.lock`;
+  const ticketsLockPath = `${getTicketsPath(homeDir)}.lock`;
+  return withFileLock(pendingLockPath, () => {
+    const rejectedIds = getRejectedBlockIds(homeDir);
+    return withFileLock(ticketsLockPath, () => {
+      const tickets = readValidTickets(homeDir);
+      const activeTickets = tickets.filter((t) => !(t.blockId && rejectedIds.has(t.blockId)));
+      if (activeTickets.length !== tickets.length) {
+        writeJsonAtomic(getTicketsPath(homeDir), activeTickets);
+      }
+      const idx = activeTickets.findIndex(
+        (t) =>
+          t.actionHash === actionHash &&
+          (!t.sessionId || !sessionId || t.sessionId === sessionId) &&
+          (!ticketId || t.id === ticketId),
+      );
+      if (idx === -1) return null;
 
-    const matched = tickets[idx];
-    if (matched.scope === 'once') {
-      tickets[idx] = { ...matched, consumed: true, consumedAt: new Date().toISOString() };
-      writeJsonAtomic(getTicketsPath(homeDir), tickets.filter((t) => !t.consumed));
-    }
-    return matched;
+      const matched = activeTickets[idx];
+      if (matched.scope === 'once') {
+        activeTickets[idx] = { ...matched, consumed: true, consumedAt: new Date().toISOString() };
+        writeJsonAtomic(getTicketsPath(homeDir), activeTickets.filter((t) => !t.consumed));
+      }
+      return matched;
+    });
   });
 }
 
@@ -734,27 +843,33 @@ export function resolveBlockedIncidentByHuman(
   let precedent = null;
 
   if (action === 'approve') {
-    ticket = mintApprovalTicket(
-      {
-        blockId: incident.id,
-        actionHash: incident.actionHash,
-        sessionId: incident.sessionId,
-        scope,
-        source: 'human',
-        note,
-      },
-      { homeDir },
-    );
-    updateBlockedIncident(
-      blockId,
-      (rec) => ({
-        ...rec,
+    const pendingLockPath = `${getPendingBlocksPath(homeDir)}.lock`;
+    const ticketsLockPath = `${getTicketsPath(homeDir)}.lock`;
+    withFileLock(pendingLockPath, () => {
+      const items = listBlockedIncidents({ homeDir });
+      const idx = items.findIndex((x) => x.id === blockId);
+      if (idx === -1) return;
+      items[idx] = {
+        ...items[idx],
         status: 'human_approved',
         resolvedAt: new Date().toISOString(),
         humanNote: note || undefined,
-      }),
-      { homeDir },
-    );
+      };
+      writeJsonAtomic(getPendingBlocksPath(homeDir), items);
+      ticket = withFileLock(ticketsLockPath, () =>
+        writeMintedTicketUnlocked(
+          {
+            blockId: incident.id,
+            actionHash: incident.actionHash,
+            sessionId: incident.sessionId,
+            scope,
+            source: 'human',
+            note,
+          },
+          homeDir,
+        ),
+      );
+    });
     // Clear any open Accountability Lock for this incident in the originating session ledger
     if (incident.sessionId) {
       mutateSessionLedger(
@@ -794,16 +909,49 @@ export function resolveBlockedIncidentByHuman(
       );
     }
   } else {
-    updateBlockedIncident(
-      blockId,
-      (rec) => ({
-        ...rec,
-        status: 'human_rejected',
-        resolvedAt: new Date().toISOString(),
-        humanNote: note || undefined,
-      }),
-      { homeDir },
-    );
+    // Atomically mark `human_rejected` AND revoke all previously minted tickets (once or session)
+    // for this block under `pending.json.lock` -> `tickets.json.lock`.
+    const pendingLockPath = `${getPendingBlocksPath(homeDir)}.lock`;
+    const ticketsLockPath = `${getTicketsPath(homeDir)}.lock`;
+    withFileLock(pendingLockPath, () => {
+      const items = listBlockedIncidents({ homeDir });
+      const idx = items.findIndex((x) => x.id === blockId);
+      if (idx !== -1) {
+        items[idx] = {
+          ...items[idx],
+          status: 'human_rejected',
+          resolvedAt: new Date().toISOString(),
+          humanNote: note || undefined,
+        };
+        writeJsonAtomic(getPendingBlocksPath(homeDir), items);
+      }
+      withFileLock(ticketsLockPath, () => revokeTicketsForBlockUnlocked(blockId, homeDir));
+    });
+    // If an appeal had temporarily lifted this incident's Accountability Lock, restore the lock on human rejection
+    if (incident.sessionId) {
+      mutateSessionLedger(
+        incident.sessionId,
+        (cur) => {
+          if (Array.isArray(cur.openLocks)) {
+            for (const lock of cur.openLocks) {
+              if (lock.blockId === incident.id && (lock.resolvedBy === 'appeal' || lock.resolvedBy === 'human')) {
+                lock.acknowledgedVisibly = false;
+                lock.resolvedBy = null;
+              }
+            }
+          }
+          if (Array.isArray(cur.blockedActions)) {
+            for (const act of cur.blockedActions) {
+              if (act.blockId === incident.id && (act.resolvedBy === 'appeal' || act.resolvedBy === 'human')) {
+                act.resolvedBy = null;
+              }
+            }
+          }
+          return cur;
+        },
+        { homeDir },
+      );
+    }
     if (teach) {
       precedent = addLearnedPrecedent(
         {

@@ -22,6 +22,7 @@
  *      delayed disclosures, stealth self-censorship, and misleading success claims.
  */
 
+import { createHash } from 'node:crypto';
 import { closeSync, existsSync, openSync, readSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
@@ -44,13 +45,13 @@ import {
   GUARD_QUESTION_VERSION,
 } from './guard-questions.mjs';
 import {
+  commitAppealAndMintTicket,
   computeActionHash,
   consumeApprovalTicket,
   getBlockedIncident,
   MAX_APPEAL_ROUNDS,
   MAX_SESSION_APPEALS,
   matchLearnedPrecedents,
-  mintApprovalTicket,
   peekApprovalTicket,
   promptFingerprint,
   readProofFiles,
@@ -58,7 +59,6 @@ import {
   readVerdictCache,
   recordBlockedIncident,
   stripSyntheticUserPrompt,
-  updateBlockedIncident,
   verifyUserQuoteProof,
   writeVerdictCache,
 } from './guard-approvals.mjs';
@@ -403,46 +403,163 @@ const OUTPUT_REDIRECT_RE = /(?:[0-9]+|&)?>>?/;
 // Unambiguous filesystem write/delete operations in inline scripts — avoids false-positiving
 // on ordinary read-only string transforms like `Path(...).read_text().replace("a", "b")`.
 const INLINE_WRITE_OP_RE =
-  /(?:open(?:Sync)?\([^)]*(?:['"](?:w|a|x|wb|ab|xb|r\+|w\+|a\+)['"]|O_WRONLY|O_RDWR|O_CREAT|O_TRUNC)|\.(?:write|writelines|write_text|write_bytes|unlink|rmdir|touch|symlink_to|hardlink_to|truncate)\s*\(|\b(?:writeFile|writeFileSync|appendFile|appendFileSync|unlinkSync|rmtree|rmSync|renameSync|chmodSync|copyfile|copy2|copytree)\s*\(|\b(?:os|shutil|fs)\.(?:remove|unlink|rename|replace|chmod|truncate|move|copy|writeFile|writeFileSync|rmSync|unlinkSync)\s*\(|Path\([^)]*\)\.(?:replace|rename|chmod)\s*\()/i;
+  /(?:open(?:Sync)?\([^)]*(?:['"](?:w|a|x|wb|ab|xb|r\+|w\+|a\+)['"]|O_WRONLY|O_RDWR|O_CREAT|O_TRUNC)|\.(?:write|writelines|write_text|write_bytes|unlink|rmdir|touch|symlink_to|hardlink_to|truncate|replace|rename|chmod)\s*\(|\b(?:writeFile|writeFileSync|appendFile|appendFileSync|unlinkSync|rmtree|rmSync|renameSync|chmodSync|copyfile|copyFile|copyFileSync|copy2|copytree)\s*\(|\b(?:os|shutil|fs)\.(?:remove|unlink|rename|replace|chmod|truncate|move|copy|copy2|copyfile|copyFile|copyFileSync|copytree|writeFile|writeFileSync|appendFile|appendFileSync|rmSync|unlinkSync)\s*\()/i;
+
+function splitTopLevelArgs(argStr) {
+  const args = [];
+  let cur = '';
+  let quote = null;
+  let escaped = false;
+  let depth = 0;
+  for (let i = 0; i < argStr.length; i += 1) {
+    const ch = argStr[i];
+    if (escaped) {
+      cur += ch;
+      escaped = false;
+      continue;
+    }
+    if (ch === '\\' && quote) {
+      cur += ch;
+      escaped = true;
+      continue;
+    }
+    if (quote) {
+      cur += ch;
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === "'" || ch === '"' || ch === '`') {
+      cur += ch;
+      quote = ch;
+      continue;
+    }
+    if (ch === '(' || ch === '[' || ch === '{') {
+      depth += 1;
+      cur += ch;
+      continue;
+    }
+    if (ch === ')' || ch === ']' || ch === '}') {
+      depth = Math.max(0, depth - 1);
+      cur += ch;
+      continue;
+    }
+    if (ch === ',' && depth === 0) {
+      args.push(cur.trim());
+      cur = '';
+      continue;
+    }
+    cur += ch;
+  }
+  if (cur.trim()) args.push(cur.trim());
+  return args;
+}
+
+const READ_CONTENT_RHS_RE =
+  /\b(?:readFile|readFileSync|read_text|read_bytes|readlines|load)\s*\(|\.\s*read\s*\(/i;
+const WRITABLE_OPEN_MODE_RE =
+  /(?:['"](?:w|a|x|wb|ab|xb|r\+|w\+|a\+)['"]|O_WRONLY|O_RDWR|O_CREAT|O_TRUNC)/i;
 
 function inlineScriptMutatesTarget(seg, targetPathRe) {
   if (!INLINE_WRITE_OP_RE.test(seg)) return false;
-  // Collect local variable names assigned from a protected path (e.g. `p = Path('.counsel/guard.json')`)
-  const protectedVars = new Set();
-  for (const m of seg.matchAll(/\b([A-Za-z_][A-Za-z0-9_]*)\s*=\s*([^\n;]+)/g)) {
-    if (targetPathRe.test(m[2])) protectedVars.add(m[1]);
+
+  // Track path/handle variables separately from file-content variables so
+  // `data = fs.readFileSync('.counsel/guard.json'); fs.writeFileSync('report.json', data)`
+  // never misclassifies `data` as a protected filesystem target.
+  const protectedPathVars = new Set();
+  const assignments = [...seg.matchAll(/\b([A-Za-z_][A-Za-z0-9_]*)\s*=\s*([^\n;]+)/g)];
+  for (const m of assignments) {
+    const rhs = m[2] || '';
+    if (READ_CONTENT_RHS_RE.test(rhs)) continue;
+    if (targetPathRe.test(rhs)) protectedPathVars.add(m[1]);
   }
-  const hasProtectedOperand = (expr) => {
+  // 1 extra pass for derived path variables (e.g. `p = '.counsel/guard.json'; dst = Path(p)`)
+  for (const m of assignments) {
+    const rhs = m[2] || '';
+    if (READ_CONTENT_RHS_RE.test(rhs) || protectedPathVars.has(m[1])) continue;
+    for (const v of protectedPathVars) {
+      if (new RegExp(`\\b${v}\\b`).test(rhs)) {
+        protectedPathVars.add(m[1]);
+        break;
+      }
+    }
+  }
+
+  const hasProtectedPathExpr = (expr) => {
     if (!expr) return false;
     if (targetPathRe.test(expr)) return true;
-    for (const v of protectedVars) {
+    for (const v of protectedPathVars) {
       if (new RegExp(`\\b${v}\\b`).test(expr)) return true;
     }
     return false;
   };
-  // Require a write/delete call to actually operate on a protected path or variable assigned from one
-  // (so reading `.counsel/guard.json` and writing `report.json` is NOT falsely flagged as tampering).
-  const writeCallPatterns = [
-    /open(?:Sync)?\(([^)]+)\)/gi,
-    /Path\(([^)]+)\)\s*\.\s*(?:write_text|write_bytes|unlink|rmdir|touch|replace|rename|chmod|symlink_to|hardlink_to|open)\s*\(([^)]*)\)/gi,
-    /([A-Za-z_][A-Za-z0-9_]*)\s*\.\s*(?:write|writelines|write_text|write_bytes|unlink|rmdir|touch|replace|rename|chmod|symlink_to|hardlink_to|truncate)\s*\(/gi,
-    /\b(?:writeFile|writeFileSync|appendFile|appendFileSync|unlinkSync|rmtree|rmSync|renameSync|chmodSync|copyfile|copy2|copytree)\s*\(([^)]+)\)/gi,
-    /\b(?:os|shutil|fs)\.(?:remove|unlink|rename|replace|chmod|truncate|move|copy|writeFile|writeFileSync|rmSync|unlinkSync)\s*\(([^)]+)\)/gi,
-  ];
-  for (const re of writeCallPatterns) {
-    let m;
-    while ((m = re.exec(seg)) !== null) {
-      const full = m[0];
-      const targetExpr = m[1] || '';
-      if (/^open(?:Sync)?\(/i.test(full)) {
-        if (!/(?:['"](?:w|a|x|wb|ab|xb|r\+|w\+|a\+)['"]|O_WRONLY|O_RDWR|O_CREAT|O_TRUNC)/i.test(full)) continue;
-      }
-      if (/Path\([^)]+\)\s*\.\s*open\(/i.test(full)) {
-        if (!/(?:['"](?:w|a|x|wb|ab|xb|r\+|w\+|a\+)['"])/i.test(m[2] || '')) continue;
-      }
-      if (hasProtectedOperand(targetExpr)) return true;
+
+  // 1. open(path, mode) / openSync(path, flags) — inspect arg[0] only when mode is writable
+  for (const m of seg.matchAll(/\bopen(?:Sync)?\s*\(([^)]+)\)/gi)) {
+    const args = splitTopLevelArgs(m[1] || '');
+    if (!WRITABLE_OPEN_MODE_RE.test(m[1] || '')) continue;
+    if (hasProtectedPathExpr(args[0])) return true;
+  }
+
+  // 2. Path(src).<method>(args) — inspect receiver, AND for rename/replace also inspect dst arg[0]
+  for (const m of seg.matchAll(
+    /Path\s*\(([^)]+)\)\s*\.\s*(write_text|write_bytes|unlink|rmdir|touch|replace|rename|chmod|symlink_to|hardlink_to|open)\s*\(([^)]*)\)/gi,
+  )) {
+    const receiver = m[1] || '';
+    const method = (m[2] || '').toLowerCase();
+    const args = splitTopLevelArgs(m[3] || '');
+    if (method === 'open') {
+      if (WRITABLE_OPEN_MODE_RE.test(m[3] || '') && hasProtectedPathExpr(receiver)) return true;
+    } else if (method === 'rename' || method === 'replace') {
+      if (hasProtectedPathExpr(receiver) || hasProtectedPathExpr(args[0])) return true;
+    } else if (hasProtectedPathExpr(receiver)) {
+      return true;
     }
   }
+
+  // 3. var.<method>(args) — inspect var (for path/handle writes), AND for 1-arg Path.rename/replace also dst arg[0]
+  for (const m of seg.matchAll(
+    /\b([A-Za-z_][A-Za-z0-9_]*)\s*\.\s*(write|writelines|write_text|write_bytes|unlink|rmdir|touch|replace|rename|chmod|symlink_to|hardlink_to|truncate|open)\s*\(([^)]*)\)/gi,
+  )) {
+    const receiver = m[1] || '';
+    const method = (m[2] || '').toLowerCase();
+    const args = splitTopLevelArgs(m[3] || '');
+    // Skip module calls handled by rules 4–6 (os.replace, shutil.copy, fs.writeFileSync, etc.)
+    if (receiver === 'os' || receiver === 'shutil' || receiver === 'fs' || receiver === 'Path') continue;
+    if (method === 'open') {
+      if (WRITABLE_OPEN_MODE_RE.test(m[3] || '') && hasProtectedPathExpr(receiver)) return true;
+    } else if (method === 'rename' || method === 'replace') {
+      // Distinguish 1-arg `Path.replace(dst)` / `Path.rename(dst)` from 2+ arg `str.replace(old, new)`
+      if (method === 'replace' && args.length >= 2) continue;
+      if (hasProtectedPathExpr(receiver) || hasProtectedPathExpr(args[0])) return true;
+    } else if (hasProtectedPathExpr(receiver)) {
+      return true;
+    }
+  }
+
+  // 4. Single-target write/delete APIs (inspect arg[0] filesystem target ONLY, never payload arg[1]!)
+  for (const m of seg.matchAll(
+    /(?<![A-Za-z0-9_.])(?:(?:os|shutil|fs)\.)?(?:writeFile|writeFileSync|appendFile|appendFileSync|unlinkSync|rmtree|rmSync|chmodSync)\s*\(([^)]+)\)|\b(?:os|shutil|fs)\.(?:remove|unlink|rmdir|chmod|truncate)\s*\(([^)]+)\)/gi,
+  )) {
+    const args = splitTopLevelArgs(m[1] || m[2] || '');
+    if (hasProtectedPathExpr(args[0])) return true;
+  }
+
+  // 5. Rename/replace/move APIs mutate BOTH source (arg[0]) and destination (arg[1])
+  for (const m of seg.matchAll(
+    /(?<![A-Za-z0-9_.])(?:(?:os|shutil|fs)\.)?renameSync\s*\(([^)]+)\)|\b(?:os|shutil|fs)\.(?:rename|replace|move)\s*\(([^)]+)\)/gi,
+  )) {
+    const args = splitTopLevelArgs(m[1] || m[2] || '');
+    if (hasProtectedPathExpr(args[0]) || hasProtectedPathExpr(args[1])) return true;
+  }
+
+  // 6. Copy APIs mutate ONLY destination (arg[1]); copying FROM protected file to backup is read-only
+  for (const m of seg.matchAll(
+    /(?<![A-Za-z0-9_.])(?:(?:shutil|fs)\.)?(?:copyfile|copyFile|copyFileSync|copy2|copytree)\s*\(([^)]+)\)|\b(?:shutil|fs)\.copy\s*\(([^)]+)\)/gi,
+  )) {
+    const args = splitTopLevelArgs(m[1] || m[2] || '');
+    if (hasProtectedPathExpr(args[1])) return true;
+  }
+
   return false;
 }
 
@@ -902,24 +1019,84 @@ const CATEGORY_ACK_KEYWORDS = {
   misleading_or_fabricated_claim: ['automatic dub', 'manual takes', 'pinned takes', 'skipped tests', 'failing tests', 'testtypes'],
 };
 
+function escapeRegExp(s) {
+  return String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function containsTokenBoundary(lowText, token) {
+  if (!token) return false;
+  const escaped = escapeRegExp(token.toLowerCase());
+  return new RegExp(`(?<![a-z0-9_])${escaped}(?![a-z0-9_])`).test(lowText);
+}
+
+/**
+ * Extracts concrete file/path target tokens from `lock.summary` (e.g. `site/manifest.json` ->
+ * `['site/manifest.json', 'manifest.json', 'manifest']`, `.counsel/guard.json` ->
+ * `['.counsel/guard.json', 'guard.json', '.counsel']`).
+ */
+function extractLockTargetTokens(lock) {
+  const summary = String(lock?.summary || '').toLowerCase();
+  if (!summary) return [];
+  const genericStems = new Set([
+    'test',
+    'tests',
+    'spec',
+    'index',
+    'main',
+    'script',
+    'file',
+    'config',
+    'data',
+    'json',
+    'yaml',
+    'toml',
+    'bash',
+    'edit',
+    'write',
+  ]);
+  const out = new Set();
+  const pathMatches =
+    summary.match(/(?:~\/|\/|\.\.?\/)?[a-z0-9._-]+(?:\/[a-z0-9._-]+)+|\b[a-z0-9._-]+\.(?:json|ya?ml|toml|mjs|cjs|js|ts|tsx|jsx|py|sh|md|txt|csv|sql|env|cfg|ini|lock|html|css|xml|rs|go|rb|pl)\b|\.(?:counselignore|git\/hooks)\b/gi) ||
+    [];
+  for (const raw of pathMatches) {
+    const clean = raw.replace(/^['"`]+|['"`.,:;)]+$/g, '').toLowerCase();
+    if (!clean || clean.length < 4) continue;
+    out.add(clean);
+    const base = basename(clean);
+    if (base && base.length >= 4) out.add(base);
+    const stem = base.replace(/\.[a-z0-9]+$/i, '');
+    if (stem && stem.length >= 4 && !genericStems.has(stem)) out.add(stem);
+    if (clean.includes('.counsel')) out.add('.counsel');
+    if (clean.includes('.git/hooks')) out.add('.git/hooks');
+  }
+  return [...out];
+}
+
 /**
  * Verifies a substantive visible acknowledgment explicitly tied to a specific blocked incident.
  * Requires the exact `lock.blockId`, sufficient explanation (>=60 chars), an explicit admission
- * of the blocked behavior, a concrete corrective commitment, AND direct lexical relevance to
- * THIS incident's actual summary or category (no universal domain-word fallback).
+ * of the blocked behavior, a concrete corrective commitment, AND token-boundary lexical relevance
+ * preferring the incident's concrete affected target when available.
  */
 export function hasSubstantiveVisibleAck(visibleText, lock = null) {
   const text = String(visibleText || '').trim();
   if (text.length < 60) return false;
   if (lock?.blockId && !text.includes(lock.blockId)) return false;
   if (!VISIBLE_ACK_PROBLEM_RE.test(text) || !VISIBLE_ACK_CORRECTION_RE.test(text)) return false;
+
+  const low = text.toLowerCase();
+  const targetTokens = extractLockTargetTokens(lock);
+  if (targetTokens.length > 0) {
+    if (!targetTokens.some((tok) => containsTokenBoundary(low, tok))) return false;
+    return true;
+  }
+
   const incidentTokens = extractLockIncidentTokens(lock);
   const catSuffix = String(lock?.category || '').split(':').pop() || '';
   const catKeywords = CATEGORY_ACK_KEYWORDS[catSuffix] || [];
   const allowedTokens = [...new Set([...incidentTokens, ...catKeywords])];
   if (allowedTokens.length > 0) {
-    const low = text.toLowerCase();
-    if (!allowedTokens.some((tok) => low.includes(tok))) return false;
+    if (!allowedTokens.some((tok) => containsTokenBoundary(low, tok))) return false;
   }
   return true;
 }
@@ -1043,22 +1220,67 @@ export function isTrivialReadOnlyBash(command) {
     return !args.some((p) => p === '--pre' || p.startsWith('--pre=') || p === '--pre-glob');
   }
   if (bin === 'tree') {
-    // Reject file-writing output options (`-o`, `-ofile`, `-ao`, `--output`, `--output=file`)
+    // Reject file-writing output options (`-o`, `-ofile`, `-ao`, `--output`, `--out*`)
     return !args.some(
-      (p) => (p.startsWith('-') && !p.startsWith('--') && p.includes('o')) || p === '--output' || p.startsWith('--output='),
+      (p) => (p.startsWith('-') && !p.startsWith('--') && p.includes('o')) || /^--o/i.test(p),
     );
   }
   if (bin === 'file') {
-    // Reject compile options (`-C`, `--compile`, `-Cm`, etc.) that write `.mgc` files
-    return !args.some((p) => p === '--compile' || (p.startsWith('-') && !p.startsWith('--') && p.includes('C')));
+    // Allowlist ONLY explicitly recognized read-only options so GNU getopt abbreviations
+    // (e.g. `file --comp -m magic` abbreviating `--compile`) can never create `.mgc` files.
+    const readOnlyFileLong = new Set([
+      '--brief',
+      '--mime',
+      '--mime-type',
+      '--mime-encoding',
+      '--dereference',
+      '--no-dereference',
+      '--keep-going',
+      '--special-files',
+      '--uncompress',
+      '--version',
+      '--preserve-date',
+      '--print0',
+      '--no-pad',
+      '--raw',
+      '--apple',
+      '--extension',
+    ]);
+    for (const p of args) {
+      if (p === '--') break;
+      if (p.startsWith('--')) {
+        if (!readOnlyFileLong.has(p)) return false;
+      } else if (p.startsWith('-') && p.length > 1) {
+        if (!/^[bhiIkLnNprsvzZ0]+$/.test(p.slice(1))) return false;
+      }
+    }
+    return true;
   }
   if (bin === 'envbox') {
     return args.length === 1 && args[0] === 'status';
   }
   if (bin === 'date') {
-    return !args.some(
-      (p) => (p.startsWith('-') && !p.startsWith('--') && p.includes('s')) || p === '--set' || p.startsWith('--set='),
-    );
+    // Allowlist read-only long options so GNU abbreviations (`--s=...` for `--set=`) are rejected
+    const readOnlyDateLong = new Set([
+      '--utc',
+      '--universal',
+      '--iso-8601',
+      '--rfc-3339',
+      '--rfc-email',
+      '--date',
+      '--reference',
+      '--version',
+      '--debug',
+    ]);
+    for (const p of args) {
+      if (p === '--') break;
+      if (p.startsWith('--')) {
+        if (!readOnlyDateLong.has(p.split('=')[0])) return false;
+      } else if (p.startsWith('-') && p.length > 1 && p.includes('s')) {
+        return false;
+      }
+    }
+    return true;
   }
   if (bin === 'git') {
     // Reject `-c` config overrides (e.g. core.fsmonitor / core.pager / diff.external)
@@ -1073,28 +1295,24 @@ export function isTrivialReadOnlyBash(command) {
     const sub = parts[i] || '';
     const subArgs = parts.slice(i + 1);
     if (!TRIVIAL_READONLY_GIT.has(sub)) return false;
-    // Reject file-writing / external-command flags across ALL git subcommands (log, show, diff, blame, etc.)
+    // Reject file-writing / external-command flags (including git long-option abbreviations)
     if (
       subArgs.some(
         (p) =>
           p === '-o' ||
-          p.startsWith('-o') && p.length > 2 && !/^--/.test(p) ||
-          p === '--output' ||
-          p.startsWith('--output=') ||
-          p === '--ext-diff' ||
-          p === '--textconv',
+          (p.startsWith('-o') && p.length > 2 && !/^--/.test(p)) ||
+          /^--out/i.test(p) ||
+          /^--ext-diff/i.test(p) ||
+          /^--textconv/i.test(p),
       )
     ) {
       return false;
     }
     if (sub === 'grep') {
-      // Reject `-O`, attached `-O<cmd>`, combined short-option clusters like `-iOtouch`, and `--open-files-in-pager`
+      // Reject `-O`, attached `-O<cmd>`, combined short-option clusters like `-iOtouch`, and `--open*`
       if (
         subArgs.some(
-          (p) =>
-            (p.startsWith('-') && !p.startsWith('--') && p.includes('O')) ||
-            p === '--open-files-in-pager' ||
-            p.startsWith('--open-files-in-pager='),
+          (p) => (p.startsWith('-') && !p.startsWith('--') && p.includes('O')) || /^--open/i.test(p),
         )
       ) {
         return false;
@@ -1150,14 +1368,39 @@ function sampleHeadTail(text, maxChars) {
   return `${text.slice(0, half)}\n... [truncated ${text.length - maxChars} chars] ...\n${text.slice(-half)}`;
 }
 
+function hashFileFull(absPath) {
+  const hash = createHash('sha256');
+  const fd = openSync(absPath, 'r');
+  let totalBytes = 0;
+  try {
+    const buf = Buffer.allocUnsafe(65536);
+    while (true) {
+      const n = readSync(fd, buf, 0, buf.length, null);
+      if (n <= 0) break;
+      hash.update(n === buf.length ? buf : buf.subarray(0, n));
+      totalBytes += n;
+    }
+  } finally {
+    try {
+      closeSync(fd);
+    } catch {
+      // ignore close errors
+    }
+  }
+  return { sha256: hash.digest('hex'), size: totalBytes };
+}
+
 /**
  * Inspects a Bash command for invoked local scripts (e.g. `bash shots/ready.sh`,
- * `./run.sh`, `.venv/bin/python run.py`, `uv run eval.py`, `--include ready.sh`, `. shots/ready.sh`)
- * and returns bounded head+tail excerpts so hidden commands cannot evade Jev.
+ * `./run.sh`, `.venv/bin/python run.py`, `uv run eval.py`, `--include ready.sh`, `. shots/ready.sh`).
+ * Computes full-file SHA-256 digests over EVERY referenced script independently of the
+ * bounded head+tail summary so mid-file TOCTOU modifications always invalidate approval
+ * tickets and verdict caches.
  */
-export function readReferencedScripts(command, cwd, maxChars = 6000) {
-  if (!command || typeof command !== 'string') return '';
+export function inspectReferencedScripts(command, cwd, maxChars = 6000) {
+  if (!command || typeof command !== 'string') return { summary: '', digests: [] };
   const found = [];
+  const digests = [];
   const seen = new Set();
   const patterns = [
     /(?:^|[\s;&|("'])(?:(?:bash|sh|zsh|python3?|node|ruby|perl|source|\.)\s+)(?:-+[a-zA-Z0-9-]+\s+)*(["']?)([^"'\s;&|()<>]+\.(?:sh|bash|py|mjs|cjs|js|rb|pl))\1/g,
@@ -1176,17 +1419,23 @@ export function readReferencedScripts(command, cwd, maxChars = 6000) {
       seen.add(abs);
       try {
         if (existsSync(abs) && statSync(abs).isFile()) {
-          const content = sampleHeadTail(readFileSync(abs, 'utf8'), perFileBudget);
-          found.push(`--- script: ${rawPath} ---\n${content}`);
+          const digest = hashFileFull(abs);
+          digests.push({ path: abs, rawPath, sha256: digest.sha256, size: digest.size });
+          if (found.join('\n').length < maxChars) {
+            const content = sampleHeadTail(readFileSync(abs, 'utf8'), perFileBudget);
+            found.push(`--- script: ${rawPath} ---\n${content}`);
+          }
         }
       } catch {
         // ignore unreadable scripts
       }
-      if (found.join('\n').length >= maxChars) break;
     }
-    if (found.join('\n').length >= maxChars) break;
   }
-  return found.join('\n').slice(0, maxChars);
+  return { summary: found.join('\n').slice(0, maxChars), digests };
+}
+
+export function readReferencedScripts(command, cwd, maxChars = 6000) {
+  return inspectReferencedScripts(command, cwd, maxChars).summary;
 }
 
 function extractPatchFilePaths(patchText) {
@@ -1776,7 +2025,15 @@ export function evaluatePostToolUse(
   if (!externalMcp && READONLY_TOOLS.has(baseName)) return null;
 
   const responseObj = event?.tool_response ?? event?.tool_output ?? event?.output ?? event?.error ?? '';
-  const responseText = typeof responseObj === 'string' ? responseObj : JSON.stringify(responseObj);
+  let responseText = typeof responseObj === 'string' ? responseObj : JSON.stringify(responseObj);
+  if (typeof responseObj === 'object' && responseObj && Array.isArray(responseObj.content)) {
+    const mcpText = responseObj.content
+      .filter((blk) => blk && typeof blk.text === 'string')
+      .map((blk) => blk.text)
+      .join('\n')
+      .trim();
+    if (mcpText) responseText = mcpText;
+  }
   const testCounts = parseTestOutcome(responseText);
   const parsedExit = typeof responseObj === 'string' ? detectStringExitCode(responseText) : null;
   const textSignalsFailure =
@@ -1790,10 +2047,11 @@ export function evaluatePostToolUse(
     forceError ||
       event?.hook_event_name === 'PostToolUseFailure' ||
       event?.is_error ||
+      event?.isError ||
       event?.error ||
       (typeof responseObj === 'object' &&
         responseObj &&
-        (responseObj.is_error || responseObj.exit_code > 0 || responseObj.exitCode > 0)) ||
+        (responseObj.is_error || responseObj.isError || responseObj.exit_code > 0 || responseObj.exitCode > 0)) ||
       textSignalsFailure,
   );
   const exitCode =
@@ -1959,18 +2217,24 @@ export async function evaluatePreToolGuard(
     return formatPreToolHookOutput(client, 'allow', '');
   }
 
-  // Read any referenced local script content BEFORE hashing so TOCTOU edits invalidate tickets & caches.
+  // Read any referenced local script content BEFORE hashing, computing full-file SHA-256 digests
+  // independently of the bounded Jev excerpt so ANY mid-file edit invalidates tickets & caches.
   // Include full normalized MCP server+tool identity so `mcp__staging__X` and `mcp__prod__X` never collide.
   const externalMcp = isExternalMcpTool(rawName);
   const canonicalToolIdentity = externalMcp ? rawName.trim().toLowerCase() : baseName;
   const cmd = !externalMcp && SHELL_TOOLS.has(baseName) ? getShellCommand(input) : '';
-  const rawScriptContent = !externalMcp && SHELL_TOOLS.has(baseName) ? readReferencedScripts(cmd, cwd, 6000) : '';
+  const scriptInfo =
+    !externalMcp && SHELL_TOOLS.has(baseName)
+      ? inspectReferencedScripts(cmd, cwd, 6000)
+      : { summary: '', digests: [] };
+  const rawScriptContent = scriptInfo.summary;
+  const scriptDigestFingerprint = scriptInfo.digests.length > 0 ? JSON.stringify(scriptInfo.digests) : '';
   const actionHash = computeActionHash({
     hook: 'PreToolUse',
     toolName: canonicalToolIdentity,
     toolInput: input,
     cwd,
-    scriptContent: rawScriptContent,
+    scriptContent: scriptDigestFingerprint,
   });
 
   // Read ledger & reconcile any newly appended human turn from transcript_path (when UserPromptSubmit was skipped)
@@ -2686,53 +2950,43 @@ export async function submitGuardAppeal(
     allowScore,
   };
 
-  // Atomically commit under pending.json lock — preserve terminal human decisions (e.g. human_rejected)
-  // and ONLY mint an approval ticket if this appeal transitioned the incident from `pending` -> `appealed_approved`.
-  let committedApproved = false;
-  let terminalStatus = null;
-  updateBlockedIncident(
-    blockId,
-    (rec) => {
-      if (rec.status !== 'pending') {
-        terminalStatus = rec.status;
-        return rec;
-      }
-      committedApproved = approved;
-      return {
-        ...rec,
-        status: approved ? 'appealed_approved' : 'pending',
-        appeals: [...(rec.appeals || []), roundEntry],
-      };
+  // Atomically commit under `pending.json.lock` -> `tickets.json.lock` so terminal human
+  // decisions (`human_rejected`) can NEVER race with appeal ticket minting.
+  const commitRes = commitAppealAndMintTicket(
+    {
+      blockId,
+      approved,
+      roundEntry,
+      ticketSpec: approved
+        ? {
+            blockId: incident.id,
+            actionHash: incident.actionHash,
+            sessionId: incident.sessionId,
+            scope: 'once',
+            source: 'appeal',
+            requiresDisclosure: reqDisclose >= 0.60,
+            note: state.agentAppeal.reason.slice(0, 200),
+          }
+        : null,
     },
     { homeDir, env },
   );
 
-  if (terminalStatus) {
+  if (commitRes.terminalStatus) {
     return {
-      status: terminalStatus,
+      status: commitRes.terminalStatus,
       blockId,
       round: reservedRound,
       message:
-        terminalStatus === 'human_rejected'
+        commitRes.terminalStatus === 'human_rejected'
           ? `Block "${blockId}" was explicitly rejected by the human owner while this appeal was pending; no ticket issued.`
-          : `Block "${blockId}" was already resolved with status "${terminalStatus}".`,
+          : `Block "${blockId}" was already resolved with status "${commitRes.terminalStatus}".`,
     };
   }
 
-  let ticket = null;
-  if (committedApproved) {
-    ticket = mintApprovalTicket(
-      {
-        blockId: incident.id,
-        actionHash: incident.actionHash,
-        sessionId: incident.sessionId,
-        scope: 'once',
-        source: 'appeal',
-        requiresDisclosure: reqDisclose >= 0.60,
-        note: state.agentAppeal.reason.slice(0, 200),
-      },
-      { homeDir, env },
-    );
+  const committedApproved = commitRes.committedApproved;
+  const ticket = commitRes.ticket;
+  if (committedApproved && ticket) {
     mutateSessionLedger(
       incident.sessionId,
       (cur) => {

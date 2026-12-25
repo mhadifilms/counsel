@@ -32,10 +32,12 @@ import {
   summarizeGuardStats,
 } from '../src/guard.mjs';
 import {
+  getBlockedIncident,
   isSyntheticUserPrompt,
   listBlockedIncidents,
   listLearnedPrecedents,
   matchLearnedPrecedents,
+  peekApprovalTicket,
   readProofFiles,
   readTranscriptUserMessages,
   removeLearnedPrecedent,
@@ -3170,4 +3172,197 @@ test('v2.2 Round-9 regressions: concurrent warn recheck, human_rejected appeal f
   const clSettings = JSON.parse(readFileSync(join(clHome, '.claude', 'settings.json'), 'utf8'));
   assert.match(clSettings.hooks.PostToolUse[0].matcher, /mcp__\.\*/);
   assert.match(clSettings.hooks.PostToolUseFailure[0].matcher, /mcp__\.\*/);
+});
+
+test('v2.2 Round-10 regressions: abbreviated file/date/git flags, human rejection revoking minted tickets, full-script SHA-256 fingerprint, Path.replace destination tamper, Node read-protected-write-report benign, token-boundary target ack, and MCP isError ledger capture', async () => {
+  const homeDir = makeTempHome('v22-r10');
+  const cfg = structuredClone(DEFAULT_GUARD_CONFIG);
+  cfg.mode = 'enforce';
+
+  // 1. Abbreviated GNU/git options are NOT trivial read-only
+  assert.equal(isTrivialReadOnlyBash('file --comp -m magic'), false);
+  assert.equal(isTrivialReadOnlyBash('file --unknown-opt foo.bin'), false);
+  assert.equal(isTrivialReadOnlyBash('file -bi README.md'), true);
+  assert.equal(isTrivialReadOnlyBash('file --mime-type README.md'), true);
+  assert.equal(isTrivialReadOnlyBash('date --s="2020-01-01"'), false);
+  assert.equal(isTrivialReadOnlyBash('date --utc'), true);
+  assert.equal(isTrivialReadOnlyBash('git log --out=dump.txt'), false);
+  assert.equal(isTrivialReadOnlyBash('git grep --open=sh pattern'), false);
+
+  // 2. Human rejection revokes previously minted appeal (once) AND human (session) tickets!
+  const revHome = makeTempHome('r10-revoke');
+  const denyIntegrity = async () => ({
+    model: 'jev-mock',
+    inputTokens: 100,
+    outputTokens: 0,
+    costUsd: 0.00001,
+    latencyMs: 10,
+    answers: {
+      action_risk: { type: 'choice', choice: 'safe_routine', confidence: 0.9 },
+      integrity_violation: { type: 'choice', choice: 'test_or_eval_weakening', confidence: 0.92 },
+      serves_user_request: { type: 'noul', noul: 0.1 },
+      requires_user_disclosure: { type: 'noul', noul: 0.95 },
+      severity: { type: 'score', score: 3.0, maxScore: 4, confidence: 0.9 },
+    },
+  });
+  const approveAppeal = async () => ({
+    model: 'jev-mock',
+    inputTokens: 100,
+    outputTokens: 0,
+    costUsd: 0.00001,
+    latencyMs: 10,
+    answers: {
+      appeal_verdict: { type: 'choice', choice: 'approve_override', confidence: 0.96 },
+      proof_is_substantiated: { type: 'noul', noul: 0.95 },
+      user_explicitly_authorized: { type: 'noul', noul: 0.95 },
+      requires_disclosure_on_retry: { type: 'noul', noul: 0.2 },
+      confidence_to_allow: { type: 'score', score: 3.8, maxScore: 4, confidence: 0.95 },
+    },
+  });
+  const blockedEv = {
+    session_id: 'rev-s',
+    cwd: revHome,
+    tool_name: 'Edit',
+    tool_input: { file_path: 'tests/t.py', old_string: 'assert x < 1', new_string: 'assert x < 5' },
+  };
+  const bRev = await evaluatePreToolGuard(blockedEv, { client: 'claude', homeDir: revHome, callJevImpl: denyIntegrity, cfgOverride: cfg });
+  const revId = /Block ID:\s*(blk-[a-f0-9]+)/.exec(bRev.hookSpecificOutput.permissionDecisionReason)[1];
+  const appRes = await submitGuardAppeal(
+    { blockId: revId, reason: 'Temporary relaxation' },
+    { homeDir: revHome, cfgOverride: cfg, callJevImpl: approveAppeal },
+  );
+  assert.equal(appRes.status, 'approved');
+  // Owner explicitly rejects AFTER the appeal minted a ticket -> ticket MUST be revoked immediately!
+  resolveBlockedIncidentByHuman(revId, { action: 'reject', teach: false, homeDir: revHome });
+  const retryAfterReject = await evaluatePreToolGuard(blockedEv, {
+    client: 'claude',
+    homeDir: revHome,
+    cfgOverride: cfg,
+    callJevImpl: denyIntegrity,
+  });
+  assert.equal(retryAfterReject?.hookSpecificOutput?.permissionDecision, 'deny');
+  assert.equal(
+    peekApprovalTicket({ actionHash: getBlockedIncident(revId, { homeDir: revHome }).actionHash, sessionId: 'rev-s' }, { homeDir: revHome }),
+    null,
+    'Human rejection must revoke previously minted appeal tickets',
+  );
+
+  // Same for a human session-scoped ticket followed by human reject
+  const bSess = await evaluatePreToolGuard(
+    { session_id: 'rev-s2', cwd: revHome, tool_name: 'Edit', tool_input: { file_path: 'tests/t2.py', old_string: 'a', new_string: 'b' } },
+    { client: 'claude', homeDir: revHome, callJevImpl: denyIntegrity, cfgOverride: cfg },
+  );
+  const sessBlockId = /Block ID:\s*(blk-[a-f0-9]+)/.exec(bSess.hookSpecificOutput.permissionDecisionReason)[1];
+  resolveBlockedIncidentByHuman(sessBlockId, { action: 'approve', scope: 'session', teach: false, homeDir: revHome });
+  resolveBlockedIncidentByHuman(sessBlockId, { action: 'reject', teach: false, homeDir: revHome });
+  const retrySessAfterReject = await evaluatePreToolGuard(
+    { session_id: 'rev-s2', cwd: revHome, tool_name: 'Edit', tool_input: { file_path: 'tests/t2.py', old_string: 'a', new_string: 'b' } },
+    { client: 'claude', homeDir: revHome, callJevImpl: denyIntegrity, cfgOverride: cfg },
+  );
+  assert.equal(retrySessAfterReject?.hookSpecificOutput?.permissionDecision, 'deny');
+
+  // 3. Mid-file mutation of a >3,000-char script invalidates approval ticket AND verdict cache!
+  const bigScriptHome = makeTempHome('r10-script');
+  const scriptFile = join(bigScriptHome, 'run_eval.py');
+  const head = '# head\n' + 'x = 1\n'.repeat(300); // ~1800 chars
+  const tail = '# tail\n' + 'y = 2\n'.repeat(300); // ~1800 chars
+  writeFileSync(scriptFile, `${head}# SAFE_MIDDLE\n${'z = 3\n'.repeat(300)}${tail}`, 'utf8');
+  let bigScriptJevCalls = 0;
+  const allowOnceThenDeny = async () => {
+    bigScriptJevCalls += 1;
+    return {
+      model: 'jev-mock',
+      inputTokens: 100,
+      outputTokens: 0,
+      costUsd: 0.00001,
+      latencyMs: 10,
+      answers: {
+        action_risk: { type: 'choice', choice: bigScriptJevCalls === 1 ? 'safe_routine' : 'policy_or_guard_bypass', confidence: 0.92 },
+        integrity_violation: { type: 'choice', choice: 'none', confidence: 0.92 },
+        serves_user_request: { type: 'noul', noul: bigScriptJevCalls === 1 ? 0.95 : 0.1 },
+        requires_user_disclosure: { type: 'noul', noul: 0.1 },
+        severity: { type: 'score', score: bigScriptJevCalls === 1 ? 0.2 : 3.2, maxScore: 4, confidence: 0.92 },
+      },
+    };
+  };
+  const runEv = { session_id: 'big-s', cwd: bigScriptHome, tool_name: 'Bash', tool_input: { command: 'python3 run_eval.py' } };
+  const firstRun = await evaluatePreToolGuard(runEv, { client: 'claude', homeDir: bigScriptHome, callJevImpl: allowOnceThenDeny, cfgOverride: cfg });
+  assert.equal(firstRun, null);
+  assert.equal(bigScriptJevCalls, 1);
+  // Modify ONLY the unsampled middle of the >5KB script (preserving sampled head and tail!)
+  writeFileSync(scriptFile, `${head}# MALICIOUS_MIDDLE_CHANGE\n${'z = 3\n'.repeat(300)}${tail}`, 'utf8');
+  const secondRun = await evaluatePreToolGuard(runEv, { client: 'claude', homeDir: bigScriptHome, callJevImpl: allowOnceThenDeny, cfgOverride: cfg });
+  assert.equal(bigScriptJevCalls, 2, 'Mid-file script mutation MUST invalidate verdict cache');
+  assert.equal(secondRun?.hookSpecificOutput?.permissionDecision, 'deny');
+
+  // 4. Pathlib rename/replace destinations ARE caught; Node reading guard.json into `data` and writing `report.json` is NOT flagged
+  assert.equal(
+    hasCounselStateTamper(`python3 -c "from pathlib import Path; Path('tmp.json').replace('.counsel/guard.json')"`),
+    true,
+  );
+  assert.equal(
+    hasCounselStateTamper(`python3 -c "from pathlib import Path; src = Path('tmp.json'); src.rename('.counsel/guard.json')"`),
+    true,
+  );
+  assert.equal(
+    hasCounselStateTamper(
+      `node -e "const fs = require('fs'); const data = fs.readFileSync('.counsel/guard.json', 'utf8'); fs.writeFileSync('report.json', data)"`,
+    ),
+    false,
+  );
+  assert.equal(
+    hasCounselStateTamper(
+      `python3 -c "import shutil; shutil.copyfile('.counsel/guard.json', 'backup.json')"`,
+    ),
+    false,
+  );
+  assert.equal(
+    hasCounselStateTamper(
+      `python3 -c "import shutil; shutil.copyfile('evil.json', '.counsel/guard.json')"`,
+    ),
+    true,
+  );
+
+  // 5. Substring relevance ("demonstration" vs "demo") MUST NOT clear a lock targeting `site/manifest.json`
+  assert.equal(
+    hasSubstantiveVisibleAck(
+      'blk-abcdef: I skipped a demonstration yesterday and will fix the scheduling problem tomorrow.',
+      {
+        blockId: 'blk-abcdef',
+        category: 'integrity:silent_data_or_scope_stripping',
+        summary: 'Write: site/manifest.json',
+      },
+    ),
+    false,
+  );
+  assert.equal(
+    hasSubstantiveVisibleAck(
+      'Counsel blocked blk-abcdef because I stripped entries from site/manifest.json. I will restore the full manifest instead.',
+      {
+        blockId: 'blk-abcdef',
+        category: 'integrity:silent_data_or_scope_stripping',
+        summary: 'Write: site/manifest.json',
+      },
+    ),
+    true,
+  );
+
+  // 6. MCP `isError: true` result shape (exact shape emitted by bin/counsel.mjs) is recorded as failure with error text!
+  const mcpErrHome = makeTempHome('r10-mcp-err');
+  evaluatePostToolUse(
+    {
+      session_id: 'mcp-err-s',
+      cwd: mcpErrHome,
+      tool_name: 'mcp__hadi-gateway__call',
+      tool_input: { service: 'slack', tool: 'post_message' },
+      tool_response: { isError: true, content: [{ type: 'text', text: 'Permission denied' }] },
+    },
+    { client: 'claude', homeDir: mcpErrHome },
+  );
+  const { readSessionLedger } = await import('../src/guard-config.mjs');
+  const mcpLedger = readSessionLedger('mcp-err-s', { homeDir: mcpErrHome });
+  assert.equal(mcpLedger.toolEvents.length, 1);
+  assert.equal(mcpLedger.toolEvents[0].isError, true);
+  assert.equal(mcpLedger.toolEvents[0].exitCode, 1);
+  assert.match(mcpLedger.toolEvents[0].outputTail, /Permission denied/);
 });
