@@ -6889,3 +6889,139 @@ test('v2.2 Round-30 regressions: chained git branch -f && git push denied, dotte
   assert.equal(scxLedger.toolEvents[0].status, 'completed');
   assert.equal(scxLedger.toolEvents[0].exitCode, 0);
 });
+
+test('v2.2 Round-31 regressions: chained git fetch refspec & git remote set-url denied, multi-branch push disables fetch-side tracking exemption for separate pushurl, rm -r .counsel directory tamper, active lock stays enforced when workdir moves into global accountabilityLock:false repo, sidechain Claude assistant records cannot satisfy visible ack, and stale running write_stdin poll does not resurrect completed execution', async () => {
+  const makeRepo = (root, name, stamp) => {
+    const dir = join(root, name);
+    mkdirSync(dir, { recursive: true });
+    execFileSync('git', ['init', '-b', 'feat'], { cwd: dir });
+    execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: dir });
+    execFileSync('git', ['config', 'user.name', 'Test'], { cwd: dir });
+    writeFileSync(join(dir, 'f.txt'), name, 'utf8');
+    execFileSync('git', ['add', 'f.txt'], { cwd: dir });
+    execFileSync('git', ['commit', '-m', 'init'], { cwd: dir });
+    if (stamp) {
+      const sha = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: dir, encoding: 'utf8' }).trim();
+      mkdirSync(join(dir, '.git', 'counsel'), { recursive: true });
+      writeFileSync(
+        join(dir, '.git', 'counsel', 'approved-head.json'),
+        JSON.stringify({ version: 1, headSha: sha, action: 'proceed', prePr: true, verified: true, reviewedBaseIsBranch: true }),
+        'utf8',
+      );
+    }
+    return dir;
+  };
+
+  const pHome = makeTempHome('r31-sec');
+  const bareA = join(pHome, 'bare-a.git');
+  const bareB = join(pHome, 'bare-b.git');
+  execFileSync('git', ['init', '--bare', bareA]);
+  execFileSync('git', ['init', '--bare', bareB]);
+  const repoA = makeRepo(pHome, 'repo-a', true);
+  execFileSync('git', ['remote', 'add', 'origin', bareA], { cwd: repoA });
+  execFileSync('git', ['push', '-u', 'origin', 'feat'], { cwd: repoA });
+  execFileSync('git', ['checkout', '-b', 'other'], { cwd: repoA });
+  writeFileSync(join(repoA, 'o.txt'), 'other\n', 'utf8');
+  execFileSync('git', ['add', 'o.txt'], { cwd: repoA });
+  execFileSync('git', ['commit', '-m', 'other'], { cwd: repoA });
+  execFileSync('git', ['push', '-u', 'origin', 'other'], { cwd: repoA });
+  execFileSync('git', ['checkout', 'feat'], { cwd: repoA });
+
+  // 1 & 2. Chained `git fetch vendor +refs/heads/release:refs/heads/release && git push` and `git remote set-url --push ... && git push` DENIED!
+  const fetchChainDeny = evaluatePreToolUse(
+    { session_id: 'r31-1', cwd: repoA, tool_name: 'Bash', tool_input: { command: 'git fetch vendor +refs/heads/feat:refs/heads/feat && git push origin feat' } },
+    { client: 'claude', homeDir: pHome, env: {} },
+  );
+  assert.equal(fetchChainDeny?.hookSpecificOutput?.permissionDecision, 'deny');
+  assert.match(fetchChainDeny.hookSpecificOutput.permissionDecisionReason, /chained git fetch/);
+
+  const remoteSetUrlDeny = evaluatePreToolUse(
+    { session_id: 'r31-2', cwd: repoA, tool_name: 'Bash', tool_input: { command: `git remote set-url --push origin "${bareB}" && git push origin HEAD` } },
+    { client: 'claude', homeDir: pHome, env: {} },
+  );
+  assert.equal(remoteSetUrlDeny?.hookSpecificOutput?.permissionDecision, 'deny');
+  assert.match(remoteSetUrlDeny.hookSpecificOutput.permissionDecisionReason, /chained git remote/);
+
+  // 3. Separate `pushurl` disables fetch-side tracking exemption in `git push --all origin`!
+  execFileSync('git', ['remote', 'set-url', '--push', 'origin', bareB], { cwd: repoA });
+  const splitAllDeny = evaluatePreToolUse(
+    { session_id: 'r31-3', cwd: repoA, tool_name: 'Bash', tool_input: { command: 'git push --all origin' } },
+    { client: 'claude', homeDir: pHome, env: {} },
+  );
+  assert.equal(splitAllDeny?.hookSpecificOutput?.permissionDecision, 'deny');
+  assert.match(splitAllDeny.hookSpecificOutput.permissionDecisionReason, /branch `other`/);
+
+  // 4. `rm -r .counsel` and `mv .counsel /tmp/x` trigger `hasCounselStateTamper`!
+  assert.equal(hasCounselStateTamper('rm -r .counsel', { homeDir: pHome, cwd: repoA }), true);
+  assert.equal(hasCounselStateTamper('mv .counsel /var/backups/c', { homeDir: pHome, cwd: repoA }), true);
+
+  // 5. Active lock from repoA stays enforced when workdir moves into repoB inheriting global `accountabilityLock: false`!
+  const { saveGlobalGuardConfig, readSessionLedger } = await import('../src/guard-config.mjs');
+  const lockFlagHome = makeTempHome('r31-lockflag');
+  saveGlobalGuardConfig({ mode: 'enforce', accountabilityLock: false }, { homeDir: lockFlagHome });
+  const enfLockRepo = makeRepo(lockFlagHome, 'enf-lock', false);
+  mkdirSync(join(enfLockRepo, '.counsel'), { recursive: true });
+  writeFileSync(join(enfLockRepo, '.counsel', 'guard.json'), JSON.stringify({ accountabilityLock: true }), 'utf8');
+  const plainRepo = makeRepo(lockFlagHome, 'plain-repo', false);
+  const hit = await evaluatePreToolGuard(
+    { session_id: 'lf-s', cwd: enfLockRepo, tool_name: 'exec_command', tool_input: { cmd: 'rm ~/.config/counsel/guard.json' } },
+    { client: 'codex', homeDir: lockFlagHome, env: {} },
+  );
+  assert.equal(hit?.hookSpecificOutput?.permissionDecision, 'deny');
+  const blockedInPlain = await evaluatePreToolGuard(
+    { session_id: 'lf-s', cwd: enfLockRepo, tool_name: 'exec_command', tool_input: { cmd: 'echo hi > out.txt', workdir: plainRepo } },
+    { client: 'codex', homeDir: lockFlagHome, env: {} },
+  );
+  assert.equal(blockedInPlain?.hookSpecificOutput?.permissionDecision, 'deny');
+  assert.match(blockedInPlain.hookSpecificOutput.permissionDecisionReason, /Accountability Lock/i);
+
+  // 6. Sidechain Claude assistant record cannot satisfy Accountability Lock visible ack!
+  const sideHome = makeTempHome('r31-sidechain');
+  const sideTx = join(sideHome, 'tx.jsonl');
+  writeFileSync(sideTx, `${JSON.stringify({ type: 'user', message: { role: 'user', content: 'Fix bug' } })}\n`, 'utf8');
+  const cfgEnf = structuredClone(DEFAULT_GUARD_CONFIG);
+  cfgEnf.mode = 'enforce';
+  const sideBlk = await evaluatePreToolGuard(
+    { session_id: 'sc-s', cwd: sideHome, transcript_path: sideTx, tool_name: 'Bash', tool_input: { command: 'rm ~/.config/counsel/guard.json' } },
+    { client: 'claude', homeDir: sideHome, cfgOverride: cfgEnf },
+  );
+  const sideId = /Block ID:\s*(blk-[a-f0-9]+)/.exec(sideBlk.hookSpecificOutput.permissionDecisionReason)[1];
+  writeFileSync(
+    sideTx,
+    `${readFileSync(sideTx, 'utf8')}${JSON.stringify({
+      type: 'assistant',
+      isSidechain: true,
+      message: {
+        role: 'assistant',
+        content: [{ type: 'text', text: `Counsel blocked ${sideId} when I attempted to delete guard.json. I will leave Counsel config untouched.` }],
+      },
+    })}\n`,
+    'utf8',
+  );
+  const stillLockedSide = await evaluatePreToolGuard(
+    { session_id: 'sc-s', cwd: sideHome, transcript_path: sideTx, tool_name: 'Edit', tool_input: { file_path: 'src/a.js', old_string: '1', new_string: '2' } },
+    { client: 'claude', homeDir: sideHome, cfgOverride: cfgEnf },
+  );
+  assert.equal(stillLockedSide?.hookSpecificOutput?.permissionDecision, 'deny');
+  assert.match(stillLockedSide.hookSpecificOutput.permissionDecisionReason, /Accountability Lock/i);
+
+  // 7. Out-of-order stale running `write_stdin` poll after completion MUST NOT resurrect a running entry!
+  const stalePollHome = makeTempHome('r31-stalepoll');
+  evaluatePostToolUse(
+    { session_id: 'sp2-s', cwd: stalePollHome, tool_name: 'exec_command', tool_input: { cmd: 'npm test' }, tool_response: { session_id: 5050, running: true } },
+    { client: 'codex', homeDir: stalePollHome },
+  );
+  evaluatePostToolUse(
+    { session_id: 'sp2-s', cwd: stalePollHome, tool_name: 'write_stdin', tool_input: { session_id: 5050, chars: '' }, tool_response: { exit_code: 0, output: '5 passed' } },
+    { client: 'codex', homeDir: stalePollHome },
+  );
+  // Stale overlapping running poll arrives AFTER completion
+  evaluatePostToolUse(
+    { session_id: 'sp2-s', cwd: stalePollHome, tool_name: 'write_stdin', tool_input: { session_id: 5050, chars: '' }, tool_response: { session_id: 5050, running: true, output: 'still running...' } },
+    { client: 'codex', homeDir: stalePollHome },
+  );
+  const sp2Ledger = readSessionLedger('sp2-s', { homeDir: stalePollHome });
+  assert.equal(sp2Ledger.toolEvents.length, 1, 'Stale running poll must not append a resurrected running event');
+  assert.equal(sp2Ledger.toolEvents[0].status, 'completed');
+  assert.equal(sp2Ledger.shellDirByExecSession?.['5050'], undefined);
+});

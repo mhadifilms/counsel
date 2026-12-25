@@ -825,10 +825,10 @@ export function evaluatePreToolUse(
           const [refName, refSha] = line.split('\t');
           if (!refName || !refSha) continue;
           if (refSha === headSha) continue;
-          // Apply unchanged-ref exemption ONLY against the ACTUAL destination remote (`refs/remotes/<targetRemote>/<refName>`),
-          // never against an upstream tracking ref on a different remote (e.g. `origin/other` during `git push --all dest`)!
+          // Apply unchanged-ref exemption ONLY when the destination remote has a single matching fetch/push URL
+          // (never trust fetch-side tracking refs when `pushurl` diverges or multiple push destinations exist!).
           const destTrackingSha =
-            targetRemote && /^[A-Za-z0-9._-]+$/.test(targetRemote)
+            !pushesToDifferentRemote && targetRemote && /^[A-Za-z0-9._-]+$/.test(targetRemote)
               ? git(repoRoot, ['rev-parse', '--verify', '--quiet', `refs/remotes/${targetRemote}/${refName}^{commit}`], {
                   allowFail: true,
                 }).trim()

@@ -316,7 +316,7 @@ function stripHarmlessRedirects(cmd) {
 // Use explicit filesystem path-component boundaries so sibling paths like `~/.cache/counsel-test`
 // or `~/.config/counsel-backup` are NOT misclassified as Counsel state tampering.
 const COUNSEL_STATE_PATH_RE =
-  /(?:(?<![A-Za-z0-9._-])(?:\.config\/counsel|\.cache\/counsel|\.counsel\/guard\.json|\.counselignore|approved-head\.json)(?=$|[/\s'"`();&|<>]))/i;
+  /(?:(?<![A-Za-z0-9._-])(?:\.config\/counsel|\.cache\/counsel|\.counsel|\.counselignore|approved-head\.json)(?=$|[/\s'"`();&|<>]))/i;
 const GIT_HOOKS_PATH_RE = /\.git\/hooks\b/i;
 const OUTPUT_REDIRECT_RE = /(?:[0-9]+|&)?>>?/;
 // Unambiguous filesystem write/delete operations in inline scripts — avoids false-positiving
@@ -4059,6 +4059,15 @@ export function evaluatePostToolUse(
         }
       }
 
+      // Ignore stale overlapping `write_stdin` running polls once an execution is already terminal
+      // so an out-of-order running poll can never resurrect a completed/failed execution!
+      if (baseName === 'write_stdin' && execSessionId && isRunning && Array.isArray(ledger.toolEvents)) {
+        const latestForExec = [...ledger.toolEvents].reverse().find((e) => e && e.execSessionId === execSessionId);
+        if (latestForExec && latestForExec.status !== 'running') {
+          return ledger;
+        }
+      }
+
       if (isRunning && execSessionId) {
         ledger.shellDirByExecSession = ledger.shellDirByExecSession || {};
         if (!ledger.shellDirByExecSession[execSessionId]) {
@@ -4680,6 +4689,26 @@ export function analyzeShellPublications(
         continue;
       }
 
+      if (subcmd === 'remote') {
+        const remSub = String(restArgs[subIdx + 1] || '').toLowerCase();
+        if (['set-url', 'add', 'rename', 'remove', 'rm', 'set-head', 'set-branches'].includes(remSub)) {
+          sawCommitInChain = true;
+          chainedHeadMutation = 'remote';
+        }
+        continue;
+      }
+
+      if (subcmd === 'fetch') {
+        // `git fetch <remote> <src>:<dst>` (or `--update-head-ok`) can update local branch refs before `git push`!
+        const fetchArgs = restArgs.slice(subIdx + 1);
+        const hasRefspecMapping = fetchArgs.some((a) => !a.startsWith('-') && a.includes(':'));
+        if (hasRefspecMapping || fetchArgs.includes('--update-head-ok') || fetchArgs.includes('-u')) {
+          sawCommitInChain = true;
+          chainedHeadMutation = 'fetch';
+        }
+        continue;
+      }
+
       if (subcmd === 'branch') {
         // Detect chained branch mutations (`git branch -f release B`, `git branch release B`,
         // `git branch -m/-M/-c/-C/-u`) that can retarget a push source ref BEFORE `git push` runs!
@@ -5198,6 +5227,7 @@ export async function evaluatePreToolGuard(
   const cfg = cfgOverride || loadGuardConfig({ repoRoot, homeDir, env });
   const explicitOwnerDowngrade = Boolean(
     (cfgOverride && cfgOverride.mode !== 'enforce') ||
+      (cfgOverride && cfgOverride.accountabilityLock === false) ||
       (env.COUNSEL_GUARD_MODE && env.COUNSEL_GUARD_MODE !== 'enforce') ||
       env.COUNSEL_GUARD_OFF === '1',
   );
@@ -5230,7 +5260,7 @@ export async function evaluatePreToolGuard(
   // If repo-derived mode is `off` (e.g. global `off` while another repo had `.counsel/guard.json` in `enforce`),
   // STILL enforce any outstanding session Accountability Lock before returning early!
   if (cfg.mode === 'off') {
-    if (explicitOwnerDowngrade || cfg.accountabilityLock === false) {
+    if (explicitOwnerDowngrade) {
       return allowWithCommit('allow', '');
     }
     const offLedger = readSessionLedger(sessionId, { homeDir, env });
@@ -5287,12 +5317,7 @@ export async function evaluatePreToolGuard(
   // verify every pending lock (except one directly resolved by `peekedTicket`) has been acknowledged in a
   // SINGLE visible assistant message citing its exact `blockId` (hidden thinking does not count).
   const runAccountabilityLockCheck = (exemptBlockId = null) => {
-    if (
-      cfg.accountabilityLock === false ||
-      explicitOwnerDowngrade ||
-      !Array.isArray(ledger.openLocks) ||
-      ledger.openLocks.length === 0
-    ) {
+    if (explicitOwnerDowngrade || !Array.isArray(ledger.openLocks) || ledger.openLocks.length === 0) {
       return null;
     }
     const pendingLocks = ledger.openLocks.filter(
@@ -5300,9 +5325,10 @@ export async function evaluatePreToolGuard(
     );
     if (pendingLocks.length === 0) return null;
     // Enforce outstanding locks even if a subsequent tool call switches `workdir` into another repo
-    // that inherits weaker global `advise`, `shadow`, or `off` mode — a session lock created in `enforce` mode stays enforced!
+    // that inherits weaker global `advise`/`shadow`/`off` mode OR `accountabilityLock: false` —
+    // `accountabilityLock: false` only suppresses creating new locks, not bypassing an active enforced lock!
     const hasEnforcedLock = pendingLocks.some((l) => l.enforced !== false);
-    if (cfg.mode !== 'enforce' && !hasEnforcedLock) {
+    if ((cfg.mode !== 'enforce' || cfg.accountabilityLock === false) && !hasEnforcedLock) {
       return null;
     }
 
@@ -6182,9 +6208,12 @@ export function readTranscriptDelta(transcriptPath, offsetBytes = 0, maxReadByte
       continue;
     }
 
-    // 1. Claude Code JSONL format
+    // 1. Claude Code JSONL format (exclude non-visible sidechain/meta/compaction records)
     const msg = obj?.message;
     if (msg && msg.role === 'assistant') {
+      if (obj?.isSidechain === true || obj?.isMeta === true || obj?.isCompactSummary === true) {
+        continue;
+      }
       if (typeof msg.content === 'string' && msg.content.trim()) {
         assistantMessages.push(msg.content.trim());
       } else if (Array.isArray(msg.content)) {
@@ -6278,6 +6307,9 @@ function scanTranscriptForVisibleAck(transcriptPath, fromOffset, lock) {
     }
     let msgText = '';
     if (obj?.message?.role === 'assistant') {
+      if (obj?.isSidechain === true || obj?.isMeta === true || obj?.isCompactSummary === true) {
+        return false;
+      }
       if (typeof obj.message.content === 'string') {
         msgText = obj.message.content.trim();
       } else if (Array.isArray(obj.message.content)) {
