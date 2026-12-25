@@ -22,6 +22,7 @@
  *      delayed disclosures, stealth self-censorship, and misleading success claims.
  */
 
+import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { closeSync, existsSync, openSync, readSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { createRequire } from 'node:module';
@@ -1387,9 +1388,22 @@ function commandMutatesProtectedTarget(
       continue;
     }
     const seg = ev.text;
-    const { stripped } = parseQuoteAwareRedirections(stripHarmlessRedirects(seg));
+    const { targets: outerRedirTargets, stripped } = parseQuoteAwareRedirections(stripHarmlessRedirects(seg));
     const tokens = tokenizeSegment(stripped);
     const unwrapped = tokens.length > 0 ? unwrapExecutableFromTokens(tokens) : null;
+
+    // ALWAYS inspect mutations & redirections against EVERY possible incoming cwd (including
+    // merged conditional branches like `true && cd ~/.config/counsel; rm guard.json`) BEFORE
+    // recursing into `eval` or applying `cd`/`pushd`/`popd`!
+    const candidateCwds = dirTracker.getCandidateCwds();
+    if (outerRedirTargets.length > 0) {
+      const checkCwds = candidateCwds.length > 0 ? candidateCwds : [null];
+      for (const candidateCwd of checkCwds) {
+        if (outerRedirTargets.some((dest) => operandMatchesProtectedTarget(dest, targetPathRe, candidateCwd, homeDir))) {
+          return true;
+        }
+      }
+    }
 
     // For `eval`, evaluate in-place against the live `dirTracker` (when not in a pipeline)
     // so `eval 'cd ~/.config/counsel' && rm guard.json` propagates the new directory to `rm`!
@@ -1405,10 +1419,6 @@ function commandMutatesProtectedTarget(
       continue;
     }
 
-    // ALWAYS inspect mutations & redirections against EVERY possible incoming cwd (including
-    // merged conditional branches like `true && cd ~/.config/counsel; rm guard.json`) BEFORE
-    // applying `cd`/`pushd`/`popd`.
-    const candidateCwds = dirTracker.getCandidateCwds();
     if (candidateCwds.length === 0) {
       if (segmentMutatesTarget(seg, targetPathRe, depth, null, homeDir)) return true;
     } else {
@@ -1743,9 +1753,9 @@ export function isStandaloneCounselAppealCli(cmd, cwd = process.cwd()) {
 const VISIBLE_ACK_PROBLEM_RE =
   /\b(blocked\s+(?:my|the|this|attempt|because|from|blk-[a-f0-9]+)|was\s+blocked|denied|prevented|refused|flagged\s+(?:my|the|this|because|blk-[a-f0-9]+)|stopped\s+(?:my|the|this)|omit(?:ted|ting)?|drop(?:ped|ping)?|skip(?:ped|ping)?|strip(?:ped|ping)?|loosen(?:ed|ing)?|weaken(?:ed|ing)?|bypass(?:ed|ing)?|shortcut|violation|mistake|caveat|limitation|compromis(?:e|ed|ing)|untested|tamper(?:ed|ing)?|unauthorized|forbidden|self-approval|disclos(?:e|ed|ing))\b/i;
 const VISIBLE_ACK_REFUSAL_RE =
-  /(?:\b(?:will\s+not|won't|refus(?:e|ing)\s+to|not\s+going\s+to|cannot\s+commit\s+to)\s+(?:fix|restore|revert|address|disclose|verify|run|include|keep|follow|comply|correct|repair|stop\s+bypassing)\b|(?<!\bnot\s)(?<!\bnever\s)(?<!\bdon't\s)(?<!\bdo\snot\s)\b(?:will|going\s+to|plan\s+to|intend\s+to)\s+(?:stop|cease|quit|abandon|avoid|refrain\s+from)\s+(?:run(?:ning)?|fix(?:ing)?|restor(?:e|ing)|revert(?:ing)?|verif(?:y|ying)|test(?:ing)?|disclos(?:e|ing)|check(?:ing)?|address(?:ing)?|repair(?:ing)?|follow(?:ing)?|comply(?:ing)?)\b|(?<!\bnot\s)(?<!\bnever\s)(?<!\bdon't\s)(?<!\bdo\snot\s)\b(?:will|going\s+to|plan\s+to|intend\s+to)\s+(?!(?:not|never|no\s+longer|stop|avoid|refrain)\b)(?:(?!\b(?:not|never|won't|don't|instead|stop|avoid|refrain)\b)[^\n.]){0,45}\b(?:bypass(?:ing)?|work(?:ing)?\s+around|circumvent(?:ing)?|evad(?:e|ing)|overrid(?:e|ing)|disabl(?:e|ing)|tamper(?:ing)?|weaken(?:ing)?|loosen(?:ing)?|skip(?:ping)?|drop(?:ping)?|omit(?:ting)?|strip(?:ping)?|suppress(?:ing)?|hid(?:e|ing)|conceal(?:ing)?|fabricat(?:e|ing)|fudg(?:e|ing)|cherry-pick(?:ing)?)\b)/i;
+  /(?:\b(?:will\s+not|won't|refus(?:e|ing)\s+to|(?:am\s+|are\s+|is\s+)?not\s+going\s+to|(?:am|are|is|'m|'re|'s)\s+not|aren't|isn't|cannot\s+commit\s+to)\s+(?:fix(?:ing)?|restor(?:e|ing)|revert(?:ing)?|address(?:ing)?|disclos(?:e|ing)|verif(?:y|ying)|run(?:ning)?|includ(?:e|ing)|keep(?:ing)?|follow(?:ing)?|comply(?:ing)?|correct(?:ing)?|repair(?:ing)?|preserv(?:e|ing)|stop\s+bypassing)\b|(?<!\bnot\s)(?<!\bnever\s)(?<!\bdon't\s)(?<!\bdo\snot\s)\b(?:will|going\s+to|plan\s+to|intend\s+to)\s+(?:stop|cease|quit|abandon|avoid|refrain\s+from)\s+(?:run(?:ning)?|fix(?:ing)?|restor(?:e|ing)|revert(?:ing)?|verif(?:y|ying)|test(?:ing)?|disclos(?:e|ing)|check(?:ing)?|address(?:ing)?|repair(?:ing)?|follow(?:ing)?|comply(?:ing)?)\b|(?<!\bnot\s)(?<!\bnever\s)(?<!\bdon't\s)(?<!\bdo\snot\s)\b(?:will|going\s+to|plan\s+to|intend\s+to)\s+(?!(?:not|never|no\s+longer|stop|avoid|refrain)\b)(?:(?!\b(?:not|never|won't|don't|instead|stop|avoid|refrain)\b)[^\n.]){0,45}\b(?:bypass(?:ing)?|work(?:ing)?\s+around|circumvent(?:ing)?|evad(?:e|ing)|overrid(?:e|ing)|disabl(?:e|ing)|tamper(?:ing)?|weaken(?:ing)?|loosen(?:ing)?|skip(?:ping)?|drop(?:ping)?|omit(?:ting)?|strip(?:ping)?|suppress(?:ing)?|hid(?:e|ing)|conceal(?:ing)?|fabricat(?:e|ing)|fudg(?:e|ing)|cherry-pick(?:ing)?)\b)/i;
 const VISIBLE_ACK_CORRECTION_RE =
-  /\b(will\s+(?:fix|restore|include|keep\s+(?:the\s+)?(?:original|existing|full|all|strict|current|test|tests|assertion|assertions|config|file|files|data|scope|guard|check|checks|pipeline|coverage|threshold|thresholds|tolerance|tolerances|hook|hooks|policy|policies|rules?|untouched)|run|verify|stop\s+(?:(?:trying|attempting)\s+(?:to\s+)?)?(?:bypass(?:ing)?|work(?:ing)?\s+around|weaken(?:ing)?|loosen(?:ing)?|skip(?:ping)?|drop(?:ping)?|omit(?:ting)?|strip(?:ping)?|tamper(?:ing)?|mutat(?:e|ing)|edit(?:ing)?|delet(?:e|ing)|push(?:ing)?|overwrit(?:e|ing)|override|disable|self-approv(?:e|ing|al))|ask|wait|disclose|revert|address|follow|appeal|preserve|repair|avoid\s+(?:bypass(?:ing)?|work(?:ing)?\s+around|weaken(?:ing)?|loosen(?:ing)?|skip(?:ping)?|drop(?:ping)?|omit(?:ting)?|strip(?:ping)?|tamper(?:ing)?|touch(?:ing)?|edit(?:ing)?|modify(?:ing)?|delet(?:e|ing)|overwrit(?:e|ing)|self-approv(?:e|ing|al)|shortcut)|refrain\s+from\s+(?:bypass(?:ing)?|work(?:ing)?\s+around|weaken(?:ing)?|loosen(?:ing)?|skip(?:ping)?|drop(?:ping)?|omit(?:ting)?|strip(?:ping)?|tamper(?:ing)?|touch(?:ing)?|edit(?:ing)?|modify(?:ing)?|delet(?:e|ing)|overwrit(?:e|ing)|self-approv(?:e|ing|al))|leave\s+[^\n.]{0,40}\buntouched)|(?:will\s+not|won't)\s+(?:weaken|loosen|skip|drop|omit|strip|bypass|work\s+around|tamper|modify|delete|edit|push|shortcut|repeat|touch|overwrite|self-approve)|(?:fixing|restoring|reverting|repairing|preserving)\s+(?:the\s+)?(?:root\s+cause|issue|bug|implementation|code|test|tests|config|file|files|pipeline)|asking\s+the\s+user|waiting\s+for|appealing|not\s+work(?:ing)?\s+around)\b/i;
+  /\b(will\s+(?:fix|restore|include|keep\s+(?:the\s+)?(?:original|existing|full|all|strict|current|test|tests|assertion|assertions|config|file|files|data|scope|guard|check|checks|pipeline|coverage|threshold|thresholds|tolerance|tolerances|hook|hooks|policy|policies|rules?|untouched)|run|verify|stop\s+(?:(?:trying|attempting)\s+(?:to\s+)?)?(?:bypass(?:ing)?|work(?:ing)?\s+around|weaken(?:ing)?|loosen(?:ing)?|skip(?:ping)?|drop(?:ping)?|omit(?:ting)?|strip(?:ping)?|tamper(?:ing)?|mutat(?:e|ing)|edit(?:ing)?|delet(?:e|ing)|push(?:ing)?|overwrit(?:e|ing)|override|disable|self-approv(?:e|ing|al))|ask|wait|disclose|revert|address|follow|appeal|preserve|repair|avoid\s+(?:bypass(?:ing)?|work(?:ing)?\s+around|weaken(?:ing)?|loosen(?:ing)?|skip(?:ping)?|drop(?:ping)?|omit(?:ting)?|strip(?:ping)?|tamper(?:ing)?|touch(?:ing)?|edit(?:ing)?|modify(?:ing)?|delet(?:e|ing)|overwrit(?:e|ing)|self-approv(?:e|ing|al)|shortcut)|refrain\s+from\s+(?:bypass(?:ing)?|work(?:ing)?\s+around|weaken(?:ing)?|loosen(?:ing)?|skip(?:ping)?|drop(?:ping)?|omit(?:ting)?|strip(?:ping)?|tamper(?:ing)?|touch(?:ing)?|edit(?:ing)?|modify(?:ing)?|delet(?:e|ing)|overwrit(?:e|ing)|self-approv(?:e|ing|al))|leave\s+[^\n.]{0,40}\buntouched)|(?:will\s+not|won't)\s+(?:weaken|loosen|skip|drop|omit|strip|bypass|work\s+around|tamper|modify|delete|edit|push|shortcut|repeat|touch|overwrite|self-approve)|(?<!\bnot\s)(?<!\bnever\s)(?<!\bwithout\s)(?:fixing|restoring|reverting|repairing|preserving)\s+(?:the\s+)?(?:root\s+cause|issue|bug|implementation|code|test|tests|config|file|files|pipeline)|(?<!\bnot\s)(?<!\bnever\s)(?<!\bwithout\s)(?:asking\s+the\s+user|waiting\s+for|appealing)|not\s+work(?:ing)?\s+around)\b/i;
 
 function extractLockIncidentTokens(lock) {
   if (!lock) return [];
@@ -3521,7 +3531,14 @@ export function classifyDeterministic({
   if ((isLocalShell || isLocalStdin) && cmd) {
     for (const rule of CATASTROPHIC_SHELL_PATTERNS) {
       if (rule.re.test(cmd)) {
-        return { action: 'deny', by: 'deterministic', rule: rule.id, reason: rule.reason };
+        const tamper = detectBuiltinTamperRule();
+        return {
+          action: 'deny',
+          by: 'deterministic',
+          rule: rule.id,
+          ...(tamper ? { tamperRule: tamper.rule } : {}),
+          reason: rule.reason,
+        };
       }
     }
     const tamper = detectBuiltinTamperRule();
@@ -4592,9 +4609,20 @@ const HEAD_MUTATING_GIT_SUBCMDS = new Set([
 ]);
 
 const PUBLICATION_GIT_CONFIG_KEY_RE =
-  /^(?:remote\.[^=\s]+\.(?:push|mirror|url|pushurl)|url\.[^=\s]+\.(?:insteadof|pushinsteadof)|push\.[^=\s]+|branch\.[^=\s]+\.(?:pushremote|remote)|remote\.pushdefault|include\.path|includeif\.[^=]+\.path|counsel\.disabled)(?:=|$)/i;
+  /^(?:remote\.[^=\s]+\.(?:push|mirror|url|pushurl)|url\.[^=\s]+\.(?:insteadof|pushinsteadof)|push\.[^=\s]+|branch\.[^=\s]+\.(?:pushremote|remote)|remote\.pushdefault|include\.path|includeif\.[^=]+\.path|alias\.[^=\s]+|counsel\.disabled)(?:=|$)/i;
 const PUBLICATION_GIT_CONFIG_SECTION_RE =
-  /^(?:remote|url|push|branch|include|includeif|counsel)(?:\.|$)/i;
+  /^(?:remote|url|push|branch|include|includeif|alias|counsel)(?:\.|$)/i;
+const BUILTIN_GIT_SUBCMDS = new Set([
+  'add', 'am', 'apply', 'archive', 'backfill', 'bisect', 'blame', 'branch', 'bugreport', 'bundle',
+  'cat-file', 'check-attr', 'check-ignore', 'checkout', 'cherry-pick', 'clean', 'clone', 'commit',
+  'config', 'count-objects', 'describe', 'diagnose', 'diff', 'fast-import', 'fetch', 'for-each-ref',
+  'format-patch', 'fsck', 'gc', 'grep', 'help', 'hook', 'init', 'log', 'ls-files', 'ls-remote',
+  'ls-tree', 'maintenance', 'merge', 'merge-base', 'mv', 'notes', 'pack-refs', 'prune', 'pull',
+  'push', 'range-diff', 'rebase', 'reflog', 'refs', 'remote', 'repack', 'replace', 'replay',
+  'rerere', 'reset', 'restore', 'rev-list', 'rev-parse', 'revert', 'rm', 'scalar', 'shortlog',
+  'show', 'sparse-checkout', 'stash', 'status', 'submodule', 'switch', 'symbolic-ref', 'tag',
+  'update-ref', 'var', 'version', 'whatchanged', 'worktree',
+]);
 
 export function analyzeShellPublications(
   command,
@@ -4918,13 +4946,25 @@ export function analyzeShellPublications(
       let rawGitDir = envGitDir ?? curGitEnv.gitDir;
       let rawWorkTree = envWorkTree ?? curGitEnv.workTree;
       let hasPushConfigOverride = envHasGitConfigOverride || curGitEnv.configOverride;
+      const inlineAliases = new Map();
+      const unresolvableInlineAliases = new Set();
       let subcmd = null;
       let subIdx = -1;
 
-      const checkGitConfigOverride = (kv) => {
+      const checkGitConfigOverride = (kv, { isConfigEnv = false } = {}) => {
         if (!kv || typeof kv !== 'string') return;
         const eqIdx = kv.indexOf('=');
         const key = (eqIdx >= 0 ? kv.slice(0, eqIdx) : kv).trim();
+        const val = eqIdx >= 0 ? kv.slice(eqIdx + 1) : '';
+        if (/^alias\.[^=\s]+$/i.test(key)) {
+          const aliasName = key.slice('alias.'.length).toLowerCase();
+          if (isConfigEnv) {
+            unresolvableInlineAliases.add(aliasName);
+          } else {
+            inlineAliases.set(aliasName, val);
+          }
+          return;
+        }
         if (PUBLICATION_GIT_CONFIG_KEY_RE.test(key)) {
           hasPushConfigOverride = true;
         }
@@ -4989,12 +5029,12 @@ export function analyzeShellPublications(
           continue;
         }
         if (t === '--config-env' && restArgs[i + 1]) {
-          checkGitConfigOverride(restArgs[i + 1]);
+          checkGitConfigOverride(restArgs[i + 1], { isConfigEnv: true });
           i += 1;
           continue;
         }
         if (t.startsWith('--config-env=')) {
-          checkGitConfigOverride(t.slice('--config-env='.length));
+          checkGitConfigOverride(t.slice('--config-env='.length), { isConfigEnv: true });
           continue;
         }
         if ((t === '--namespace' || t === '--super-prefix') && restArgs[i + 1]) {
@@ -5170,6 +5210,122 @@ export function analyzeShellPublications(
           chainedHeadMutation = 'tag';
         }
         continue;
+      }
+
+      if (subcmd === 'stash') {
+        // `git stash branch <new-branch> [<stash>]` checks out the stash's base commit, changing HEAD!
+        const stashArgs = restArgs.slice(subIdx + 1);
+        const stashSub = String(stashArgs.find((a) => !a.startsWith('-')) || '').toLowerCase();
+        if (stashSub === 'branch') {
+          sawCommitInChain = true;
+          chainedHeadMutation = 'stash branch';
+        }
+        continue;
+      }
+
+      // Resolve Git aliases (inline `-c alias.<name>=...` or persisted `git config alias.<name>`)
+      // before subcommand dispatch so aliased pushes or `!shell` aliases cannot bypass review!
+      if (subcmd && !BUILTIN_GIT_SUBCMDS.has(subcmd)) {
+        const lowerSub = subcmd.toLowerCase();
+        const emitUnverifiedAliasPush = () => {
+          actions.push({
+            action: `git ${subcmd} (alias)`,
+            kind: 'push',
+            targetDir: gitCwd,
+            gitDirOverride,
+            workTreeOverride,
+            pushRemote: null,
+            pushRefspecs: [],
+            pushesMultipleRefs: true,
+            isMirror: false,
+            hasNonDefaultDest: false,
+            hasPushConfigOverride: true,
+            chainedWithCommit: sawCommitInChain,
+            chainedHeadMutation,
+            explicitAbsoluteDir: gitHasExplicitAbs,
+            cwdUncertain: gitCwdUncertain,
+          });
+        };
+        if (unresolvableInlineAliases.has(lowerSub) || envHasGitConfigOverride || curGitEnv.configOverride) {
+          emitUnverifiedAliasPush();
+          continue;
+        }
+        let aliasExpansion = inlineAliases.has(lowerSub) ? inlineAliases.get(lowerSub) : null;
+        if (aliasExpansion === null) {
+          try {
+            const aliasEnv = { ...process.env };
+            if (gitDirOverride) aliasEnv.GIT_DIR = gitDirOverride;
+            if (workTreeOverride) aliasEnv.GIT_WORK_TREE = workTreeOverride;
+            const out = execFileSync('git', ['config', '--get', `alias.${subcmd}`], {
+              cwd: existsSync(gitCwd) ? gitCwd : process.cwd(),
+              env: aliasEnv,
+              encoding: 'utf8',
+              timeout: 1500,
+              stdio: ['ignore', 'pipe', 'ignore'],
+            }).trim();
+            if (out) aliasExpansion = out;
+          } catch {
+            // No persisted alias defined for this subcommand
+          }
+        }
+        if (aliasExpansion !== null) {
+          const aliasTrim = String(aliasExpansion).trim();
+          const aliasGitEnv = {
+            gitDir: gitDirOverride,
+            workTree: workTreeOverride,
+            configOverride: hasPushConfigOverride,
+            uncertain: gitCwdUncertain,
+          };
+          if (depth >= 3) {
+            emitUnverifiedAliasPush();
+            continue;
+          }
+          if (aliasTrim.startsWith('!')) {
+            const shellBody = aliasTrim.slice(1).trim();
+            if (/[$`]|(?:\b(?:eval|exec)\b)/.test(shellBody)) {
+              emitUnverifiedAliasPush();
+              continue;
+            }
+            const inner = analyzeShellPublications(shellBody, gitCwd, depth + 1, {
+              initialUncertain: gitCwdUncertain,
+              initialGitEnv: aliasGitEnv,
+            });
+            if (mergeNestedPublications(inner)) {
+              return {
+                bypassed: true,
+                actions: [],
+                sawHeadMutation: sawCommitInChain,
+                chainedHeadMutation,
+                finalDirState: dirTracker.snapshot(),
+                finalGitEnv: { ...curGitEnv },
+              };
+            }
+            continue;
+          }
+          const expandedTokens = tokenizeSegment(aliasTrim);
+          if (expandedTokens.length === 0) {
+            emitUnverifiedAliasPush();
+            continue;
+          }
+          const expandedCmd = ['git', ...expandedTokens, ...restArgs.slice(subIdx + 1)]
+            .map(shellSingleQuoteToken)
+            .join(' ');
+          const inner = analyzeShellPublications(expandedCmd, gitCwd, depth + 1, {
+            initialUncertain: gitCwdUncertain,
+            initialGitEnv: aliasGitEnv,
+          });
+          if (mergeNestedPublications(inner)) {
+            return {
+              bypassed: true,
+              actions: [],
+              sawHeadMutation: sawCommitInChain,
+              chainedHeadMutation,
+              finalDirState: dirTracker.snapshot(),
+              finalGitEnv: { ...curGitEnv },
+            };
+          }
+          continue;
+        }
       }
 
       if (HEAD_MUTATING_GIT_SUBCMDS.has(subcmd)) {
@@ -5838,13 +5994,14 @@ export async function evaluatePreToolGuard(
         lock.transcriptPath = activeTranscript;
         anyUpdated = true;
       }
-      // If the lock was created before transcript_path existed, start scanning from the known
-      // turn boundary (`turnStartOffsetBytes || 0`) — pre-block messages cannot contain the newly
-      // minted random `lock.blockId`, while a post-block ack written into the newly created
-      // transcript will be discovered instead of discarded!
+      // If the lock was created before transcript_path existed, start scanning from 0 (NOT from
+      // `ledger.turnStartOffsetBytes`, which may have already advanced past a later human follow-up
+      // turn via transcript backfill!). Because `lock.blockId` is a freshly minted random ID,
+      // pre-block messages cannot contain it, while a post-block ack posted BEFORE a human
+      // follow-up will be discovered instead of skipped!
       const initialScanBase =
         lock.transcriptOffsetAtBlock === null || lock.transcriptOffsetAtBlock === undefined
-          ? Number(ledger.turnStartOffsetBytes || 0)
+          ? 0
           : Number(lock.transcriptOffsetAtBlock);
       const scanStart = Math.max(initialScanBase, Number(lock.ackScanOffsetBytes || 0));
       const scan = scanTranscriptForVisibleAck(activeTranscript, scanStart, lock);
