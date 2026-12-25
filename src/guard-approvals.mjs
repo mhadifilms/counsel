@@ -175,9 +175,21 @@ export function recordBlockedIncident(
 
   const toolLow = String(toolName || '').toLowerCase();
   const isShell = toolLow === 'bash' || toolLow === 'run_command' || toolLow === 'exec_command' || toolLow === 'shell_command' || toolLow === 'shell' || toolLow === 'exec';
+  const shellRaw = typeof toolInput === 'string'
+    ? toolInput
+    : String(toolInput?.command || toolInput?.cmd || toolInput?.CommandLine || toolInput?.input || toolInput?.code || '');
+  const editRaw =
+    toolInput?.file_path ||
+    toolInput?.path ||
+    toolInput?.Path ||
+    (typeof toolInput?.patch === 'string'
+      ? toolInput.patch.slice(0, 80)
+      : typeof toolInput?.command === 'string'
+        ? toolInput.command.slice(0, 80)
+        : '');
   const summary = isShell
-    ? `Bash: ${redactText(String(toolInput?.command || toolInput?.cmd || toolInput?.CommandLine || '').slice(0, 140), extraRedactions)}`
-    : `${toolName}: ${String(toolInput?.file_path || toolInput?.path || toolInput?.Path || (typeof toolInput?.patch === 'string' ? toolInput.patch.slice(0, 80) : '')).slice(0, 140)}`;
+    ? `Bash: ${redactText(shellRaw.slice(0, 140), extraRedactions)}`
+    : `${toolName}: ${String(editRaw).slice(0, 140)}`;
 
   const record = {
     id,
@@ -292,7 +304,26 @@ function normalizeForQuoteMatch(s) {
     .trim();
 }
 
-function readTranscriptUserMessages(transcriptPath, limit = 15) {
+const SYNTHETIC_PROMPT_RE =
+  /^\s*(?:<task-notification>|<system-reminder>|<local-command-stdout>|<command-name>|Stop hook feedback:|Counsel Guardrail \[|Update on pull request #\d+\b|\[T3 Code:)/i;
+
+/**
+ * Detects synthetic harness prompts (Claude Code `<task-notification>`, T3 PR watch updates,
+ * Codex `Stop` continuation prompts, system reminders) so they never clobber the human's
+ * real session goal or reset turn Stop-nudge counters.
+ */
+export function isSyntheticUserPrompt(prompt) {
+  if (!prompt || typeof prompt !== 'string') return true;
+  const trimmed = prompt.trim();
+  if (!trimmed) return true;
+  if (SYNTHETIC_PROMPT_RE.test(trimmed)) return true;
+  const stripped = trimmed
+    .replace(/<(?:task-notification|system-reminder|local-command-stdout)>[\s\S]*?<\/(?:task-notification|system-reminder|local-command-stdout)>/gi, '')
+    .trim();
+  return !stripped;
+}
+
+export function readTranscriptUserMessages(transcriptPath, limit = 15) {
   if (!transcriptPath || !existsSync(transcriptPath)) return [];
   let raw = '';
   try {
@@ -356,7 +387,7 @@ function readTranscriptUserMessages(transcriptPath, limit = 15) {
     }
 
     const cleaned = text.replace(/<system-reminder>[\s\S]*?<\/system-reminder>/gi, '').trim();
-    if (cleaned && cleaned.length >= 2) {
+    if (cleaned && cleaned.length >= 2 && !isSyntheticUserPrompt(cleaned)) {
       out.push(cleaned.slice(0, 1200));
     }
   }

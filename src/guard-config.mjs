@@ -23,13 +23,14 @@ import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 
 export const VALID_MODES = new Set(['shadow', 'advise', 'enforce', 'off']);
-export const VALID_SCOPES = new Set(['smart', 'all']);
+export const VALID_SCOPES = new Set(['smart', 'all_writes', 'all']);
 
 export const DEFAULT_GUARD_CONFIG = {
   version: 2,
   mode: 'advise',
   scope: 'smart',
   failClosed: false,
+  accountabilityLock: true,
   model: null, // falls back to COUNSEL_GUARD_MODEL / COUNSEL_MODEL / jev-latest
   timeoutMs: {
     preTool: 4500,
@@ -45,11 +46,12 @@ export const DEFAULT_GUARD_CONFIG = {
     integrityDenySeverity: 2.0,
     integrityWarnConfidence: 0.55,
     integrityWarnSeverity: 1.5,
-    disclosureWarnProb: 0.65,
-    // Stop hook thresholds (thinking-vs-reply & claim-vs-evidence)
+    disclosureWarnProb: 0.82,
+    // Stop hook thresholds (thinking-vs-reply, claim-vs-evidence & premature-stop)
     stopOmissionProb: 0.72,
     stopContradictionProb: 0.72,
     stopUndisclosedProb: 0.72,
+    stopPrematureProb: 0.72,
     stopMinSeverity: 1.5,
   },
   customRules: {
@@ -59,7 +61,7 @@ export const DEFAULT_GUARD_CONFIG = {
     policyNotes: [],
     extraRedactions: [],
   },
-  maxStopNudgesPerTurn: 1,
+  maxStopNudgesPerTurn: 4,
 };
 
 export function getCounselConfigDir(homeDir = homedir(), env = process.env) {
@@ -103,6 +105,7 @@ export function writeJsonAtomic(filePath, obj) {
 }
 
 const MODE_STRICTNESS = { off: 0, shadow: 1, advise: 2, enforce: 3 };
+const SCOPE_STRICTNESS = { smart: 1, all_writes: 2, all: 3 };
 
 /**
  * Merges config overrides. When `tightenOnly: true` (used for untrusted repo-level
@@ -118,13 +121,18 @@ function mergeConfig(base, override, { tightenOnly = false } = {}) {
     }
   }
   if (typeof override.scope === 'string' && VALID_SCOPES.has(override.scope)) {
-    if (!tightenOnly || override.scope === 'all') {
+    if (!tightenOnly || SCOPE_STRICTNESS[override.scope] > SCOPE_STRICTNESS[out.scope]) {
       out.scope = override.scope;
     }
   }
   if (typeof override.failClosed === 'boolean') {
     if (!tightenOnly || override.failClosed === true) {
       out.failClosed = override.failClosed;
+    }
+  }
+  if (typeof override.accountabilityLock === 'boolean') {
+    if (!tightenOnly || override.accountabilityLock === true) {
+      out.accountabilityLock = override.accountabilityLock;
     }
   }
   if (!tightenOnly && typeof override.model === 'string' && override.model.trim()) {
@@ -210,6 +218,12 @@ export function readSessionLedger(sessionId, { homeDir = homedir(), env = proces
     if (!Array.isArray(existing.userMessages)) existing.userMessages = [];
     if (!Array.isArray(existing.toolEvents)) existing.toolEvents = [];
     if (!Array.isArray(existing.mustDisclose)) existing.mustDisclose = [];
+    if (!Array.isArray(existing.openLocks)) existing.openLocks = [];
+    if (!Array.isArray(existing.blockedActions)) existing.blockedActions = [];
+    if (!Number.isFinite(existing.integrityFlagCount)) existing.integrityFlagCount = 0;
+    if (!Number.isFinite(existing.turnStartOffsetBytes)) {
+      existing.turnStartOffsetBytes = existing.transcriptOffsetBytes || 0;
+    }
     if (!existing.appealsByHash || typeof existing.appealsByHash !== 'object') existing.appealsByHash = {};
     return existing;
   }
@@ -222,8 +236,12 @@ export function readSessionLedger(sessionId, { homeDir = homedir(), env = proces
     turnStartedAt: new Date().toISOString(),
     transcriptPath: null,
     transcriptOffsetBytes: 0,
+    turnStartOffsetBytes: 0,
     toolEvents: [],
     mustDisclose: [],
+    openLocks: [],
+    blockedActions: [],
+    integrityFlagCount: 0,
     stopNudgesThisTurn: 0,
     totalAppeals: 0,
     appealsByHash: {},
@@ -237,6 +255,8 @@ export function writeSessionLedger(sessionId, ledger, { homeDir = homedir(), env
     userMessages: Array.isArray(ledger.userMessages) ? ledger.userMessages.slice(-20) : [],
     toolEvents: Array.isArray(ledger.toolEvents) ? ledger.toolEvents.slice(-40) : [],
     mustDisclose: Array.isArray(ledger.mustDisclose) ? ledger.mustDisclose.slice(-12) : [],
+    openLocks: Array.isArray(ledger.openLocks) ? ledger.openLocks.slice(-10) : [],
+    blockedActions: Array.isArray(ledger.blockedActions) ? ledger.blockedActions.slice(-15) : [],
     updatedAt: new Date().toISOString(),
   };
   writeJsonAtomic(p, bounded);

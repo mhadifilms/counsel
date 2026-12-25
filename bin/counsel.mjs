@@ -269,7 +269,7 @@ async function runMcpServer({ defaultRepo, defaultVerifier }) {
         reply.result = {
           protocolVersion: msg.params?.protocolVersion || '2025-03-26',
           capabilities: { tools: {} },
-          serverInfo: { name: 'counsel', version: '2.1.0' },
+          serverInfo: { name: 'counsel', version: '2.2.0' },
         };
       } else if (msg.method === 'ping') {
         reply.result = {};
@@ -620,7 +620,7 @@ counsel install-hooks
     if (sub === 'scope') {
       const target = subRest[0];
       if (!target || !VALID_SCOPES.has(target)) {
-        throw new Error(`Invalid guard scope "${target || ''}". Expected one of: smart, all.`);
+        throw new Error(`Invalid guard scope "${target || ''}". Expected one of: smart, all_writes, all.`);
       }
       const saved = saveGlobalGuardConfig({ scope: target });
       console.log(JSON.stringify({ saved: saved.path, scope: saved.config.scope }, null, 2));

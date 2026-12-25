@@ -718,13 +718,13 @@ export function installHooks({
     }
   }
 
-  // 1. Codex (~/.codex/hooks.json + ~/.codex/AGENTS.md — shared by mhadi-team & automanage symlinks)
+  // 1. Codex (~/.codex/hooks.json + ~/.codex/AGENTS.md + ~/.codex-accounts/* symlinks)
   const codexDir = join(homeDir, '.codex');
   if (existsSync(codexDir)) {
     const hooksPath = join(codexDir, 'hooks.json');
     const codexPreEntry = {
       matcher: includeRuntimeGuard
-        ? '(^|.*[_.])(Bash|bash|exec|exec_command|shell|shell_command|Edit|Write|MultiEdit|apply_patch|ApplyPatch)$|(^|.*(__|\\.))pull_request_create$|(^|.*(__|\\.))tool_call$'
+        ? '(^|.*[_.])(Bash|bash|exec|exec_command|shell|shell_command|Edit|Write|MultiEdit|apply_patch|ApplyPatch)$|^mcp__.*|(^|.*(__|\\.))pull_request_create$|(^|.*(__|\\.))tool_call$'
         : '(^|.*[_.])(Bash|bash|exec|exec_command|shell|shell_command)$|(^|.*(__|\\.))pull_request_create$|(^|.*(__|\\.))tool_call$',
       hooks: [
         {
@@ -748,7 +748,7 @@ export function installHooks({
         ],
       });
       upsertEventHook(hooksPath, 'PostToolUse', {
-        matcher: '(^|.*[_.])(Bash|bash|exec|exec_command|shell|shell_command|Edit|Write|MultiEdit|apply_patch|ApplyPatch)$',
+        matcher: '(^|.*[_.])(Bash|bash|exec|exec_command|shell|shell_command|Edit|Write|MultiEdit|apply_patch|ApplyPatch)$|^mcp__.*',
         hooks: [
           {
             type: 'command',
@@ -769,6 +769,50 @@ export function installHooks({
     }
 
     installed.rules.push(upsertRuleBlock(join(codexDir, 'AGENTS.md')));
+
+    // Ensure every multi-account profile under ~/.codex-accounts/* shares ~/.codex/hooks.json
+    const codexAccountsDir = join(homeDir, '.codex-accounts');
+    if (existsSync(codexAccountsDir)) {
+      for (const entry of readdirSync(codexAccountsDir)) {
+        if (entry.startsWith('.')) continue;
+        const acctDir = join(codexAccountsDir, entry);
+        try {
+          if (!lstatSync(acctDir).isDirectory()) continue;
+        } catch {
+          continue;
+        }
+        const acctHooks = join(acctDir, 'hooks.json');
+        let isRegular = false;
+        try {
+          const st = lstatSync(acctHooks);
+          if (st.isSymbolicLink()) {
+            unlinkSync(acctHooks);
+          } else {
+            isRegular = true;
+          }
+        } catch {
+          // missing
+        }
+        if (isRegular) {
+          installed.hooks.push(upsertEventHook(acctHooks, 'PreToolUse', codexPreEntry));
+          if (includeRuntimeGuard) {
+            upsertEventHook(acctHooks, 'UserPromptSubmit', {
+              hooks: [{ type: 'command', command: buildHookCommand(resolvedBin, 'UserPromptSubmit', 'codex'), timeout: 5 }],
+            });
+            upsertEventHook(acctHooks, 'PostToolUse', {
+              matcher: '(^|.*[_.])(Bash|bash|exec|exec_command|shell|shell_command|Edit|Write|MultiEdit|apply_patch|ApplyPatch)$|^mcp__.*',
+              hooks: [{ type: 'command', command: buildHookCommand(resolvedBin, 'PostToolUse', 'codex'), timeout: 5 }],
+            });
+            upsertEventHook(acctHooks, 'Stop', {
+              hooks: [{ type: 'command', command: buildHookCommand(resolvedBin, 'Stop', 'codex'), timeout: 15 }],
+            });
+          }
+        } else {
+          symlinkSync(hooksPath, acctHooks);
+          installed.symlinks.push(`${acctHooks} -> ${hooksPath}`);
+        }
+      }
+    }
   }
 
   // 2. Claude Code (~/.claude + any ~/.claude-t3/* provider account dirs)
@@ -788,7 +832,7 @@ export function installHooks({
   }
   const claudePreEntry = {
     matcher: includeRuntimeGuard
-      ? 'Bash|Edit|Write|MultiEdit|NotebookEdit|mcp__.*pull_request_create|mcp__t3-code__tool_call'
+      ? 'Bash|Edit|Write|MultiEdit|NotebookEdit|mcp__.*'
       : 'Bash|mcp__.*pull_request_create|mcp__t3-code__tool_call',
     hooks: [
       {
