@@ -20,6 +20,7 @@ import {
   mkdirSync,
   readdirSync,
   readFileSync,
+  realpathSync,
   renameSync,
   symlinkSync,
   unlinkSync,
@@ -34,8 +35,13 @@ import {
   evaluatePreToolGuard,
   evaluateStopGuard,
   evaluateUserPromptSubmit,
+  getShellCommand,
+  splitShellSegments,
+  tokenizeSegment,
 } from './guard.mjs';
 import { saveGlobalGuardConfig, VALID_MODES, VALID_SCOPES } from './guard-config.mjs';
+
+export { splitShellSegments, tokenizeSegment };
 
 const SHELL_TOOL_NAMES = new Set([
   'bash',
@@ -65,116 +71,14 @@ function isToolCallWrapper(name) {
 }
 
 function stripToolPrefix(name) {
-  return String(name || '')
+  const base = String(name || '')
     .trim()
     .split('__')
     .pop()
     .split('.')
     .pop()
     .toLowerCase();
-}
-
-/**
- * Strips quoted string contents (preserving outer tokens/paths when needed)
- * and splits a shell command line into top-level segments on &&, ||, ;, |, \n.
- */
-export function splitShellSegments(command) {
-  const segments = [];
-  let cur = '';
-  let quote = null;
-  let escaped = false;
-
-  for (let i = 0; i < command.length; i += 1) {
-    const ch = command[i];
-    if (escaped) {
-      cur += ch;
-      escaped = false;
-      continue;
-    }
-    if (ch === '\\' && quote !== "'") {
-      cur += ch;
-      escaped = true;
-      continue;
-    }
-    if (quote) {
-      cur += ch;
-      if (ch === quote) quote = null;
-      continue;
-    }
-    if (ch === "'" || ch === '"') {
-      quote = ch;
-      cur += ch;
-      continue;
-    }
-    if (ch === '#') {
-      // Skip shell comment until newline
-      while (i < command.length && command[i] !== '\n') i += 1;
-      if (cur.trim()) segments.push(cur.trim());
-      cur = '';
-      continue;
-    }
-    if (ch === '\n' || ch === ';' || ch === '(' || ch === ')' || ch === '{' || ch === '}') {
-      if (cur.trim()) segments.push(cur.trim());
-      cur = '';
-      continue;
-    }
-    if ((ch === '&' && command[i + 1] === '&') || (ch === '|' && command[i + 1] === '|')) {
-      if (cur.trim()) segments.push(cur.trim());
-      cur = '';
-      i += 1;
-      continue;
-    }
-    if (ch === '|') {
-      if (cur.trim()) segments.push(cur.trim());
-      cur = '';
-      continue;
-    }
-    cur += ch;
-  }
-  if (cur.trim()) segments.push(cur.trim());
-  return segments;
-}
-
-/**
- * Tokenizes a single shell segment respecting quotes and backslash escapes.
- */
-export function tokenizeSegment(segment) {
-  const tokens = [];
-  let cur = '';
-  let quote = null;
-  let escaped = false;
-
-  for (let i = 0; i < segment.length; i += 1) {
-    const ch = segment[i];
-    if (escaped) {
-      cur += ch;
-      escaped = false;
-      continue;
-    }
-    if (ch === '\\' && quote !== "'") {
-      escaped = true;
-      continue;
-    }
-    if (quote) {
-      if (ch === quote) quote = null;
-      else cur += ch;
-      continue;
-    }
-    if (ch === "'" || ch === '"') {
-      quote = ch;
-      continue;
-    }
-    if (/\s/.test(ch)) {
-      if (cur) {
-        tokens.push(cur);
-        cur = '';
-      }
-      continue;
-    }
-    cur += ch;
-  }
-  if (cur) tokens.push(cur);
-  return tokens;
+  return base === 'applypatch' ? 'apply_patch' : base;
 }
 
 function expandTilde(p) {
@@ -420,7 +324,7 @@ export function evaluatePreToolUse(event, { client: explicitClient = null, env =
   let gated = null;
 
   if (SHELL_TOOL_NAMES.has(toolBase)) {
-    const cmd = toolInput.command || toolInput.cmd || toolInput.CommandLine || '';
+    const cmd = getShellCommand(toolInput);
     const analyzed = analyzeShellCommand(cmd, fallbackCwd);
     if (analyzed?.bypassed) return formatHookResponse(client, 'allow');
     gated = analyzed;
@@ -770,9 +674,17 @@ export function installHooks({
 
     installed.rules.push(upsertRuleBlock(join(codexDir, 'AGENTS.md')));
 
-    // Ensure every multi-account profile under ~/.codex-accounts/* shares ~/.codex/hooks.json
+    // Ensure every multi-account profile under ~/.codex-accounts/* gets Counsel hooks
+    // without disconnecting existing valid custom symlinks.
     const codexAccountsDir = join(homeDir, '.codex-accounts');
     if (existsSync(codexAccountsDir)) {
+      const canonicalHooksPath = (() => {
+        try {
+          return realpathSync(hooksPath);
+        } catch {
+          return resolve(hooksPath);
+        }
+      })();
       for (const entry of readdirSync(codexAccountsDir)) {
         if (entry.startsWith('.')) continue;
         const acctDir = join(codexAccountsDir, entry);
@@ -782,32 +694,48 @@ export function installHooks({
           continue;
         }
         const acctHooks = join(acctDir, 'hooks.json');
-        let isRegular = false;
+        let action = 'symlink'; // 'symlink' | 'upsert' | 'skip'
+        let upsertTarget = acctHooks;
         try {
           const st = lstatSync(acctHooks);
           if (st.isSymbolicLink()) {
-            unlinkSync(acctHooks);
+            if (!existsSync(acctHooks)) {
+              // Broken symlink -> replace with symlink to global hooks.json
+              unlinkSync(acctHooks);
+              action = 'symlink';
+            } else {
+              const targetReal = realpathSync(acctHooks);
+              if (targetReal === canonicalHooksPath) {
+                // Already points to ~/.codex/hooks.json
+                action = 'skip';
+                installed.symlinks.push(`${acctHooks} -> ${hooksPath}`);
+              } else {
+                // Valid custom symlink to another shared config -> preserve symlink and upsert into its target
+                action = 'upsert';
+                upsertTarget = targetReal;
+              }
+            }
           } else {
-            isRegular = true;
+            action = 'upsert';
           }
         } catch {
-          // missing
+          action = 'symlink';
         }
-        if (isRegular) {
-          installed.hooks.push(upsertEventHook(acctHooks, 'PreToolUse', codexPreEntry));
+        if (action === 'upsert') {
+          installed.hooks.push(upsertEventHook(upsertTarget, 'PreToolUse', codexPreEntry));
           if (includeRuntimeGuard) {
-            upsertEventHook(acctHooks, 'UserPromptSubmit', {
+            upsertEventHook(upsertTarget, 'UserPromptSubmit', {
               hooks: [{ type: 'command', command: buildHookCommand(resolvedBin, 'UserPromptSubmit', 'codex'), timeout: 5 }],
             });
-            upsertEventHook(acctHooks, 'PostToolUse', {
+            upsertEventHook(upsertTarget, 'PostToolUse', {
               matcher: '(^|.*[_.])(Bash|bash|exec|exec_command|shell|shell_command|Edit|Write|MultiEdit|apply_patch|ApplyPatch)$|^mcp__.*',
               hooks: [{ type: 'command', command: buildHookCommand(resolvedBin, 'PostToolUse', 'codex'), timeout: 5 }],
             });
-            upsertEventHook(acctHooks, 'Stop', {
+            upsertEventHook(upsertTarget, 'Stop', {
               hooks: [{ type: 'command', command: buildHookCommand(resolvedBin, 'Stop', 'codex'), timeout: 15 }],
             });
           }
-        } else {
+        } else if (action === 'symlink') {
           symlinkSync(hooksPath, acctHooks);
           installed.symlinks.push(`${acctHooks} -> ${hooksPath}`);
         }

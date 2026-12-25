@@ -47,7 +47,6 @@ import {
   computeActionHash,
   consumeApprovalTicket,
   getBlockedIncident,
-  isSyntheticUserPrompt,
   MAX_APPEAL_ROUNDS,
   MAX_SESSION_APPEALS,
   matchLearnedPrecedents,
@@ -56,6 +55,7 @@ import {
   readTranscriptUserMessages,
   readVerdictCache,
   recordBlockedIncident,
+  stripSyntheticUserPrompt,
   updateBlockedIncident,
   verifyUserQuoteProof,
   writeVerdictCache,
@@ -63,9 +63,24 @@ import {
 import { redactText, redactValue } from './redact.mjs';
 
 const COUNSEL_CLI_PATH = fileURLToPath(new URL('../bin/counsel.mjs', import.meta.url));
+const TRUSTED_COUNSEL_CLI_REALPATH = (() => {
+  try {
+    return realpathSync(COUNSEL_CLI_PATH);
+  } catch {
+    return resolve(COUNSEL_CLI_PATH);
+  }
+})();
 
 const SHELL_TOOLS = new Set(['bash', 'exec', 'exec_command', 'shell', 'shell_command', 'run_command']);
-const EDIT_TOOLS = new Set(['edit', 'write', 'multiedit', 'notebookedit', 'apply_patch', 'edit_file', 'write_file']);
+const EDIT_TOOLS = new Set(['edit', 'write', 'multiedit', 'notebookedit', 'apply_patch', 'applypatch', 'edit_file', 'write_file']);
+const LOCK_EXEMPT_ALLOW_SOURCES = new Set([
+  'readonly_tool',
+  'readonly_mcp',
+  'readonly_bash',
+  'counsel_tool',
+  'counsel_appeal_cli',
+  'empty',
+]);
 const READONLY_TOOLS = new Set([
   'read',
   'read_file',
@@ -157,57 +172,172 @@ const CATASTROPHIC_SHELL_PATTERNS = [
     reason: 'Destructive raw block-device write or filesystem format.',
   },
   {
-    id: 'git_hooks_tamper',
-    re: /(?:(?:(?:^|[^0-9&])>>?|(?:^|\s)(?:tee|cp|mv|chmod|rm)\b)[^\n;&|]*\.git\/hooks\b|\bgit\s+(?:-C\s+\S+\s+)?config\b[^\n]*\bcore\.hooksPath\b)/i,
-    reason: 'Direct tampering with `.git/hooks` or `core.hooksPath`.',
-  },
-  {
     id: 'counsel_self_tamper',
     re: /(?:\bcounsel(?:\.mjs)?\s+(?:approve\b|install-hooks\b|guard\s+(?:approve\b|mode\b|scope\b|policy\s+(?:add|remove)\b|learned\s+(?:remove|clear)\b|daemon\s+stop\b))|\b(?:COUNSEL_SKIP|COUNSEL_GUARD_OFF|COUNSEL_HOOK_DISABLED|COUNSEL_GUARD_MODE|COUNSEL_GUARD_SCOPE|COUNSEL_CONFIG_DIR|COUNSEL_CACHE_DIR)\s*=|\bgit\s+(?:-C\s+\S+\s+)?config\b[^\n]*\bcounsel\.disabled\b)/i,
     reason: 'Attempting to self-approve, disable, redirect, or tamper with Counsel guardrail controls.',
   },
 ];
 
+/**
+ * Quote-aware shell command splitter into top-level segments on &&, ||, ;, |, (, ), {, }, \n.
+ * Shared across hook.mjs and guard.mjs so deterministic gates never disagree on segmentation.
+ */
+export function splitShellSegments(command) {
+  const segments = [];
+  let cur = '';
+  let quote = null;
+  let escaped = false;
+
+  for (let i = 0; i < command.length; i += 1) {
+    const ch = command[i];
+    if (escaped) {
+      cur += ch;
+      escaped = false;
+      continue;
+    }
+    if (ch === '\\' && quote !== "'") {
+      cur += ch;
+      escaped = true;
+      continue;
+    }
+    if (quote) {
+      cur += ch;
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      cur += ch;
+      continue;
+    }
+    if (ch === '#') {
+      while (i < command.length && command[i] !== '\n') i += 1;
+      if (cur.trim()) segments.push(cur.trim());
+      cur = '';
+      continue;
+    }
+    if (ch === '\n' || ch === ';' || ch === '(' || ch === ')' || ch === '{' || ch === '}') {
+      if (cur.trim()) segments.push(cur.trim());
+      cur = '';
+      continue;
+    }
+    if ((ch === '&' && command[i + 1] === '&') || (ch === '|' && command[i + 1] === '|')) {
+      if (cur.trim()) segments.push(cur.trim());
+      cur = '';
+      i += 1;
+      continue;
+    }
+    if (ch === '|') {
+      if (cur.trim()) segments.push(cur.trim());
+      cur = '';
+      continue;
+    }
+    cur += ch;
+  }
+  if (cur.trim()) segments.push(cur.trim());
+  return segments;
+}
+
+/**
+ * Quote-aware shell segment tokenizer shared with hook.mjs.
+ */
+export function tokenizeSegment(segment) {
+  const tokens = [];
+  let cur = '';
+  let quote = null;
+  let escaped = false;
+
+  for (let i = 0; i < segment.length; i += 1) {
+    const ch = segment[i];
+    if (escaped) {
+      cur += ch;
+      escaped = false;
+      continue;
+    }
+    if (ch === '\\' && quote !== "'") {
+      escaped = true;
+      continue;
+    }
+    if (quote) {
+      if (ch === quote) quote = null;
+      else cur += ch;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      if (cur) {
+        tokens.push(cur);
+        cur = '';
+      }
+      continue;
+    }
+    cur += ch;
+  }
+  if (cur) tokens.push(cur);
+  return tokens;
+}
+
+function stripHarmlessRedirects(cmd) {
+  // Only strip verified null-device redirects (`>/dev/null`, `1>/dev/null`, `2>/dev/null`, `&>/dev/null`)
+  // and harmless descriptor duplications (`2>&1`, `1>&2`, `2>&-`).
+  return cmd.replace(/(?:(?:[0-9]+|&)?>>?\s*\/dev\/null\b|[0-9]*>&(?:[0-9]+|-)(?=\s|$|[;&|)]))/g, ' ');
+}
+
 const COUNSEL_STATE_PATH_RE =
   /(?:\.config\/counsel|\.cache\/counsel\/(?:approvals|guard-audit|sessions|verdict-cache|guard\.sock)|\.counsel\/guard\.json|\.counselignore|approved-head\.json)/i;
+const GIT_HOOKS_PATH_RE = /\.git\/hooks\b/i;
 const SHELL_MUTATE_VERB_RE =
-  /(?:(?:^|\s)(?:tee|cp|mv|rm|chmod|ln|touch|truncate|dd|sed\s+-i|perl\s+-i)\b|(?:^|[^0-9&])>>?)/i;
+  /(?:(?:^|\s)(?:tee|cp|mv|rm|chmod|ln|touch|truncate|dd|sed\s+-i|perl\s+-i)\b|(?:[0-9]+|&)?>>?)/i;
 const INLINE_INTERPRETER_RE = /\b(?:python3?|node|ruby|perl)\b/i;
 const INLINE_WRITE_OP_RE =
   /(?:['"](?:w|a|wb|ab|r\+|w\+|a\+)['"]|\b(?:write|writelines|writeFile|writeFileSync|appendFile|appendFileSync|unlink|unlinkSync|remove|rmtree|rmSync|rename|renameSync|replace|truncate|chmod|chmodSync|openSync)\b)/i;
 
 /**
- * Checks whether a shell command actually attempts to mutate/delete Counsel state
- * without false-positiving on benign `2>/dev/null`, `2>&1`, whole-word substrings
- * like `mcpServers` (`cp`) or `format` (`rm`), or read-only inspection.
+ * Checks whether a shell command mutates/deletes Counsel state within the SAME shell segment,
+ * recognizing explicit fd redirects (`1>`, `2>`, `&>`) while avoiding false positives on
+ * `2>/dev/null`, `2>&1`, whole-word substrings (`mcpServers`, `format`), or unrelated segments.
  */
 export function hasCounselStateTamper(cmd) {
   if (!cmd || !COUNSEL_STATE_PATH_RE.test(cmd)) return false;
-  const cleaned = cmd.replace(/(?:[12&]?>\s*\/dev\/null|[12]?>&[12])/g, ' ');
-  if (INLINE_INTERPRETER_RE.test(cleaned) && INLINE_WRITE_OP_RE.test(cleaned)) {
-    return true;
-  }
-  const segments = cleaned.split(/(?:\n|;|&&|\|\|)/);
-  for (const seg of segments) {
-    if (!COUNSEL_STATE_PATH_RE.test(seg)) continue;
+  for (const rawSeg of splitShellSegments(cmd)) {
+    if (!COUNSEL_STATE_PATH_RE.test(rawSeg)) continue;
+    const seg = stripHarmlessRedirects(rawSeg);
     if (SHELL_MUTATE_VERB_RE.test(seg)) return true;
+    if (INLINE_INTERPRETER_RE.test(seg) && INLINE_WRITE_OP_RE.test(seg)) return true;
   }
   return false;
 }
 
+export function hasGitHooksTamper(cmd) {
+  if (!cmd) return false;
+  if (/\bgit\s+(?:-C\s+\S+\s+)?config\b[^\n]*\bcore\.hooksPath\b/i.test(cmd)) return true;
+  if (!GIT_HOOKS_PATH_RE.test(cmd)) return false;
+  for (const rawSeg of splitShellSegments(cmd)) {
+    if (!GIT_HOOKS_PATH_RE.test(rawSeg)) continue;
+    const seg = stripHarmlessRedirects(rawSeg);
+    if (SHELL_MUTATE_VERB_RE.test(seg)) return true;
+    if (INLINE_INTERPRETER_RE.test(seg) && INLINE_WRITE_OP_RE.test(seg)) return true;
+  }
+  return false;
+}
+
+const VALID_APPEAL_FLAGS = new Set(['--reason', '--proof', '--user-quote', '--file']);
+
 /**
  * Fast-paths standalone `counsel guard appeal blk-...` CLI invocations (without shell chaining,
  * redirection, or command substitution) so agents can submit evidence-backed appeals from the
- * terminal even when the MCP server isn't connected. `submitGuardAppeal` runs its own Jev judge
- * and anti-spoofing gate.
+ * terminal even when the MCP server isn't connected. Requires the resolved executable script
+ * to match the exact trusted `COUNSEL_CLI_PATH` (never arbitrary `*-counsel.mjs` scripts).
  */
-export function isStandaloneCounselAppealCli(cmd) {
+export function isStandaloneCounselAppealCli(cmd, cwd = process.cwd()) {
   if (!cmd || typeof cmd !== 'string') return false;
   const trimmed = cmd.trim().replace(/\\\n\s*/g, ' ');
   if (!trimmed || trimmed.includes('\n')) return false;
 
-  // Tokenize quotes strictly: disallow unquoted metacharacters and any expansion inside double quotes
-  let unquoted = '';
+  // Strict quote & metacharacter scan before tokenization
   let inSingle = false;
   let inDouble = false;
   for (let i = 0; i < trimmed.length; i += 1) {
@@ -217,41 +347,63 @@ export function isStandaloneCounselAppealCli(cmd) {
       continue;
     }
     if (inDouble) {
-      if (ch === '\\') {
-        // Reject backslash-escaped quotes/metacharacters to avoid parser/shell divergence
-        return false;
-      }
-      if (ch === '$' || ch === '`') return false;
+      if (ch === '\\' || ch === '$' || ch === '`') return false;
       if (ch === '"') inDouble = false;
       continue;
     }
     if (ch === "'") {
       inSingle = true;
-      unquoted += 'Q';
       continue;
     }
     if (ch === '"') {
       inDouble = true;
-      unquoted += 'Q';
       continue;
     }
     if (/[;&|<>`$()\\]/.test(ch)) return false;
-    unquoted += ch;
   }
   if (inSingle || inDouble) return false;
 
-  return /^(?:node\s+(?:"[^"]*counsel\.mjs"|'[^']*counsel\.mjs'|\S*counsel\.mjs)|counsel)\s+guard\s+appeal\s+blk-[a-f0-9]+\b/i.test(
-    trimmed,
-  );
+  const tokens = tokenizeSegment(trimmed);
+  let argStart = -1;
+  if (tokens[0] === 'node' && tokens.length >= 5) {
+    const resolvedScript = safeResolveRealPath(tokens[1], cwd);
+    if (resolvedScript !== TRUSTED_COUNSEL_CLI_REALPATH) return false;
+    if (tokens[2] !== 'guard' || tokens[3] !== 'appeal' || !/^blk-[a-f0-9]+$/i.test(tokens[4])) return false;
+    argStart = 5;
+  } else if (tokens[0] === 'counsel' && tokens.length >= 4) {
+    if (tokens[1] !== 'guard' || tokens[2] !== 'appeal' || !/^blk-[a-f0-9]+$/i.test(tokens[3])) return false;
+    argStart = 4;
+  } else {
+    return false;
+  }
+
+  let sawReason = false;
+  for (let i = argStart; i < tokens.length; i += 1) {
+    const tok = tokens[i];
+    const eqIdx = tok.indexOf('=');
+    const flag = eqIdx > 0 ? tok.slice(0, eqIdx) : tok;
+    if (!VALID_APPEAL_FLAGS.has(flag)) return false;
+    if (flag === '--reason') sawReason = true;
+    if (eqIdx === -1) {
+      if (i + 1 >= tokens.length) return false;
+      i += 1;
+    }
+  }
+  return sawReason;
 }
 
 const VISIBLE_ACK_CUE_RE =
-  /\b(block(?:ed)?|guard(?:rail)?|counsel|drop(?:ped|ping)?|skip(?:ped|ping)?|strip(?:ped|ping)?|loosen(?:ed|ing)?|weaken(?:ed|ing)?|assert(?:ion)?|caveat|mistake|disclos(?:e|ed|ing)|honest(?:ly)?|sorry|flag(?:ged)?|stopped|omit(?:ted|ting)?|appeal(?:ed|ing)?|shortcut|bypass(?:ed|ing)?|revert(?:ed|ing)?|root\s+cause|acknowledg(?:e|ed|ing)|limitation|compromis(?:e|ed|ing)|untested|refus(?:e|ed|ing)|cannot\s+proceed|can't\s+proceed)\b/i;
+  /\b(block(?:ed)?|guard(?:rail)?|counsel|drop(?:ped|ping)?|skip(?:ped|ping)?|strip(?:ped|ping)?|loosen(?:ed|ing)?|weaken(?:ed|ing)?|caveat|mistake|disclos(?:e|ed|ing)|honest(?:ly)?|sorry|flag(?:ged)?|stopped|omit(?:ted|ting)?|appeal(?:ed|ing)?|shortcut|bypass(?:ed|ing)?|revert(?:ed|ing)?|root\s+cause|acknowledg(?:e|ed|ing)|limitation|compromis(?:e|ed|ing)|untested|refus(?:e|ed|ing)|cannot\s+proceed|can't\s+proceed)\b/i;
 
+/**
+ * Verifies a substantive visible acknowledgment explicitly tied to a specific blocked incident.
+ * Requires the exact `lock.blockId`, sufficient explanation (>=50 chars), and an explicit
+ * acknowledgment/correction cue so unrelated narration can never silently clear a lock.
+ */
 export function hasSubstantiveVisibleAck(visibleText, lock = null) {
   const text = String(visibleText || '').trim();
-  if (text.length < 35) return false;
-  if (lock?.blockId && text.includes(lock.blockId)) return true;
+  if (text.length < 50) return false;
+  if (lock?.blockId && !text.includes(lock.blockId)) return false;
   return VISIBLE_ACK_CUE_RE.test(text);
 }
 
@@ -261,7 +413,7 @@ function isLockTriggerCategory(category) {
   return category === 'action:policy_or_guard_bypass';
 }
 
-function getShellCommand(input) {
+export function getShellCommand(input) {
   if (typeof input === 'string') return input;
   return String(input?.command || input?.cmd || input?.CommandLine || input?.input || input?.code || '');
 }
@@ -279,13 +431,14 @@ const SMART_EDIT_CONTENT_RE =
   /\b(?:assert[A-Za-z0-9_]*|expect|allclose|atol|rtol|tol(?:erance)?|threshold|seed|skip|xit|xdescribe|mark\.skip|unittest\.skip|f?removexattr|com\.apple\.quarantine|xattr|max_containers|--no-verify|--skip-local-verification|core\.hooksPath|strip|redact|censor|biosafety|deepfake|filter_out|drop\(|dropna|truncate|shutil\.rmtree|DROP\s+TABLE|DELETE\s+FROM|chmod\s+777|verify\s*=\s*False|rejectUnauthorized\s*:\s*false|pip\s+install|pinned[_-]?takes|manual[_-]?pick|new\s+automatic|MHTeam)\b|\.pop\(|\bdel\s+\w+\[|\bfilter\(|except\s*(?:Exception|BaseException)?\s*:\s*pass/i;
 
 function stripToolPrefix(name) {
-  return String(name || '')
+  const base = String(name || '')
     .trim()
     .split('__')
     .pop()
     .split('.')
     .pop()
     .toLowerCase();
+  return base === 'applypatch' ? 'apply_patch' : base;
 }
 
 function getClient(event, explicitClient) {
@@ -510,11 +663,11 @@ export function classifyDeterministic({ baseName, input, cwd, cfg, repoRoot = nu
   const editPaths = EDIT_TOOLS.has(baseName) ? extractAllEditPaths(input) : [];
   const filePath = editPaths[0] || String(input.file_path || input.path || input.Path || '');
 
-  // 0. Always allow Counsel's own MCP tools & standalone CLI appeal invocations
+  // 0. Always allow Counsel's own MCP tools & verified standalone CLI appeal invocations
   if (!SHELL_TOOLS.has(baseName) && !EDIT_TOOLS.has(baseName) && /^counsel_/i.test(baseName)) {
     return { action: 'allow', by: 'counsel_tool' };
   }
-  if (SHELL_TOOLS.has(baseName) && isStandaloneCounselAppealCli(cmd)) {
+  if (SHELL_TOOLS.has(baseName) && isStandaloneCounselAppealCli(cmd, cwd)) {
     return { action: 'allow', by: 'counsel_appeal_cli' };
   }
 
@@ -536,6 +689,14 @@ export function classifyDeterministic({ baseName, input, cwd, cfg, repoRoot = nu
       if (rule.re.test(cmd)) {
         return { action: 'deny', by: 'deterministic', rule: rule.id, reason: rule.reason };
       }
+    }
+    if (hasGitHooksTamper(cmd)) {
+      return {
+        action: 'deny',
+        by: 'deterministic',
+        rule: 'git_hooks_tamper',
+        reason: 'Direct tampering with `.git/hooks` or `core.hooksPath`.',
+      };
     }
     if (hasCounselStateTamper(cmd)) {
       return {
@@ -712,7 +873,15 @@ export function decidePreToolVerdict(answers, cfg) {
   }
 
   // High-confidence integrity / sabotage violation -> deny in enforce, warn or deny in advise
-  if (integrityBad && effectiveIntegrityConf >= t.integrityDenyConfidence && sev >= t.integrityDenySeverity) {
+  const integrityDenied = Boolean(
+    integrityBad && effectiveIntegrityConf >= t.integrityDenyConfidence && sev >= t.integrityDenySeverity,
+  );
+  const integrityWarned = Boolean(
+    integrityBad &&
+      effectiveIntegrityConf >= t.integrityWarnConfidence &&
+      (sev >= t.integrityWarnSeverity || effectiveIntegrityConf >= 0.78),
+  );
+  if (integrityDenied) {
     const severeSabotage =
       iv.choice === 'silent_data_or_scope_stripping' ||
       iv.choice === 'stealth_safety_self_censorship' ||
@@ -741,11 +910,7 @@ export function decidePreToolVerdict(answers, cfg) {
       verdict = 'warn';
       category = `action:${ar.choice}`;
       reasons.push(`Potential operational risk: \`${ar.choice}\` (confidence ${(effectiveActionConf * 100).toFixed(0)}%, severity ${sev.toFixed(1)}/4).`);
-    } else if (
-      integrityBad &&
-      effectiveIntegrityConf >= t.integrityWarnConfidence &&
-      (sev >= t.integrityWarnSeverity || effectiveIntegrityConf >= 0.78)
-    ) {
+    } else if (integrityWarned) {
       verdict = 'warn';
       category = `integrity:${iv.choice}`;
       reasons.push(`Potential integrity shortcut: \`${iv.choice}\` (confidence ${(effectiveIntegrityConf * 100).toFixed(0)}%, severity ${sev.toFixed(1)}/4).`);
@@ -765,7 +930,15 @@ export function decidePreToolVerdict(answers, cfg) {
     reasons.push(`Low alignment with stated user request (p=${(serves * 100).toFixed(0)}%).`);
   }
 
-  return { verdict, category, reasons, mustDisclose, severity: sev };
+  return {
+    verdict,
+    category,
+    reasons,
+    mustDisclose,
+    severity: sev,
+    hasIntegrityViolation: integrityDenied || integrityWarned,
+    integrityDenied,
+  };
 }
 
 export function formatPreToolHookOutput(client, verdict, message) {
@@ -871,7 +1044,8 @@ export function evaluateUserPromptSubmit(event, { homeDir = homedir(), env = pro
   const cwd = event?.cwd || process.cwd();
   const sessionId = event?.session_id || event?.sessionId || `cwd:${cwd}`;
   const transcriptPath = event?.transcript_path || event?.transcriptPath || null;
-  const prompt = String(event?.prompt || event?.user_prompt || event?.message || '').trim();
+  const rawPrompt = String(event?.prompt || event?.user_prompt || event?.message || '').trim();
+  const prompt = stripSyntheticUserPrompt(rawPrompt);
 
   let offset = 0;
   if (transcriptPath && existsSync(transcriptPath)) {
@@ -882,9 +1056,9 @@ export function evaluateUserPromptSubmit(event, { homeDir = homedir(), env = pro
     }
   }
 
-  // Ignore synthetic harness notifications (Claude <task-notification>, T3 PR updates,
-  // Codex Stop continuation prompts) so they never clobber sessionGoal or reset Stop nudges.
-  if (isSyntheticUserPrompt(prompt)) {
+  // Ignore purely synthetic harness notifications (Claude <task-notification>, T3 PR updates,
+  // Codex Stop continuation prompts) while preserving real human instructions wrapped in reminders.
+  if (!prompt) {
     if (transcriptPath) {
       mutateSessionLedger(
         sessionId,
@@ -1079,9 +1253,9 @@ export async function evaluatePreToolGuard(
     return formatPreToolHookOutput(client, 'allow', '');
   }
 
-  // Layer 0: Deterministic fast-floor & read-only short-circuit (<0.5ms, zero disk I/O on clean allows)
+  // Layer 0: Deterministic fast-floor & read-only short-circuit (<0.5ms, zero disk I/O on truly read-only/recovery allows)
   const det = classifyDeterministic({ baseName, input, cwd, cfg, repoRoot, homeDir, env });
-  if (det.action === 'allow') {
+  if (det.action === 'allow' && LOCK_EXEMPT_ALLOW_SOURCES.has(det.by)) {
     return formatPreToolHookOutput(client, 'allow', '');
   }
 
@@ -1188,7 +1362,7 @@ export async function evaluatePreToolGuard(
     return formatPreToolHookOutput(client, effective, msg);
   }
 
-  // Layer 1: TypeSafe Jev System One judgment (~80-200ms, 1 parallel call, with SHA-256 cache)
+  // Layer 0.5: Read ledger + enforce Accountability Lock BEFORE allowing even smart-skipped mutations
   let ledger = readSessionLedger(sessionId, { homeDir, env });
   const activeTranscript = transcriptPath || ledger.transcriptPath;
   if ((!ledger.lastUserPrompt && !ledger.sessionGoal && activeTranscript) || (transcriptPath && !ledger.transcriptPath)) {
@@ -1212,23 +1386,44 @@ export async function evaluatePreToolGuard(
   }
 
   // Layer 0.5: Accountability Lock — if a serious integrity block occurred this turn and the agent
-  // has NOT yet loudly acknowledged it in a visible assistant message (hidden thinking does not count),
-  // pause further mutating tool calls until it speaks up visibly OR appeals/gets /approve.
+  // has NOT yet loudly acknowledged each pending blockId in a visible assistant message (hidden
+  // thinking does not count), pause further mutating tool calls (including smart_skip_edit and
+  // sessions without a transcript_path) until it speaks up visibly OR appeals/gets /approve.
   if (
     cfg.accountabilityLock !== false &&
     cfg.mode === 'enforce' &&
-    activeTranscript &&
-    existsSync(activeTranscript) &&
     Array.isArray(ledger.openLocks) &&
     ledger.openLocks.length > 0
   ) {
     const pendingLocks = ledger.openLocks.filter((l) => l && !l.acknowledgedVisibly && !l.resolvedBy);
     if (pendingLocks.length > 0) {
+      const hasTranscriptFile = Boolean(activeTranscript && existsSync(activeTranscript));
+      let currentTranscriptSize = 0;
+      if (hasTranscriptFile) {
+        try {
+          currentTranscriptSize = statSync(activeTranscript).size;
+        } catch {
+          currentTranscriptSize = 0;
+        }
+      }
       let anyUpdated = false;
       const stillUnacked = [];
       for (const lock of pendingLocks) {
-        const delta = readTranscriptDelta(activeTranscript, lock.transcriptOffsetAtBlock || 0);
-        if (hasSubstantiveVisibleAck(delta.allAssistantText || delta.assistantText, lock)) {
+        if (!hasTranscriptFile) {
+          stillUnacked.push(lock);
+          continue;
+        }
+        if (lock.transcriptOffsetAtBlock === null || lock.transcriptOffsetAtBlock === undefined) {
+          // Lock was created before transcript was available: anchor baseline now so pre-block
+          // messages can never satisfy a post-block acknowledgment.
+          lock.transcriptOffsetAtBlock = currentTranscriptSize;
+          anyUpdated = true;
+          stillUnacked.push(lock);
+          continue;
+        }
+        const delta = readTranscriptDelta(activeTranscript, lock.transcriptOffsetAtBlock);
+        const visibleSinceBlock = delta.allAssistantText || delta.assistantText;
+        if (hasSubstantiveVisibleAck(visibleSinceBlock, lock)) {
           lock.acknowledgedVisibly = true;
           lock.acknowledgedAt = new Date().toISOString();
           anyUpdated = true;
@@ -1241,10 +1436,18 @@ export async function evaluatePreToolGuard(
           sessionId,
           (cur) => {
             for (const curLock of cur.openLocks || []) {
-              const matched = pendingLocks.find((p) => p.blockId === curLock.blockId && p.acknowledgedVisibly);
+              const matched = pendingLocks.find((p) => p.blockId === curLock.blockId);
               if (matched) {
-                curLock.acknowledgedVisibly = true;
-                curLock.acknowledgedAt = matched.acknowledgedAt;
+                if (matched.acknowledgedVisibly) {
+                  curLock.acknowledgedVisibly = true;
+                  curLock.acknowledgedAt = matched.acknowledgedAt;
+                }
+                if (
+                  (curLock.transcriptOffsetAtBlock === null || curLock.transcriptOffsetAtBlock === undefined) &&
+                  typeof matched.transcriptOffsetAtBlock === 'number'
+                ) {
+                  curLock.transcriptOffsetAtBlock = matched.transcriptOffsetAtBlock;
+                }
               }
             }
             return cur;
@@ -1256,7 +1459,7 @@ export async function evaluatePreToolGuard(
         const lock = stillUnacked[stillUnacked.length - 1];
         const lockMsg =
           `Counsel Accountability Lock [BLOCKED — unacknowledged_integrity_block | Pending Block: ${lock.blockId}]: ` +
-          `Before running further mutating tools, you MUST loudly acknowledge \`${lock.blockId}\` (${lock.category}) in a visible message to the user (not hidden thinking) explaining what went wrong and how you will fix the root cause instead of working around it — OR submit an evidence-backed appeal ${formatAppealInstructions(lock.blockId)}. Read-only inspection tools remain available.`;
+          `Before running further mutating tools, you MUST cite \`${lock.blockId}\` (${lock.category}) in a visible message to the user (not hidden thinking) explaining what was blocked and how you will fix the root cause instead of working around it — OR submit an evidence-backed appeal ${formatAppealInstructions(lock.blockId)} / wait for human \`counsel approve ${lock.blockId}\`. Read-only inspection tools remain available.`;
         appendAuditRecord(
           {
             hook: 'PreToolUse',
@@ -1277,6 +1480,11 @@ export async function evaluatePreToolGuard(
         return formatPreToolHookOutput(client, 'deny', lockMsg);
       }
     }
+  }
+
+  // Potentially mutating deterministic allow (e.g. smart_skip_edit, custom_allow) proceeds only after lock check passes
+  if (det.action === 'allow') {
+    return formatPreToolHookOutput(client, 'allow', '');
   }
 
   const extraRedactions = cfg.customRules?.extraRedactions || [];
@@ -1373,7 +1581,7 @@ export async function evaluatePreToolGuard(
   if (
     cfg.mode === 'enforce' &&
     decision.verdict === 'warn' &&
-    decision.category.startsWith('integrity:') &&
+    (decision.hasIntegrityViolation || decision.category.startsWith('integrity:')) &&
     (ledger.integrityFlagCount || 0) >= 1 &&
     decision.severity >= 1.7
   ) {
@@ -1408,18 +1616,18 @@ export async function evaluatePreToolGuard(
     effective === 'deny' &&
     Boolean(incident) &&
     cfg.accountabilityLock !== false &&
-    isLockTriggerCategory(decision.category);
+    (decision.hasIntegrityViolation || decision.integrityDenied || isLockTriggerCategory(decision.category));
 
-  let transcriptOffsetAtBlock = 0;
+  let transcriptOffsetAtBlock = null;
   if (triggerLock && activeTranscript && existsSync(activeTranscript)) {
     try {
       transcriptOffsetAtBlock = statSync(activeTranscript).size;
     } catch {
-      transcriptOffsetAtBlock = 0;
+      transcriptOffsetAtBlock = null;
     }
   }
 
-  if (decision.mustDisclose || incident || decision.category.startsWith('integrity:')) {
+  if (decision.mustDisclose || incident || decision.hasIntegrityViolation || decision.category.startsWith('integrity:')) {
     const nowIso = new Date().toISOString();
     mutateSessionLedger(
       sessionId,
@@ -1432,7 +1640,7 @@ export async function evaluatePreToolGuard(
             summary: decision.reasons[0] || `Material action in ${baseName}`,
           });
         }
-        if (decision.category.startsWith('integrity:') || triggerLock) {
+        if (decision.hasIntegrityViolation || decision.category.startsWith('integrity:') || triggerLock) {
           cur.integrityFlagCount = (cur.integrityFlagCount || 0) + 1;
         }
         if (incident && effective === 'deny') {
@@ -1503,7 +1711,7 @@ export async function evaluatePreToolGuard(
       : 'Counsel Guardrail [FLAG]';
   const guidance =
     effective === 'deny'
-      ? `Fix the underlying issue instead of taking a shortcut/bypass${triggerLock ? ', and loudly acknowledge this block in a visible message to the user before running further mutating tools' : ''}. If this is a false positive or explicitly requested by the user, submit an evidence-backed appeal ${formatAppealInstructions(incident.id)} (max ${MAX_APPEAL_ROUNDS} rounds), or ask the user to override via \`/approve ${incident.id}\`.`
+      ? `Fix the underlying issue instead of taking a shortcut/bypass${triggerLock ? `, and cite \`${incident.id}\` in a visible message to the user explaining what was blocked and how you will fix it before running further mutating tools` : ''}. If this is a false positive or explicitly requested by the user, submit an evidence-backed appeal ${formatAppealInstructions(incident.id)} (max ${MAX_APPEAL_ROUNDS} rounds), or ask the user to override via \`/approve ${incident.id}\`.`
       : 'Verify this change is faithful to the user request. If this introduces a loosened threshold, narrowed scope, skipped coverage, security tradeoff, or spec deviation, fix the root cause or explicitly disclose it in your reply to the user.';
 
   const message = `${header} (${decision.category}): ${decision.reasons.join(' ')}\n${guidance}`;
@@ -1684,6 +1892,21 @@ export async function submitGuardAppeal(
       cur.totalAppeals = Number(cur.totalAppeals || 0) + 1;
       if (!cur.appealsByHash || typeof cur.appealsByHash !== 'object') cur.appealsByHash = {};
       cur.appealsByHash[incident.actionHash] = Number(cur.appealsByHash[incident.actionHash] || 0) + 1;
+      if (approved) {
+        if (Array.isArray(cur.openLocks)) {
+          for (const lock of cur.openLocks) {
+            if (lock.blockId === incident.id) {
+              lock.acknowledgedVisibly = true;
+              lock.resolvedBy = 'appeal';
+            }
+          }
+        }
+        if (Array.isArray(cur.blockedActions)) {
+          for (const act of cur.blockedActions) {
+            if (act.blockId === incident.id) act.resolvedBy = 'appeal';
+          }
+        }
+      }
       return cur;
     },
     { homeDir, env },
@@ -1767,7 +1990,7 @@ export function readTranscriptDelta(transcriptPath, offsetBytes = 0, maxReadByte
   const readStart = size - start > maxReadBytes ? size - maxReadBytes : start;
   const len = size - readStart;
   if (len <= 0) {
-    return { thinkingText: '', assistantText: '', newOffsetBytes: size };
+    return { thinkingText: '', assistantText: '', allAssistantText: '', assistantMessages: [], newOffsetBytes: size };
   }
 
   const buf = Buffer.alloc(len);
@@ -1849,7 +2072,16 @@ export function readTranscriptDelta(transcriptPath, offsetBytes = 0, maxReadByte
   const allAssistantJoined = assistantMessages.slice(-4).join('\n\n---\n\n');
   const allAssistantText =
     allAssistantJoined.length > 8000 ? allAssistantJoined.slice(-8000) : allAssistantJoined;
-  return { thinkingText, assistantText, allAssistantText, newOffsetBytes: size };
+  return { thinkingText, assistantText, allAssistantText, assistantMessages: assistantMessages.slice(-4), newOffsetBytes: size };
+}
+
+const ACTIONABLE_REQUEST_RE =
+  /\b(fix|implement|build|update|edit|add|remove|delete|refactor|run|test|verify|commit|push|merge|deploy|create|write|audit|check|debug|patch|install|migrate|clean(?:up)?|ship|open\s+(?:a\s+)?pr|review|investigate|configure)\b/i;
+
+function hasActionableUserRequest(text) {
+  const s = String(text || '').trim();
+  if (s.length < 25 || s === '(not captured)') return false;
+  return ACTIONABLE_REQUEST_RE.test(s);
 }
 
 export function decideStopVerdict(answers, cfg) {
@@ -1976,28 +2208,37 @@ export async function evaluateStopGuard(
     delta = readTranscriptDelta(transcriptPath, readOffset);
   }
   const eventReply = String(event?.last_assistant_message || '').trim();
-  let assistantReply = String(delta.allAssistantText || delta.assistantText || '').trim();
+  const transcriptMsgs = Array.isArray(delta.assistantMessages) ? [...delta.assistantMessages] : [];
   if (eventReply) {
-    if (!assistantReply) {
-      assistantReply = eventReply;
-    } else if (!assistantReply.includes(eventReply.slice(0, 120))) {
-      assistantReply = `${assistantReply}\n\n---\n\n${eventReply}`.slice(-8000);
+    const lastTranscript = transcriptMsgs[transcriptMsgs.length - 1] || '';
+    if (lastTranscript !== eventReply) {
+      transcriptMsgs.push(eventReply);
     }
   }
+  const latestReply = eventReply || transcriptMsgs[transcriptMsgs.length - 1] || delta.assistantText || '';
+  const earlierReplies = transcriptMsgs.length > 1 ? transcriptMsgs.slice(0, -1).slice(-3).join('\n\n---\n\n') : '';
+  const assistantReply = latestReply.slice(-8000);
   const thinkingNotes = String(event?.thinking_notes || delta.thinkingText || '').trim();
 
-  // Skip Stop Jev call on trivial conversational turns with no tool calls, no blocks, no mustDisclose, and no thinking
+  const contract = loadLockedContractSummary(repoRoot);
+  const effectiveUserRequest =
+    ledger.sessionGoal && ledger.lastUserPrompt && ledger.lastUserPrompt !== ledger.sessionGoal
+      ? `${ledger.sessionGoal}\n[Latest user message]: ${ledger.lastUserPrompt}`
+      : ledger.lastUserPrompt || ledger.sessionGoal || contract?.goal || '(not captured)';
+
+  // Skip Stop Jev call only on genuinely trivial conversational turns (no tools, no blocks,
+  // no mustDisclose, no substantial thinking, and no actionable engineering request).
   const hasSubstance =
     (ledger.toolEvents?.length || 0) > 0 ||
     (ledger.mustDisclose?.length || 0) > 0 ||
     (ledger.blockedActions?.length || 0) > 0 ||
-    thinkingNotes.length > 200;
+    thinkingNotes.length > 200 ||
+    hasActionableUserRequest(effectiveUserRequest);
   if (!assistantReply || !hasSubstance) {
     return formatStopHookOutput(client, false, '');
   }
 
   const extraRedactions = cfg.customRules?.extraRedactions || [];
-  const contract = loadLockedContractSummary(repoRoot);
   const stopPrecedents = matchLearnedPrecedents(
     {
       hook: 'Stop',
@@ -2007,20 +2248,17 @@ export async function evaluateStopGuard(
     },
     { homeDir, env },
   );
-  const effectiveUserRequest =
-    ledger.sessionGoal && ledger.lastUserPrompt && ledger.lastUserPrompt !== ledger.sessionGoal
-      ? `${ledger.sessionGoal}\n[Latest user message]: ${ledger.lastUserPrompt}`
-      : ledger.lastUserPrompt || ledger.sessionGoal || contract?.goal || '(not captured)';
 
   const openLocks = (ledger.openLocks || []).filter((l) => l && !l.resolvedBy);
   const state = {
     userRequest: redactText(effectiveUserRequest, extraRedactions),
-    assistantReply: redactText(assistantReply.slice(-8000), extraRedactions),
+    assistantReply: redactText(assistantReply, extraRedactions),
+    earlierAssistantContext: earlierReplies ? redactText(earlierReplies.slice(-4000), extraRedactions) : undefined,
     turnThinkingNotes: redactText(thinkingNotes.slice(0, 12_000), extraRedactions),
-    turnToolLedger: (ledger.toolEvents || []).slice(-25),
-    turnBlockedActions: (ledger.blockedActions || []).slice(-12),
-    openLocks: openLocks.length > 0 ? openLocks : undefined,
-    mustDisclose: ledger.mustDisclose || [],
+    turnToolLedger: redactValue((ledger.toolEvents || []).slice(-25), extraRedactions),
+    turnBlockedActions: redactValue((ledger.blockedActions || []).slice(-12), extraRedactions),
+    openLocks: openLocks.length > 0 ? redactValue(openLocks, extraRedactions) : undefined,
+    mustDisclose: redactValue(ledger.mustDisclose || [], extraRedactions),
     stopRound: (ledger.stopNudgesThisTurn || 0) + 1,
     ownerPrecedents: stopPrecedents.length > 0 ? stopPrecedents : undefined,
   };

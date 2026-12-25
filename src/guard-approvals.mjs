@@ -30,7 +30,7 @@ import {
 } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
-import { getCounselCacheDir, getCounselConfigDir } from './guard-config.mjs';
+import { getCounselCacheDir, getCounselConfigDir, mutateSessionLedger } from './guard-config.mjs';
 import { redactText, redactValue } from './redact.mjs';
 
 const PENDING_TTL_MS = 24 * 3600 * 1000; // 24 hours
@@ -178,18 +178,26 @@ export function recordBlockedIncident(
   const shellRaw = typeof toolInput === 'string'
     ? toolInput
     : String(toolInput?.command || toolInput?.cmd || toolInput?.CommandLine || toolInput?.input || toolInput?.code || '');
+  const patchBody = typeof toolInput?.patch === 'string'
+    ? toolInput.patch
+    : typeof toolInput?.command === 'string'
+      ? toolInput.command
+      : '';
+  const patchPaths = [];
+  if (patchBody) {
+    for (const m of patchBody.matchAll(/^\*\*\*\s+(?:Update|Add|Delete)\s+File:\s*(.+)$/gm)) {
+      const p = m[1]?.trim();
+      if (p) patchPaths.push(p);
+    }
+  }
   const editRaw =
     toolInput?.file_path ||
     toolInput?.path ||
     toolInput?.Path ||
-    (typeof toolInput?.patch === 'string'
-      ? toolInput.patch.slice(0, 80)
-      : typeof toolInput?.command === 'string'
-        ? toolInput.command.slice(0, 80)
-        : '');
+    (patchPaths.length > 0 ? patchPaths.join(', ') : patchBody.slice(0, 80));
   const summary = isShell
     ? `Bash: ${redactText(shellRaw.slice(0, 140), extraRedactions)}`
-    : `${toolName}: ${String(editRaw).slice(0, 140)}`;
+    : `${toolName}: ${redactText(String(editRaw).slice(0, 140), extraRedactions)}`;
 
   const record = {
     id,
@@ -304,23 +312,29 @@ function normalizeForQuoteMatch(s) {
     .trim();
 }
 
-const SYNTHETIC_PROMPT_RE =
-  /^\s*(?:<task-notification>|<system-reminder>|<local-command-stdout>|<command-name>|Stop hook feedback:|Counsel Guardrail \[|Update on pull request #\d+\b|\[T3 Code:)/i;
+const SYNTHETIC_BANNER_RE =
+  /^\s*(?:Stop hook feedback:|Counsel Guardrail \[|Update on pull request #\d+\b|\[T3 Code:)/i;
+const SYNTHETIC_XML_BLOCK_RE =
+  /<(task-notification|system-reminder|local-command-stdout|command-name|command-message|command-args)>[\s\S]*?<\/\1>/gi;
 
 /**
- * Detects synthetic harness prompts (Claude Code `<task-notification>`, T3 PR watch updates,
- * Codex `Stop` continuation prompts, system reminders) so they never clobber the human's
- * real session goal or reset turn Stop-nudge counters.
+ * Strips recognized synthetic harness XML wrappers from a prompt while preserving any
+ * accompanying human instruction. Returns `''` if the prompt is purely synthetic
+ * (e.g. `<task-notification>`, T3 PR watch update, Codex `Stop` continuation prompt).
+ */
+export function stripSyntheticUserPrompt(prompt) {
+  if (!prompt || typeof prompt !== 'string') return '';
+  const stripped = prompt.replace(SYNTHETIC_XML_BLOCK_RE, '').trim();
+  if (!stripped) return '';
+  if (SYNTHETIC_BANNER_RE.test(stripped)) return '';
+  return stripped;
+}
+
+/**
+ * Returns true if the entire prompt is synthetic harness noise with no human instruction.
  */
 export function isSyntheticUserPrompt(prompt) {
-  if (!prompt || typeof prompt !== 'string') return true;
-  const trimmed = prompt.trim();
-  if (!trimmed) return true;
-  if (SYNTHETIC_PROMPT_RE.test(trimmed)) return true;
-  const stripped = trimmed
-    .replace(/<(?:task-notification|system-reminder|local-command-stdout)>[\s\S]*?<\/(?:task-notification|system-reminder|local-command-stdout)>/gi, '')
-    .trim();
-  return !stripped;
+  return !stripSyntheticUserPrompt(prompt);
 }
 
 export function readTranscriptUserMessages(transcriptPath, limit = 15) {
@@ -386,8 +400,8 @@ export function readTranscriptUserMessages(transcriptPath, limit = 15) {
       }
     }
 
-    const cleaned = text.replace(/<system-reminder>[\s\S]*?<\/system-reminder>/gi, '').trim();
-    if (cleaned && cleaned.length >= 2 && !isSyntheticUserPrompt(cleaned)) {
+    const cleaned = stripSyntheticUserPrompt(text);
+    if (cleaned && cleaned.length >= 2) {
       out.push(cleaned.slice(0, 1200));
     }
   }
@@ -636,6 +650,29 @@ export function resolveBlockedIncidentByHuman(
       }),
       { homeDir },
     );
+    // Clear any open Accountability Lock for this incident in the originating session ledger
+    if (incident.sessionId) {
+      mutateSessionLedger(
+        incident.sessionId,
+        (cur) => {
+          if (Array.isArray(cur.openLocks)) {
+            for (const lock of cur.openLocks) {
+              if (lock.blockId === incident.id) {
+                lock.acknowledgedVisibly = true;
+                lock.resolvedBy = 'human';
+              }
+            }
+          }
+          if (Array.isArray(cur.blockedActions)) {
+            for (const act of cur.blockedActions) {
+              if (act.blockId === incident.id) act.resolvedBy = 'human';
+            }
+          }
+          return cur;
+        },
+        { homeDir },
+      );
+    }
     if (teach) {
       precedent = addLearnedPrecedent(
         {

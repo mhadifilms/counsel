@@ -42,16 +42,17 @@ const __dirname = dirname(fileURLToPath(import.meta.url));
 const PKG_ROOT = resolve(__dirname, '..');
 
 function usage() {
-  console.log(`counsel v2.1.0 — Owner-Controlled Jev AI Guardrail, Back-and-Forth Appeals, /approve Precedents & Pre-PR Counsel
+  const scopes = [...VALID_SCOPES].join('|');
+  console.log(`counsel v2.2.0 — Owner-Controlled Jev AI Guardrail, Accountability Lock, Appeals, /approve Precedents & Pre-PR Counsel
 
 Usage:
   counsel init
-  counsel install-hooks [--guard-mode shadow|advise|enforce|off] [--scope smart|all] [--push-gate-only]
+  counsel install-hooks [--guard-mode shadow|advise|enforce|off] [--scope ${scopes}] [--push-gate-only]
   counsel hook [--event PreToolUse|PostToolUse|Stop|UserPromptSubmit] [--client codex|claude|antigravity]
   counsel approve [blockId] [--once|--session] [--teach|--no-teach] [--repo-scope] [--reject] [--note "..."]
   counsel guard status [--repo .]
   counsel guard mode <shadow|advise|enforce|off>
-  counsel guard scope <smart|all>
+  counsel guard scope <${scopes}>
   counsel guard pending
   counsel guard appeal <blockId> --reason "..." [--proof "..."] [--user-quote "..."] [--file a,b]
   counsel guard learned [list|remove <id>|clear]

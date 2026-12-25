@@ -27,6 +27,7 @@ export const VALID_SCOPES = new Set(['smart', 'all_writes', 'all']);
 
 export const DEFAULT_GUARD_CONFIG = {
   version: 2,
+  configVersion: 2,
   mode: 'advise',
   scope: 'smart',
   failClosed: false,
@@ -107,6 +108,22 @@ export function writeJsonAtomic(filePath, obj) {
 const MODE_STRICTNESS = { off: 0, shadow: 1, advise: 2, enforce: 3 };
 const SCOPE_STRICTNESS = { smart: 1, all_writes: 2, all: 3 };
 
+function migrateGuardConfig(raw) {
+  if (!raw || typeof raw !== 'object') return raw;
+  const ver = Number(raw.configVersion || 1);
+  if (ver >= 2) return raw;
+  const migrated = structuredClone(raw);
+  // Upgrade legacy v2.1 persisted defaults without clobbering intentional custom overrides
+  if (migrated.maxStopNudgesPerTurn === 1) {
+    migrated.maxStopNudgesPerTurn = DEFAULT_GUARD_CONFIG.maxStopNudgesPerTurn;
+  }
+  if (migrated.thresholds && migrated.thresholds.disclosureWarnProb === 0.65) {
+    migrated.thresholds.disclosureWarnProb = DEFAULT_GUARD_CONFIG.thresholds.disclosureWarnProb;
+  }
+  migrated.configVersion = 2;
+  return migrated;
+}
+
 /**
  * Merges config overrides. When `tightenOnly: true` (used for untrusted repo-level
  * `.counsel/guard.json`), the override may ONLY tighten posture (never weaken mode,
@@ -115,6 +132,9 @@ const SCOPE_STRICTNESS = { smart: 1, all_writes: 2, all: 3 };
 function mergeConfig(base, override, { tightenOnly = false } = {}) {
   if (!override || typeof override !== 'object') return structuredClone(base);
   const out = structuredClone(base);
+  if (!tightenOnly && Number.isInteger(override.configVersion)) {
+    out.configVersion = Math.max(out.configVersion || 1, override.configVersion);
+  }
   if (typeof override.mode === 'string' && VALID_MODES.has(override.mode)) {
     if (!tightenOnly || MODE_STRICTNESS[override.mode] > MODE_STRICTNESS[out.mode]) {
       out.mode = override.mode;
@@ -180,7 +200,7 @@ function mergeConfig(base, override, { tightenOnly = false } = {}) {
 
 export function loadGuardConfig({ repoRoot = null, homeDir = homedir(), env = process.env } = {}) {
   let cfg = structuredClone(DEFAULT_GUARD_CONFIG);
-  const globalCfg = safeReadJson(getGlobalGuardConfigPath(homeDir, env));
+  const globalCfg = migrateGuardConfig(safeReadJson(getGlobalGuardConfigPath(homeDir, env)));
   if (globalCfg) cfg = mergeConfig(cfg, globalCfg, { tightenOnly: false });
 
   if (repoRoot) {
@@ -205,8 +225,9 @@ export function loadGuardConfig({ repoRoot = null, homeDir = homedir(), env = pr
 
 export function saveGlobalGuardConfig(patch, { homeDir = homedir(), env = process.env } = {}) {
   const path = getGlobalGuardConfigPath(homeDir, env);
-  const current = safeReadJson(path) || {};
+  const current = migrateGuardConfig(safeReadJson(path) || {});
   const next = mergeConfig(mergeConfig(DEFAULT_GUARD_CONFIG, current), patch);
+  next.configVersion = DEFAULT_GUARD_CONFIG.configVersion;
   writeJsonAtomic(path, next);
   return { path, config: next };
 }

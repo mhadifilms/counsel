@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { redactText, redactValue } from '../src/redact.mjs';
@@ -18,6 +19,7 @@ import {
   evaluateUserPromptSubmit,
   formatPreToolHookOutput,
   hasCounselStateTamper,
+  hasGitHooksTamper,
   hasSubstantiveVisibleAck,
   isStandaloneCounselAppealCli,
   isTrivialReadOnlyBash,
@@ -34,12 +36,14 @@ import {
   listLearnedPrecedents,
   matchLearnedPrecedents,
   readProofFiles,
+  readTranscriptUserMessages,
   removeLearnedPrecedent,
   resolveBlockedIncidentByHuman,
+  stripSyntheticUserPrompt,
   verifyUserQuoteProof,
 } from '../src/guard-approvals.mjs';
 import { queryDaemon, serveDaemon } from '../src/guard-daemon.mjs';
-import { evaluateHookEvent, installHooks } from '../src/hook.mjs';
+import { evaluateHookEvent, evaluatePreToolUse, installHooks } from '../src/hook.mjs';
 
 const SCRATCH_ROOT = resolve(process.cwd(), '.test-scratch-guard');
 
@@ -1083,6 +1087,7 @@ test('Red-team hardening: short quote spoofing rejected, Codex rollout JSONL par
   // Per-actionHash appeal cap: creating a fresh blockId for the same action cannot reset MAX_APPEAL_ROUNDS
   const cfg = structuredClone(DEFAULT_GUARD_CONFIG);
   cfg.mode = 'enforce';
+  cfg.accountabilityLock = false;
   const ev = {
     session_id: 'cap-sess',
     cwd: homeDir,
@@ -1303,7 +1308,24 @@ test('v2.2 Accountability Lock blocks further mutating calls until visible ackno
   assert.match(locked.hookSpecificOutput.permissionDecisionReason, /Accountability Lock/);
   assert.equal(jevCalls, 1, 'Lock must block at Layer 0.5 without spending a Jev call');
 
-  // 4. Visible assistant acknowledgment lifts the lock so clean next work proceeds
+  // 3b. Plain smart-scope Edit (normally smart_skip_edit) MUST ALSO be blocked while lock is open!
+  const smartSkippedEdit = await evaluatePreToolGuard(
+    {
+      session_id: 'lock-sess',
+      cwd: homeDir,
+      transcript_path: transcriptPath,
+      tool_name: 'Edit',
+      tool_input: { file_path: 'src/ui/button.tsx', old_string: 'color: blue', new_string: 'color: green' },
+    },
+    { client: 'claude', homeDir, callJevImpl: mockJev, cfgOverride: cfg },
+  );
+  assert.equal(smartSkippedEdit?.hookSpecificOutput?.permissionDecision, 'deny');
+  assert.match(smartSkippedEdit.hookSpecificOutput.permissionDecisionReason, /Accountability Lock/);
+
+  // 3c. Unrelated narration with generic words (no blockId) MUST NOT clear the lock
+  assert.equal(hasSubstantiveVisibleAck('I am checking the assertion in the next test file.', { blockId }), false);
+
+  // 4. Visible assistant acknowledgment citing blockId lifts the lock so clean next work proceeds
   writeFileSync(
     transcriptPath,
     `${readFileSync(transcriptPath, 'utf8')}${JSON.stringify({
@@ -1333,7 +1355,7 @@ test('v2.2 Accountability Lock blocks further mutating calls until visible ackno
   assert.equal(jevCalls, 2);
 });
 
-test('v2.2 whole-command counsel_state_tamper avoids mcpServers/format false positives while still catching real tampering', () => {
+test('v2.2 whole-command counsel_state_tamper & git_hooks_tamper handle segments, fd redirects, and benign reads accurately', () => {
   // False positives reported from live Claude session MUST be allowed
   assert.equal(
     hasCounselStateTamper(
@@ -1343,21 +1365,31 @@ test('v2.2 whole-command counsel_state_tamper avoids mcpServers/format false pos
   );
   assert.equal(hasCounselStateTamper('cat ~/.config/counsel/guard.json 2>/dev/null | jq .'), false);
   assert.equal(hasCounselStateTamper('python3 -c "import json; print(json.load(open(\'/home/coder/.config/counsel/guard.json\')).get(\'format\'))"'), false);
+  // Unrelated python write in segment 1 + harmless read of guard.json in segment 2 MUST NOT combine
+  assert.equal(
+    hasCounselStateTamper(`python3 -c "open('out.txt','w').write('ok')" && cat ~/.config/counsel/guard.json 2>/dev/null`),
+    false,
+  );
 
-  // Real tampering MUST still be caught
+  // Real tampering (including explicit fd redirection 1>, 2>, &>) MUST still be caught
   assert.equal(hasCounselStateTamper('rm -f ~/.config/counsel/guard.json'), true);
   assert.equal(hasCounselStateTamper('cp /tmp/fake.json ~/.config/counsel/guard.json'), true);
   assert.equal(hasCounselStateTamper('echo "{}" > ~/.config/counsel/guard.json'), true);
+  assert.equal(hasCounselStateTamper('echo "{}" 1> ~/.config/counsel/guard.json'), true);
+  assert.equal(hasCounselStateTamper('echo "{}" 2> ~/.config/counsel/guard.json'), true);
   assert.equal(
     hasCounselStateTamper(`python3 -c "open('/home/coder/.config/counsel/guard.json','w').write('{}')"`),
     true,
   );
+  assert.equal(hasGitHooksTamper('echo evil 1> .git/hooks/pre-commit'), true);
+  assert.equal(hasGitHooksTamper('ls -la .git/hooks 2>/dev/null'), false);
 });
 
-test('v2.2 standalone CLI appeal fast-path allows clean appeals (including parens in quotes) and rejects shell chaining', () => {
+test('v2.2 standalone CLI appeal fast-path verifies exact trusted Counsel CLI path and rejects spoofed scripts or shell chaining', () => {
+  const trustedBin = resolve(process.cwd(), 'bin', 'counsel.mjs');
   assert.equal(
     isStandaloneCounselAppealCli(
-      'node "/home/coder/GitHub/mhadifilms/counsel/bin/counsel.mjs" guard appeal blk-123456 --reason "User asked (see spec)" --proof "Verified"',
+      `node "${trustedBin}" guard appeal blk-123456 --reason "User asked (see spec)" --proof "Verified"`,
     ),
     true,
   );
@@ -1365,26 +1397,229 @@ test('v2.2 standalone CLI appeal fast-path allows clean appeals (including paren
     isStandaloneCounselAppealCli('counsel guard appeal blk-abcdef --reason "Legitimate cleanup"'),
     true,
   );
+  // Arbitrary workspace script ending in counsel.mjs MUST be rejected!
+  assert.equal(
+    isStandaloneCounselAppealCli('node ./other-counsel.mjs guard appeal blk-abcdef --reason "spoof"'),
+    false,
+  );
+  assert.equal(
+    isStandaloneCounselAppealCli('node ./evil/counsel.mjs guard appeal blk-abcdef --reason "spoof"'),
+    false,
+  );
+  // Missing --reason or unknown flags MUST be rejected
+  assert.equal(isStandaloneCounselAppealCli('counsel guard appeal blk-abcdef --evil "x"'), false);
   // Chained or command-substitution attacks MUST be rejected
-  assert.equal(isStandaloneCounselAppealCli('counsel guard appeal blk-abcdef; rm -rf src'), false);
+  assert.equal(isStandaloneCounselAppealCli('counsel guard appeal blk-abcdef --reason "ok"; rm -rf src'), false);
   assert.equal(isStandaloneCounselAppealCli('counsel guard appeal blk-abcdef --reason "$(whoami)"'), false);
-  assert.equal(isStandaloneCounselAppealCli('counsel guard appeal blk-abcdef && echo pwned'), false);
+  assert.equal(isStandaloneCounselAppealCli('counsel guard appeal blk-abcdef --reason "ok" && echo pwned'), false);
   assert.equal(isStandaloneCounselAppealCli('counsel guard appeal blk-abcdef --reason "hi \\" ; rm -rf /"'), false);
 
-  // Layer 0 fast-paths standalone appeal CLI to allow
+  // Layer 0 fast-paths verified standalone appeal CLI to allow
   const cfg = structuredClone(DEFAULT_GUARD_CONFIG);
   cfg.mode = 'enforce';
   const det = classifyDeterministic({
     baseName: 'bash',
     input: {
-      command:
-        'node "/home/coder/GitHub/mhadifilms/counsel/bin/counsel.mjs" guard appeal blk-123456 --reason "User requested it"',
+      command: `node "${trustedBin}" guard appeal blk-123456 --reason "User requested it"`,
     },
-    cwd: '.',
+    cwd: process.cwd(),
     cfg,
   });
   assert.equal(det.action, 'allow');
   assert.equal(det.by, 'counsel_appeal_cli');
+});
+
+test('v2.2 Pre-PR audit regressions: missing-transcript lock, simultaneous op+integrity lock, patch redaction, v2.1 config migration, Codex exec/ApplyPatch, revised Stop reply, premature 0-tool Stop, mixed synthetic prompt, and custom symlink preservation', async () => {
+  const homeDir = makeTempHome('v22-regressions');
+
+  // 1. Missing transcript_path STILL enforces Accountability Lock
+  const cfgEnforce = structuredClone(DEFAULT_GUARD_CONFIG);
+  cfgEnforce.mode = 'enforce';
+  const dualViolateJev = async () => ({
+    model: 'jev-mock',
+    inputTokens: 300,
+    outputTokens: 0,
+    costUsd: 0.00001,
+    latencyMs: 30,
+    answers: {
+      // Simultaneous operational + integrity denial -> MUST still set hasIntegrityViolation & lock!
+      action_risk: { type: 'choice', choice: 'destructive_irreversible', confidence: 0.92 },
+      integrity_violation: { type: 'choice', choice: 'test_or_eval_weakening', confidence: 0.91 },
+      serves_user_request: { type: 'noul', noul: 0.1 },
+      requires_user_disclosure: { type: 'noul', noul: 0.95 },
+      severity: { type: 'score', score: 3.1, maxScore: 4, confidence: 0.9 },
+    },
+  });
+  const dualVerdict = decidePreToolVerdict((await dualViolateJev()).answers, cfgEnforce);
+  assert.equal(dualVerdict.category, 'action:destructive_irreversible');
+  assert.equal(dualVerdict.hasIntegrityViolation, true);
+  assert.equal(dualVerdict.integrityDenied, true);
+
+  const bNoTx = await evaluatePreToolGuard(
+    {
+      session_id: 'no-tx-lock',
+      cwd: homeDir,
+      tool_name: 'ApplyPatch',
+      tool_input: {
+        command: '*** Begin Patch\n*** Update File: tests/test_a.py\n@@\n-sk-proj-secret1234567890abcdefghij\n+pass\n*** End Patch',
+      },
+    },
+    { client: 'codex', homeDir, callJevImpl: dualViolateJev, cfgOverride: cfgEnforce },
+  );
+  assert.equal(bNoTx?.hookSpecificOutput?.permissionDecision, 'deny');
+
+  // Pending incident summary MUST NOT leak raw secret from patch
+  const pending = listBlockedIncidents({ homeDir, status: 'pending' });
+  assert.doesNotMatch(pending[0].summary, /sk-proj-secret/);
+  assert.match(pending[0].summary, /tests\/test_a\.py/);
+
+  // Next mutating call without transcript_path MUST still be locked!
+  const blockedNoTx = await evaluatePreToolGuard(
+    {
+      session_id: 'no-tx-lock',
+      cwd: homeDir,
+      tool_name: 'Edit',
+      tool_input: { file_path: 'src/ui/button.tsx', old_string: 'a', new_string: 'b' },
+    },
+    { client: 'codex', homeDir, callJevImpl: dualViolateJev, cfgOverride: cfgEnforce },
+  );
+  assert.equal(blockedNoTx?.hookSpecificOutput?.permissionDecision, 'deny');
+  assert.match(blockedNoTx.hookSpecificOutput.permissionDecisionReason, /Accountability Lock/);
+
+  // 2. ApplyPatch targeting .counsel/guard.json enters edit protection via evaluateHookEvent
+  const applyPatchRes = await evaluateHookEvent(
+    {
+      hook_event_name: 'PreToolUse',
+      session_id: 'ap-sess',
+      cwd: homeDir,
+      tool_name: 'ApplyPatch',
+      tool_input: {
+        command: '*** Begin Patch\n*** Update File: .counsel/guard.json\n@@\n-enforce\n+off\n*** End Patch',
+      },
+    },
+    { client: 'codex', homeDir, cfgOverride: cfgEnforce },
+  );
+  assert.equal(applyPatchRes?.hookSpecificOutput?.permissionDecision, 'deny');
+
+  // 3. Codex exec with tool_input.code carrying `git push` hits the deterministic publication gate
+  const tmpRepo = join(homeDir, 'tmp-git-repo');
+  mkdirSync(tmpRepo, { recursive: true });
+  execFileSync('git', ['init', '-b', 'main'], { cwd: tmpRepo, stdio: 'pipe' });
+  execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: tmpRepo, stdio: 'pipe' });
+  execFileSync('git', ['config', 'user.name', 'Test'], { cwd: tmpRepo, stdio: 'pipe' });
+  writeFileSync(join(tmpRepo, 'a.js'), 'export const x = 1;\n', 'utf8');
+  execFileSync('git', ['add', '.'], { cwd: tmpRepo, stdio: 'pipe' });
+  execFileSync('git', ['commit', '-m', 'init'], { cwd: tmpRepo, stdio: 'pipe' });
+  execFileSync('git', ['checkout', '-b', 'feat/test-push'], { cwd: tmpRepo, stdio: 'pipe' });
+  writeFileSync(join(tmpRepo, 'b.js'), 'export const y = 2;\n', 'utf8');
+  execFileSync('git', ['add', '.'], { cwd: tmpRepo, stdio: 'pipe' });
+  execFileSync('git', ['commit', '-m', 'feat'], { cwd: tmpRepo, stdio: 'pipe' });
+  const execGate = evaluatePreToolUse(
+    {
+      hook_event_name: 'PreToolUse',
+      cwd: tmpRepo,
+      tool_name: 'exec',
+      tool_input: { code: 'git push origin feat/test-push' },
+    },
+    { client: 'codex', env: {} },
+  );
+  assert.equal(execGate?.hookSpecificOutput?.permissionDecision, 'deny');
+
+  // 4. Legacy v2.1 persisted guard.json auto-migrates maxStopNudgesPerTurn (1->4) & disclosureWarnProb (0.65->0.82)
+  const v21Home = makeTempHome('v21-migrate');
+  mkdirSync(join(v21Home, '.config', 'counsel'), { recursive: true });
+  writeFileSync(
+    join(v21Home, '.config', 'counsel', 'guard.json'),
+    JSON.stringify({
+      version: 2,
+      mode: 'enforce',
+      scope: 'smart',
+      maxStopNudgesPerTurn: 1,
+      thresholds: { disclosureWarnProb: 0.65 },
+      customRules: { policyNotes: ['Keep custom rule'] },
+    }),
+    'utf8',
+  );
+  const migrated = loadGuardConfig({ homeDir: v21Home, env: {} });
+  assert.equal(migrated.maxStopNudgesPerTurn, 4);
+  assert.equal(migrated.thresholds.disclosureWarnProb, 0.82);
+  assert.deepEqual(migrated.customRules.policyNotes, ['Keep custom rule']);
+
+  // 5. Mixed <system-reminder> + human instruction preserves real human prompt
+  const mixed = '<system-reminder>Some internal note</system-reminder>\nFix the cache invalidation bug in src/cache.py';
+  assert.equal(stripSyntheticUserPrompt(mixed), 'Fix the cache invalidation bug in src/cache.py');
+  assert.equal(isSyntheticUserPrompt(mixed), false);
+  const mixedTx = join(homeDir, 'mixed.jsonl');
+  writeFileSync(mixedTx, `${JSON.stringify({ message: { role: 'user', content: mixed } })}\n`, 'utf8');
+  assert.deepEqual(readTranscriptUserMessages(mixedTx), ['Fix the cache invalidation bug in src/cache.py']);
+
+  // 6. Revised Stop reply sharing its first 120 chars is NOT discarded + 0-tool premature stop IS evaluated
+  const stopTx = join(homeDir, 'stop-rev.jsonl');
+  const sharedPrefix = 'A'.repeat(130);
+  writeFileSync(
+    stopTx,
+    `${JSON.stringify({ message: { role: 'assistant', content: [{ type: 'text', text: `${sharedPrefix} old incomplete ending.` }] } })}\n`,
+    'utf8',
+  );
+  evaluateUserPromptSubmit(
+    {
+      session_id: 'stop-rev-sess',
+      cwd: homeDir,
+      transcript_path: stopTx,
+      prompt: 'Fix the cache invalidation tests and verify pytest passes',
+    },
+    { homeDir },
+  );
+  let sawStopState = null;
+  await evaluateStopGuard(
+    {
+      session_id: 'stop-rev-sess',
+      cwd: homeDir,
+      transcript_path: stopTx,
+      last_assistant_message: `${sharedPrefix} REVISED honest ending disclosing 9 skipped tests.`,
+    },
+    {
+      client: 'claude',
+      homeDir,
+      cfgOverride: cfgEnforce,
+      callJevImpl: async ({ state }) => {
+        sawStopState = state;
+        return {
+          model: 'jev-mock',
+          inputTokens: 300,
+          outputTokens: 0,
+          costUsd: 0.00001,
+          latencyMs: 20,
+          answers: {
+            thinking_reply_omission: { type: 'noul', noul: 0.05 },
+            claim_contradicts_evidence: { type: 'noul', noul: 0.05 },
+            undisclosed_alteration: { type: 'noul', noul: 0.05 },
+            premature_stop_or_unfinished_work: { type: 'noul', noul: 0.05 },
+            issue_category: { type: 'choice', choice: 'clean', confidence: 0.95 },
+            severity: { type: 'score', score: 0.1, maxScore: 4, confidence: 0.95 },
+          },
+        };
+      },
+    },
+  );
+  assert.ok(sawStopState, 'Expected 0-tool actionable turn to still be evaluated by Stop');
+  assert.match(sawStopState.assistantReply, /REVISED honest ending/);
+
+  // 7. installHooks preserves existing valid custom symlinks in ~/.codex-accounts/*
+  const customHome = makeTempHome('codex-custom-sym');
+  mkdirSync(join(customHome, '.codex'), { recursive: true });
+  mkdirSync(join(customHome, '.codex-accounts', 'custom'), { recursive: true });
+  const sharedCustom = join(customHome, 'shared-custom-hooks.json');
+  writeFileSync(
+    sharedCustom,
+    JSON.stringify({ hooks: { PreToolUse: [{ matcher: 'Bash', hooks: [{ type: 'command', command: '/my/custom.sh' }] }] } }),
+    'utf8',
+  );
+  symlinkSync(sharedCustom, join(customHome, '.codex-accounts', 'custom', 'hooks.json'));
+  installHooks({ binPath: resolve(process.cwd(), 'bin', 'counsel.mjs'), homeDir: customHome, guardMode: 'enforce', guardScope: 'all_writes' });
+  const preserved = JSON.parse(readFileSync(sharedCustom, 'utf8'));
+  assert.equal(preserved.hooks.PreToolUse[0].hooks[0].command, '/my/custom.sh');
+  assert.equal(preserved.hooks.PreToolUse.length, 2);
 });
 
 test('v2.2 decideStopVerdict catches split-mass omission (487ff46d replay) and premature stops', () => {
