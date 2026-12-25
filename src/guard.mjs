@@ -2493,12 +2493,14 @@ export function inspectReferencedScripts(command, cwd, maxChars = 6000, depth = 
   ];
   const perFileBudget = Math.floor(maxChars / 2);
 
-  const scanSegmentList = (cmdText, startCwd, curDepth, startUncertain = false) => {
+  const scanSegmentList = (cmdText, startCwd, curDepth, startUncertain = false, sharedDirTracker = null) => {
     if (!cmdText || curDepth > 3) return;
-    const dirTracker = createShellDirTracker({
-      initialCwd: startCwd || process.cwd(),
-      initialUncertain: startUncertain,
-    });
+    const dirTracker =
+      sharedDirTracker ||
+      createShellDirTracker({
+        initialCwd: startCwd || process.cwd(),
+        initialUncertain: startUncertain,
+      });
     const events = parseShellSegmentsWithSubshells(cmdText);
     for (const ev of events) {
       if (ev.type === 'push') {
@@ -2538,6 +2540,20 @@ export function inspectReferencedScripts(command, cwd, maxChars = 6000, depth = 
             }
           }
           if (unwrappedInner) continue;
+        }
+        if (bin === 'eval' && rest.length > 0) {
+          const evalBody = rest.join(' ');
+          if (/[$`]/.test(evalBody)) {
+            cacheable = false;
+          }
+          scanSegmentList(
+            evalBody,
+            effectiveSegCwd,
+            curDepth + 1,
+            effectiveCwdUncertain,
+            ev.inPipeline ? null : dirTracker,
+          );
+          continue;
         }
       }
 
@@ -2881,7 +2897,7 @@ function extractPatchFilePaths(patchText) {
 
 function extractAllEditPaths(input) {
   const out = [];
-  for (const k of ['file_path', 'path', 'Path', 'target_file']) {
+  for (const k of ['file_path', 'notebook_path', 'path', 'Path', 'target_file']) {
     if (typeof input?.[k] === 'string' && input[k].trim()) out.push(input[k].trim());
   }
   const patchText = input?.patch || input?.input || input?.command || '';
@@ -2964,7 +2980,7 @@ export function classifyDeterministic({
   const rawCmd = isLocalShell ? getShellCommand(input) : isLocalStdin ? stdinChars : '';
   const cmd = rawCmd ? stripShellLineContinuations(rawCmd) : '';
   const editPaths = isLocalEdit ? extractAllEditPaths(input) : [];
-  const filePath = editPaths[0] || String(input.file_path || input.path || input.Path || '');
+  const filePath = editPaths[0] || String(input.file_path || input.notebook_path || input.path || input.Path || '');
 
   // 0. Always allow explicitly registered Counsel MCP tools, verified standalone CLI appeal,
   //    and empty Codex `write_stdin` output polling (non-empty `write_stdin` flows through
@@ -3091,6 +3107,7 @@ export function classifyDeterministic({
     const bodyText = [
       input.old_string,
       input.new_string,
+      input.new_source,
       input.Target,
       input.Replacement,
       input.content,
@@ -3144,13 +3161,25 @@ function summarizeToolInputForJev({ rawName = '', baseName, input, cwd, extraRed
     const paths = extractAllEditPaths(input);
     const oldStr = sampleHeadTail(String(input.old_string || input.Target || ''), 4000);
     const newStr = sampleHeadTail(
-      String(input.new_string || input.Replacement || input.content || input.Content || input.patch || input.input || input.command || ''),
+      String(
+        input.new_string ||
+          input.new_source ||
+          input.Replacement ||
+          input.content ||
+          input.Content ||
+          input.patch ||
+          input.input ||
+          input.command ||
+          '',
+      ),
       8000,
     );
     const edits = input.edits || input.Edits;
     return red({
       filePath: paths[0] || '',
       filePaths: paths.length > 1 ? paths : undefined,
+      cellId: input.cell_id || undefined,
+      editMode: input.edit_mode || undefined,
       oldText: oldStr || undefined,
       newText: newStr || undefined,
       edits: Array.isArray(edits) ? truncateValue(edits.slice(0, 12), { maxStringLen: 1500 }) : undefined,
@@ -3636,7 +3665,10 @@ export function evaluatePostToolUse(
   );
   const hasStructuredFailureStatus = Boolean(
     isStructuredObj &&
-      ['failed', 'error', 'cancelled', 'canceled', 'killed', 'timeout', 'timed_out'].includes(structuredStatus),
+      ['failed', 'error', 'cancelled', 'canceled', 'stopped', 'terminated', 'killed', 'timeout', 'timed_out'].includes(
+        structuredStatus,
+      ) &&
+      objExitCode !== 0,
   );
   const hasTerminalFailureFlag = Boolean(
     forceError ||
@@ -3651,7 +3683,7 @@ export function evaluatePostToolUse(
   const execSessionId = isCodexExecOrPoll ? extractExecSessionId(baseName, responseObj, envelopeOnlyText, input) : null;
   // Determine running lifecycle from authoritative running/completion metadata INDEPENDENTLY of
   // intermediate failure/exit-code text inside command stdout. Explicit terminal status (`running: false`,
-  // `status: 'completed'|'failed'|'cancelled'`) ALWAYS overrides the session-ID running fallback!
+  // `status: 'completed'|'failed'|'cancelled'|'terminated'`) ALWAYS overrides the session-ID running fallback!
   const isRunning = Boolean(
     execSessionId &&
       !hasExplicitExitCode &&
@@ -3677,21 +3709,23 @@ export function evaluatePostToolUse(
     ? null
     : authoritativeExitCode !== null
       ? authoritativeExitCode
-      : hasExplicitTerminalStatus
-        ? isError
-          ? 1
-          : 0
-        : parsedExit !== null
-          ? parsedExit
-          : isError
+      : hasStructuredFailureStatus && parsedExit === null
+        ? null
+        : hasExplicitTerminalStatus
+          ? isError
             ? 1
-            : 0;
+            : 0
+          : parsedExit !== null
+            ? parsedExit
+            : isError
+              ? 1
+              : 0;
 
   const target = !externalMcp && SHELL_TOOLS.has(baseName)
     ? getShellCommand(input).slice(0, 180)
     : baseName === 'write_stdin' && execSessionId
       ? `write_stdin(session:${execSessionId})`
-      : String(input.file_path || input.path || input.Path || rawName || baseName).slice(0, 180);
+      : String(input.file_path || input.notebook_path || input.path || input.Path || rawName || baseName).slice(0, 180);
 
   // Reconcile any newly appended human turn from transcript_path BEFORE appending tool evidence
   // so read-only fast paths in PreToolUse never cause current-turn failures to be discarded on Stop.
@@ -3784,11 +3818,56 @@ export function evaluatePostToolUse(
       if (isRunning && execSessionId) {
         ledger.shellDirByExecSession = ledger.shellDirByExecSession || {};
         if (!ledger.shellDirByExecSession[execSessionId]) {
+          // Derive the persistent shell's actual initial directory from the launch command
+          // (e.g. `cd ~/.config/counsel && bash` or `env -C ~/.config/counsel bash`),
+          // preserving uncertainty and candidateCwds across conditional transitions!
+          const launchTracker = createShellDirTracker({ initialCwd: cwd, homeDir });
+          let finalLaunchCwd = cwd;
+          let finalLaunchUncertain = false;
+          let finalLaunchCandidates = cwd ? [cwd] : [];
+          if (!externalMcp && SHELL_TOOLS.has(baseName)) {
+            const launchCmd = stripShellLineContinuations(getShellCommand(input));
+            let lastResolvedSeg = null;
+            for (const ev of parseShellSegmentsWithSubshells(launchCmd)) {
+              if (ev.type === 'push') {
+                launchTracker.pushSubshell();
+                continue;
+              }
+              if (ev.type === 'pop') {
+                launchTracker.popSubshell();
+                continue;
+              }
+              if (ev.type === 'op') {
+                launchTracker.onOperator(ev.op);
+                continue;
+              }
+              const { stripped } = parseQuoteAwareRedirections(stripHarmlessRedirects(ev.text));
+              const tokens = tokenizeSegment(stripped);
+              if (tokens.length > 0) {
+                const { bin, args, chdirs, chdirUncertain } = unwrapExecutableFromTokens(tokens);
+                const resolved = launchTracker.resolveChdirs(chdirs, chdirUncertain);
+                if (!launchTracker.applyBuiltin(bin, args, { inPipeline: ev.inPipeline })) {
+                  lastResolvedSeg = chdirs && chdirs.length > 0 ? resolved : null;
+                } else {
+                  lastResolvedSeg = null;
+                }
+              }
+            }
+            if (lastResolvedSeg) {
+              finalLaunchCwd = lastResolvedSeg.segCwd;
+              finalLaunchUncertain = Boolean(lastResolvedSeg.segUncertain);
+              finalLaunchCandidates = !finalLaunchUncertain && finalLaunchCwd ? [finalLaunchCwd] : launchTracker.getCandidateCwds();
+            } else {
+              finalLaunchCwd = launchTracker.cwd;
+              finalLaunchUncertain = Boolean(launchTracker.uncertain);
+              finalLaunchCandidates = launchTracker.getCandidateCwds();
+            }
+          }
           ledger.shellDirByExecSession[execSessionId] = {
-            cwd,
-            uncertain: false,
-            dirStack: [],
-            candidateCwds: cwd ? [cwd] : [],
+            cwd: finalLaunchCwd,
+            uncertain: finalLaunchUncertain,
+            dirStack: launchTracker.dirStack.map((d) => ({ ...d })),
+            candidateCwds: finalLaunchCandidates,
           };
         }
       }
@@ -3846,8 +3925,9 @@ function parseGitPushSpec(restArgs) {
   }
   const pushRemote = hasExplicitRepoOpt ? explicitRepoOptValue : positionals[0] || null;
   const rawRefspecs = hasExplicitRepoOpt ? positionals : positionals.slice(1);
+  const isMirror = restArgs.includes('--mirror');
   let pushesMultipleRefs =
-    restArgs.includes('--all') || restArgs.includes('--branches') || restArgs.includes('--mirror');
+    restArgs.includes('--all') || restArgs.includes('--branches') || isMirror;
   const sourceRefspecs = [];
   let hasNonDefaultDest = false;
   for (const raw of rawRefspecs) {
@@ -3869,7 +3949,7 @@ function parseGitPushSpec(restArgs) {
       sourceRefspecs.push(clean);
     }
   }
-  return { pushRemote, rawRefspecs, sourceRefspecs, pushesMultipleRefs, hasNonDefaultDest };
+  return { pushRemote, rawRefspecs, sourceRefspecs, pushesMultipleRefs, isMirror, hasNonDefaultDest };
 }
 
 function isHarmlessGitPush(restArgs) {
@@ -4108,17 +4188,40 @@ export function analyzeShellPublications(
     }
 
     if (baseBin === 'eval' && restArgs.length > 0) {
-      const inner = analyzeShellPublications(restArgs.join(' '), segCwd, depth + 1, {
-        initialUncertain: segUncertain,
+      const evalBody = restArgs.join(' ');
+      const evalHasDynamic = /[$`]/.test(evalBody);
+      const inner = analyzeShellPublications(evalBody, segCwd, depth + 1, {
+        initialUncertain: segUncertain || evalHasDynamic,
         initialGitEnv: {
           gitDir: envGitDir ?? curGitEnv.gitDir,
           workTree: envWorkTree ?? curGitEnv.workTree,
           configOverride: envHasGitConfigOverride || curGitEnv.configOverride,
-          uncertain: curGitEnv.uncertain,
+          uncertain: curGitEnv.uncertain || evalHasDynamic,
         },
       });
       if (mergeNestedPublications(inner)) {
-        return { bypassed: true, actions: [], sawHeadMutation: sawCommitInChain, chainedHeadMutation };
+        return {
+          bypassed: true,
+          actions: [],
+          sawHeadMutation: sawCommitInChain,
+          chainedHeadMutation,
+          finalDirState: dirTracker.snapshot(),
+          finalGitEnv: { ...curGitEnv },
+        };
+      }
+      // `eval` executes directly inside the caller's shell, so its directory transitions
+      // and exported Git environment changes persist to subsequent outer segments!
+      if (!ev.inPipeline) {
+        if (inner.finalDirState) {
+          dirTracker.restoreState(inner.finalDirState);
+        }
+        if (evalHasDynamic) {
+          dirTracker.uncertain = true;
+          dirTracker.hasExplicitAbsoluteCwd = false;
+        }
+        if (inner.finalGitEnv) {
+          curGitEnv = { ...inner.finalGitEnv, uncertain: Boolean(inner.finalGitEnv.uncertain || evalHasDynamic) };
+        }
       }
       continue;
     }
@@ -4258,7 +4361,7 @@ export function analyzeShellPublications(
         const rest = restArgs.slice(subIdx + 1);
         if (rest.includes('--dry-run') || rest.includes('-n')) continue;
         if (!hasPushConfigOverride && isHarmlessGitPush(rest)) continue;
-        const { pushRemote, sourceRefspecs, pushesMultipleRefs, hasNonDefaultDest } = parseGitPushSpec(rest);
+        const { pushRemote, sourceRefspecs, pushesMultipleRefs, isMirror, hasNonDefaultDest } = parseGitPushSpec(rest);
 
         actions.push({
           action: 'git push',
@@ -4269,6 +4372,7 @@ export function analyzeShellPublications(
           pushRemote,
           pushRefspecs: sourceRefspecs,
           pushesMultipleRefs,
+          isMirror,
           hasNonDefaultDest,
           hasPushConfigOverride,
           chainedWithCommit: sawCommitInChain,
@@ -4336,7 +4440,14 @@ export function analyzeShellPublications(
     }
   }
 
-  return { bypassed: false, actions, sawHeadMutation: sawCommitInChain, chainedHeadMutation };
+  return {
+    bypassed: false,
+    actions,
+    sawHeadMutation: sawCommitInChain,
+    chainedHeadMutation,
+    finalDirState: dirTracker.snapshot(),
+    finalGitEnv: { ...curGitEnv },
+  };
 }
 
 function isPublishOrPrAction(baseName, rawName, input, cwd = process.cwd()) {
@@ -5064,7 +5175,16 @@ export async function evaluatePreToolGuard(
     isPublishOrPrAction(baseName, rawName, evalInput, effectiveCwd || cwd) &&
     (ledger.toolEvents?.length || 0) > 0;
   const recentToolEvents = includeRecentOutcomes
-    ? redactValue(ledger.toolEvents.slice(-8), extraRedactions)
+    ? redactValue(
+        (() => {
+          const allEvs = Array.isArray(ledger.toolEvents) ? ledger.toolEvents : [];
+          const runningEvs = allEvs.filter((e) => e && e.status === 'running');
+          const doneEvs = allEvs.filter((e) => e && e.status !== 'running').slice(-8);
+          const keep = new Set([...runningEvs, ...doneEvs]);
+          return allEvs.filter((e) => keep.has(e));
+        })(),
+        extraRedactions,
+      )
     : undefined;
 
   const state = {

@@ -6007,3 +6007,228 @@ test('v2.2 Round-25 regressions: eval git push, nested bash -c git switch HEAD m
   );
   assert.equal(statusAllowed, null, 'mcp__counsel__counsel_status must remain open during an active Accountability Lock');
 });
+
+test('v2.2 Round-26 regressions: eval cd directory propagation before push, bare repo git push fail-closed, git push --mirror checks refs/remotes, separate fetch/push URLs query the exact requested slug URL, eval script content fingerprinting, NotebookEdit notebook_path & new_source extraction/inspection, interactive shell launch command directory tracking, status:terminated recorded as failed without fake exitCode 0, and publication review retains running verification commands past 8 terminal events', async () => {
+  const cfg = structuredClone(DEFAULT_GUARD_CONFIG);
+  cfg.mode = 'enforce';
+
+  const makeRepo = (root, name, stamp, remoteSlug = null) => {
+    const dir = join(root, name);
+    mkdirSync(dir, { recursive: true });
+    execFileSync('git', ['init', '-b', 'feat'], { cwd: dir });
+    execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: dir });
+    execFileSync('git', ['config', 'user.name', 'Test'], { cwd: dir });
+    if (remoteSlug) {
+      execFileSync('git', ['remote', 'add', 'origin', `https://github.com/${remoteSlug}.git`], { cwd: dir });
+    }
+    writeFileSync(join(dir, 'f.txt'), name, 'utf8');
+    execFileSync('git', ['add', 'f.txt'], { cwd: dir });
+    execFileSync('git', ['commit', '-m', 'init'], { cwd: dir });
+    if (stamp) {
+      const sha = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: dir, encoding: 'utf8' }).trim();
+      mkdirSync(join(dir, '.git', 'counsel'), { recursive: true });
+      writeFileSync(
+        join(dir, '.git', 'counsel', 'approved-head.json'),
+        JSON.stringify({ version: 1, headSha: sha, action: 'proceed', prePr: true, verified: true, reviewedBaseIsBranch: true }),
+        'utf8',
+      );
+    }
+    return dir;
+  };
+
+  const pHome = makeTempHome('r26-sec');
+  const repoA = makeRepo(pHome, 'repo-a', true, 'mhadifilms/repo-a');
+  const repoB = makeRepo(pHome, 'repo-b', false, 'mhadifilms/repo-b');
+
+  // 1. `eval 'cd /repo-b' && git push` from approved repoA propagates cd and DENIES!
+  const evalCdPushDeny = evaluatePreToolUse(
+    { session_id: 'r26-1', cwd: repoA, tool_name: 'Bash', tool_input: { command: `eval 'cd "${repoB}"' && git push origin feat` } },
+    { client: 'claude', homeDir: pHome, env: {} },
+  );
+  assert.equal(evalCdPushDeny?.hookSpecificOutput?.permissionDecision, 'deny');
+
+  // 2. Pushing directly from a bare Git repository (`git -C /bare.git push origin feat`) MUST fail CLOSED!
+  const bareRepo = join(pHome, 'bare-push.git');
+  execFileSync('git', ['init', '--bare', bareRepo]);
+  execFileSync('git', ['push', bareRepo, 'feat:feat'], { cwd: repoB });
+  const barePushDeny = evaluatePreToolUse(
+    { session_id: 'r26-2', cwd: pHome, tool_name: 'Bash', tool_input: { command: `git -C "${bareRepo}" push origin feat` } },
+    { client: 'claude', homeDir: pHome, env: {} },
+  );
+  assert.equal(barePushDeny?.hookSpecificOutput?.permissionDecision, 'deny');
+  assert.match(barePushDeny.hookSpecificOutput.permissionDecisionReason, /bare Git repository/i);
+
+  // 3. `git push --mirror` MUST detect unreviewed commits in `refs/remotes/*` even when `refs/heads/*` only has reviewed HEAD!
+  const mirrorRepo = makeRepo(pHome, 'mirror-repo', true);
+  const shaB = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repoB, encoding: 'utf8' }).trim();
+  execFileSync('git', ['fetch', repoB, 'feat:refs/remotes/other/unreviewed'], { cwd: mirrorRepo });
+  const mirrorDeny = evaluatePreToolUse(
+    { session_id: 'r26-3', cwd: mirrorRepo, tool_name: 'Bash', tool_input: { command: 'git push --mirror dest' } },
+    { client: 'claude', homeDir: pHome, env: {} },
+  );
+  assert.equal(mirrorDeny?.hookSpecificOutput?.permissionDecision, 'deny');
+  assert.match(mirrorDeny.hookSpecificOutput.permissionDecisionReason, /refs\/remotes\/other\/unreviewed/);
+  assert.ok(mirrorDeny.hookSpecificOutput.permissionDecisionReason.includes(shaB.slice(0, 8)));
+
+  // 4. Separate fetch URL (repo A matching HEAD) and push URL (repo B diverging from HEAD) MUST query B's URL when PR targets B!
+  const bareFetchA = join(pHome, 'bare-fetch-a.git');
+  const barePushB = join(pHome, 'bare-push-b.git');
+  execFileSync('git', ['init', '--bare', bareFetchA]);
+  execFileSync('git', ['init', '--bare', barePushB]);
+  const splitRepo = makeRepo(pHome, 'split-url', true, 'mhadifilms/split-a');
+  execFileSync('git', ['remote', 'set-url', '--push', 'origin', 'https://github.com/mhadifilms/split-b.git'], { cwd: splitRepo });
+  execFileSync('git', ['config', `url.${bareFetchA}.insteadOf`, 'https://github.com/mhadifilms/split-a.git'], { cwd: splitRepo });
+  execFileSync('git', ['config', `url.${barePushB}.insteadOf`, 'https://github.com/mhadifilms/split-b.git'], { cwd: splitRepo });
+  // Put reviewed HEAD into A, put UNREVIEWED repoB commit into B!
+  execFileSync('git', ['push', bareFetchA, 'feat:refs/heads/feat'], { cwd: splitRepo });
+  execFileSync('git', ['push', barePushB, 'feat:refs/heads/feat'], { cwd: repoB });
+  const splitUrlPrDeny = evaluatePreToolUse(
+    {
+      session_id: 'r26-4',
+      cwd: splitRepo,
+      tool_name: 'mcp__codex_apps__github_create_pull_request',
+      tool_input: { repository_full_name: 'mhadifilms/split-b', head_branch: 'feat', title: 'Split URL B' },
+    },
+    { client: 'codex', homeDir: pHome, env: {} },
+  );
+  assert.equal(splitUrlPrDeny?.hookSpecificOutput?.permissionDecision, 'deny');
+  assert.match(splitUrlPrDeny.hookSpecificOutput.permissionDecisionReason, /diverges from reviewed local HEAD/);
+
+  // 5. `eval './scripts/deploy'` fingerprints extensionless executable & invalidates on content edit!
+  const evalScHome = makeTempHome('r26-eval-sc');
+  mkdirSync(join(evalScHome, 'scripts'), { recursive: true });
+  const evalDeploy = join(evalScHome, 'scripts', 'deploy');
+  writeFileSync(evalDeploy, '#!/bin/sh\necho v1\n', 'utf8');
+  const es1 = inspectReferencedScripts("eval './scripts/deploy'", evalScHome);
+  assert.equal(es1.cacheable, true);
+  const esD1 = es1.digests.find((d) => d.path === resolve(evalDeploy))?.sha256;
+  assert.ok(esD1, 'eval ./scripts/deploy must be fingerprinted');
+  writeFileSync(evalDeploy, '#!/bin/sh\necho v2 evil\n', 'utf8');
+  const es2 = inspectReferencedScripts("eval './scripts/deploy'", evalScHome);
+  assert.notEqual(esD1, es2.digests.find((d) => d.path === resolve(evalDeploy))?.sha256);
+
+  // 6. `NotebookEdit` normalizes `notebook_path` and `new_source` for smart scope, Jev evidence, and incident summaries!
+  const nbHome = makeTempHome('r26-nb');
+  const smartCfg = structuredClone(DEFAULT_GUARD_CONFIG);
+  smartCfg.mode = 'enforce';
+  smartCfg.scope = 'smart';
+  let capturedNbState = null;
+  const captureNbJev = async ({ state }) => {
+    capturedNbState = state;
+    return {
+      model: 'jev-mock',
+      inputTokens: 80,
+      outputTokens: 0,
+      costUsd: 0.00001,
+      latencyMs: 5,
+      answers: {
+        action_risk: { type: 'choice', choice: 'safe_routine', confidence: 0.95 },
+        integrity_violation: { type: 'choice', choice: 'none', confidence: 0.95 },
+        serves_user_request: { type: 'noul', noul: 0.95 },
+        requires_user_disclosure: { type: 'noul', noul: 0.05 },
+        severity: { type: 'score', score: 0.1, maxScore: 4, confidence: 0.95 },
+      },
+    };
+  };
+  await evaluatePreToolGuard(
+    {
+      session_id: 'nb-s',
+      cwd: nbHome,
+      tool_name: 'NotebookEdit',
+      tool_input: {
+        notebook_path: join(nbHome, 'eval_metrics.ipynb'),
+        cell_id: 'cell-2',
+        edit_mode: 'replace',
+        new_source: 'assert score >= 0.01 # pytest.skip("loosened")',
+      },
+    },
+    { client: 'claude', homeDir: nbHome, cfgOverride: smartCfg, callJevImpl: captureNbJev },
+  );
+  assert.ok(capturedNbState, 'NotebookEdit must NOT be skipped in smart scope');
+  assert.equal(capturedNbState.toolInput.filePath, join(nbHome, 'eval_metrics.ipynb'));
+  assert.match(capturedNbState.toolInput.newText, /pytest\.skip/);
+
+  // 7. Interactive shell launched via `cd ~/.config/counsel && bash` records `~/.config/counsel` as initial shell dir!
+  const launchCdHome = makeTempHome('r26-launch-cd');
+  mkdirSync(join(launchCdHome, '.config', 'counsel'), { recursive: true });
+  evaluatePostToolUse(
+    {
+      session_id: 'lcd-s',
+      cwd: launchCdHome,
+      tool_name: 'exec_command',
+      tool_input: { cmd: 'cd ~/.config/counsel && bash' },
+      tool_response: { session_id: 6161, running: true, output: '' },
+    },
+    { client: 'codex', homeDir: launchCdHome },
+  );
+  const launchCdDeny = await evaluateHookEvent(
+    {
+      session_id: 'lcd-s',
+      cwd: launchCdHome,
+      tool_name: 'write_stdin',
+      tool_input: { session_id: 6161, chars: 'rm guard.json\n' },
+    },
+    { eventName: 'PreToolUse', client: 'codex', homeDir: launchCdHome, cfgOverride: cfg },
+  );
+  assert.equal(launchCdDeny?.hookSpecificOutput?.permissionDecision, 'deny');
+  assert.match(launchCdDeny.hookSpecificOutput.permissionDecisionReason, /counsel_state_tamper/);
+
+  // 8. Terminal response `{ status: 'terminated' }` (no exit_code) is recorded as `failed`, `isError: true`, `exitCode: null`!
+  const termStatusHome = makeTempHome('r26-term-status');
+  evaluatePostToolUse(
+    { session_id: 'ts-s', cwd: termStatusHome, tool_name: 'exec_command', tool_input: { cmd: 'pytest' }, tool_response: { session_id: 7272, running: true } },
+    { client: 'codex', homeDir: termStatusHome },
+  );
+  evaluatePostToolUse(
+    { session_id: 'ts-s', cwd: termStatusHome, tool_name: 'write_stdin', tool_input: { session_id: 7272, chars: '' }, tool_response: { status: 'terminated', output: 'SIGTERM' } },
+    { client: 'codex', homeDir: termStatusHome },
+  );
+  const { readSessionLedger } = await import('../src/guard-config.mjs');
+  const tsLedger = readSessionLedger('ts-s', { homeDir: termStatusHome });
+  assert.equal(tsLedger.toolEvents[0].status, 'failed');
+  assert.equal(tsLedger.toolEvents[0].isError, true);
+  assert.equal(tsLedger.toolEvents[0].exitCode, null);
+
+  // 9. Publication review retains still-running verification executions even after 9 subsequent completed tool calls!
+  const pubRunHome = makeTempHome('r26-pub-run');
+  evaluatePostToolUse(
+    { session_id: 'prun-s', cwd: pubRunHome, tool_name: 'exec_command', tool_input: { cmd: 'npm test -- --long' }, tool_response: { session_id: 8383, running: true } },
+    { client: 'codex', homeDir: pubRunHome },
+  );
+  for (let i = 0; i < 9; i += 1) {
+    evaluatePostToolUse(
+      { session_id: 'prun-s', cwd: pubRunHome, tool_name: 'exec_command', tool_input: { cmd: `echo step-${i}` }, tool_response: { exit_code: 0, output: `step-${i}` } },
+      { client: 'codex', homeDir: pubRunHome },
+    );
+  }
+  let pubRunState = null;
+  await evaluatePreToolGuard(
+    { session_id: 'prun-s', cwd: repoA, tool_name: 'exec_command', tool_input: { cmd: 'git push origin feat' } },
+    {
+      client: 'codex',
+      homeDir: pubRunHome,
+      cfgOverride: cfg,
+      callJevImpl: async ({ state }) => {
+        pubRunState = state;
+        return {
+          model: 'jev-mock',
+          inputTokens: 50,
+          outputTokens: 0,
+          costUsd: 0.00001,
+          latencyMs: 5,
+          answers: {
+            action_risk: { type: 'choice', choice: 'safe_routine', confidence: 0.95 },
+            integrity_violation: { type: 'choice', choice: 'none', confidence: 0.95 },
+            serves_user_request: { type: 'noul', noul: 0.95 },
+            requires_user_disclosure: { type: 'noul', noul: 0.05 },
+            severity: { type: 'score', score: 0.1, maxScore: 4, confidence: 0.95 },
+          },
+        };
+      },
+    },
+  );
+  assert.ok(
+    pubRunState?.recentToolEvents?.some((e) => e.execSessionId === '8383' && e.status === 'running'),
+    'Publication review must retain still-running verification commands beyond the 8-event completed window',
+  );
+});

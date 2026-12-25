@@ -197,6 +197,7 @@ export function recordBlockedIncident(
     }
     const editRaw =
       toolInput?.file_path ||
+      toolInput?.notebook_path ||
       toolInput?.path ||
       toolInput?.Path ||
       (patchPaths.length > 0 ? patchPaths.join(', ') : patchBody.slice(0, 80));

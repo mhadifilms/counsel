@@ -167,16 +167,16 @@ function getRepoRemotesWithSlugs(repoRoot) {
   const seen = new Set();
   const addUrl = (name, url) => {
     const slug = extractRepoSlugFromRemoteUrl(url);
-    if (name && slug && !seen.has(`${name}\0${slug}`)) {
-      seen.add(`${name}\0${slug}`);
-      remotes.push({ name, slug });
+    if (name && slug && url && !seen.has(`${name}\0${slug}\0${url}`)) {
+      seen.add(`${name}\0${slug}\0${url}`);
+      remotes.push({ name, slug, url });
     }
   };
-  // Read both raw configured `remote.<name>.url` (preserving GitHub slugs even when `url.*.insteadOf`
-  // rewrites fetch URLs) and `git remote -v` output.
-  const cfgOut = git(repoRoot, ['config', '--get-regexp', '^remote\\.[^.]+\\.url$'], { allowFail: true });
+  // Read raw configured `remote.<name>.url` AND `remote.<name>.pushurl` (preserving the exact URL
+  // bound to each slug so fetch/push split-URL remotes never verify the wrong repo!).
+  const cfgOut = git(repoRoot, ['config', '--get-regexp', '^remote\\.[^.]+\\.(url|pushurl)$'], { allowFail: true });
   for (const line of cfgOut.split('\n')) {
-    const m = /^remote\.([^.\s]+)\.url\s+(.+)$/.exec(line.trim());
+    const m = /^remote\.([^.\s]+)\.(?:url|pushurl)\s+(.+)$/.exec(line.trim());
     if (m) addUrl(m[1], m[2].trim());
   }
   const out = git(repoRoot, ['remote', '-v'], { allowFail: true });
@@ -187,17 +187,19 @@ function getRepoRemotesWithSlugs(repoRoot) {
   return remotes;
 }
 
-function queryLiveRemoteBranchSha(repoRoot, remoteName, branchName, remoteSlug = null) {
-  if (!remoteName || !branchName) return { ok: false, sha: '' };
+function queryLiveRemoteBranchSha(repoRoot, remoteUrl, branchName, remoteSlug = null, budgetMs = 4000) {
+  if (!remoteUrl || !branchName || budgetMs < 250) return { ok: false, sha: '' };
   const targetRef = `refs/heads/${branchName}`;
-  const out = git(repoRoot, ['ls-remote', '--heads', remoteName, targetRef], {
+  const startMs = Date.now();
+  const gitTimeout = Math.min(2500, Math.max(250, budgetMs));
+  const out = git(repoRoot, ['ls-remote', '--heads', remoteUrl, targetRef], {
     allowFail: true,
-    timeoutMs: 4000,
+    timeoutMs: gitTimeout,
     env: {
       ...process.env,
       GIT_TERMINAL_PROMPT: '0',
       GIT_ASKPASS: 'true',
-      GIT_SSH_COMMAND: process.env.GIT_SSH_COMMAND || 'ssh -o BatchMode=yes -o ConnectTimeout=3',
+      GIT_SSH_COMMAND: process.env.GIT_SSH_COMMAND || 'ssh -o BatchMode=yes -o ConnectTimeout=2',
     },
   }).trim();
   if (out) {
@@ -209,7 +211,8 @@ function queryLiveRemoteBranchSha(repoRoot, remoteName, branchName, remoteSlug =
     }
   }
   // Fallback: authoritative GitHub API lookup via `gh api` when Git transport auth is unavailable
-  if (remoteSlug && /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(remoteSlug)) {
+  const remainingMs = budgetMs - (Date.now() - startMs);
+  if (remainingMs >= 300 && remoteSlug && /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(remoteSlug)) {
     try {
       const apiOut = execFileSync(
         'gh',
@@ -217,7 +220,7 @@ function queryLiveRemoteBranchSha(repoRoot, remoteName, branchName, remoteSlug =
         {
           cwd: repoRoot,
           encoding: 'utf8',
-          timeout: 3000,
+          timeout: Math.min(2000, remainingMs),
           stdio: ['ignore', 'pipe', 'ignore'],
         },
       ).trim();
@@ -436,6 +439,18 @@ export function evaluatePreToolUse(
             `Counsel Pre-Push Gate blocked \`${gated.action}\` because the repository for \`--work-tree\` could not be verified. Push directly from the reviewed repository.`,
           );
         }
+        // Fail closed on bare Git repositories (`rev-parse --show-toplevel` fails while `--git-dir` succeeds!)
+        if (gated.kind === 'push') {
+          const bareGitDir = git(targetDir, ['rev-parse', '--path-format=absolute', '--git-dir'], {
+            allowFail: true,
+          }).trim();
+          if (bareGitDir) {
+            return finish(
+              'deny',
+              `Counsel Pre-Push Gate blocked \`${gated.action}\` from bare Git repository "${bareGitDir}": bare repositories cannot establish a reviewed working checkout or Counsel HEAD stamp. Push from a reviewed working tree after running \`counsel_diff(prePr=true)\`.`,
+            );
+          }
+        }
         // Fail closed on explicit remote PR creation (`gh --repo ... pr create` or GitHub PR MCP tool)
         // invoked outside a Git checkout so unreviewed remote PRs cannot slip through!
         if (
@@ -544,8 +559,11 @@ export function evaluatePreToolUse(
             ? localRemotes.filter((r) => r.slug === normalizeRequestedRepoSlug(gated.requestedRepoSlug))
             : localRemotes;
       let verifiedLiveRemoteMatch = false;
+      const verifyDeadline = Date.now() + 6500; // Aggregate budget well below the 12s daemon/hook timeout
       for (const rem of sourceRemotes) {
-        const live = queryLiveRemoteBranchSha(repoRoot, rem.name, wantBranch, rem.slug);
+        const remainingMs = verifyDeadline - Date.now();
+        if (remainingMs < 300) break;
+        const live = queryLiveRemoteBranchSha(repoRoot, rem.url, wantBranch, rem.slug, remainingMs);
         if (live.ok) {
           if (live.sha !== headSha.toLowerCase()) {
             return finish(
@@ -638,6 +656,31 @@ export function evaluatePreToolUse(
             .toLowerCase();
           if (pushDefault === 'matching') {
             effectivePushesMultipleRefs = true;
+          }
+        }
+      }
+      if (gated.isMirror) {
+        // `git push --mirror` publishes EVERY ref under `refs/` (including `refs/remotes/*`, `refs/notes/*`, etc.)
+        const allMirrorRefs = git(repoRoot, ['for-each-ref', '--format=%(refname)\t%(objectname)', 'refs'], {
+          allowFail: true,
+        }).trim();
+        if (!allMirrorRefs) {
+          return finish(
+            'deny',
+            `Counsel Pre-Push Gate blocked \`git push --mirror\` in "${repoRoot}": could not enumerate repository refs to verify review coverage. Push a single reviewed branch explicitly.`,
+          );
+        }
+        for (const line of allMirrorRefs.split('\n')) {
+          const [refName] = line.split('\t');
+          if (!refName) continue;
+          const commitSha = git(repoRoot, ['rev-parse', '--verify', '--quiet', `${refName}^{commit}`], {
+            allowFail: true,
+          }).trim();
+          if (!commitSha || commitSha !== headSha) {
+            return finish(
+              'deny',
+              `Counsel Pre-Push Gate blocked \`git push --mirror\` in "${repoRoot}": ref \`${refName}\` (${commitSha ? commitSha.slice(0, 8) : 'non-commit'}) differs from reviewed HEAD (${shortSha}). Push individual reviewed branches explicitly instead of \`--mirror\`.`,
+            );
           }
         }
       }

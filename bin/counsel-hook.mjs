@@ -123,8 +123,35 @@ async function main() {
     }
     return;
   }
-  // Do NOT double-run an in-flight Jev call or ledger mutation if the daemon accepted the request and timed out
+  // Do NOT double-run an in-flight Jev call or ledger mutation if the daemon accepted the request and timed out.
+  // For mandatory publication PreToolUse checks (push / PR creation), fail CLOSED instead of silently allowing!
   if (daemonRes.reason === 'response_timeout') {
+    const resolvedEvt = eventName || event?.hook_event_name || event?.hookEventName || event?.event || 'PreToolUse';
+    if (resolvedEvt === 'PreToolUse') {
+      const isAg = client === 'antigravity' || Boolean(event?.toolCall);
+      const rawTool = String(isAg ? event?.toolCall?.name : event?.tool_name || '');
+      const toolIn = (isAg ? event?.toolCall?.args : event?.tool_input) || {};
+      const wrapperTarget = /(^|[_.])tool_call$/i.test(rawTool) ? String(toolIn.name || '') : '';
+      const isPrTool =
+        /(^|[_.])(?:pull_request_create|create_pull_request)$/i.test(rawTool) ||
+        /(^|[_.])(?:pull_request_create|create_pull_request)$/i.test(wrapperTarget);
+      const shellCmd = String(toolIn.command || toolIn.cmd || toolIn.CommandLine || toolIn.chars || toolIn.input || '');
+      const mayPublish = pushGateOnly || isPrTool || /\b(?:git\b[^\n]*\bpush\b|gh\b[^\n]*\bpr\s+create\b)/i.test(shellCmd);
+      if (mayPublish) {
+        const reason =
+          'Counsel Pre-Push Gate timed out waiting for daemon verification of a mandatory push/PR publication. Retry the command after verifying Counsel review status (`counsel diff --pre-pr`).';
+        const denyOut = isAg
+          ? { decision: 'deny', reason }
+          : {
+              hookSpecificOutput: {
+                hookEventName: 'PreToolUse',
+                permissionDecision: 'deny',
+                permissionDecisionReason: reason,
+              },
+            };
+        process.stdout.write(`${JSON.stringify(denyOut)}\n`);
+      }
+    }
     return;
   }
 
