@@ -308,8 +308,9 @@ test('End-to-end cache, budget, selective verifier integration, and MCP JSON-RPC
   });
   assert.equal(proc.status, 0, proc.stderr);
   const replies = proc.stdout.trim().split('\n').map((l) => JSON.parse(l));
-  assert.equal(replies[1].result.tools.length, 5);
+  assert.equal(replies[1].result.tools.length, 6);
   assert.ok(replies[1].result.tools.some((t) => t.name === 'counsel_debate'));
+  assert.ok(replies[1].result.tools.some((t) => t.name === 'counsel_guard_status'));
   const discOut = JSON.parse(replies[2].result.content[0].text);
   assert.ok(discOut.reuseCandidates.some((c) => c.path === 'export.py'));
 });

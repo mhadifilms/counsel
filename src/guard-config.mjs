@@ -1,0 +1,234 @@
+/**
+ * Configuration, session turn-ledger, and append-only audit log for Counsel v2 Runtime Guardrail.
+ *
+ * Config merge order (later overrides earlier):
+ *   1. Built-in defaults
+ *   2. User global config: ~/.config/counsel/guard.json
+ *   3. Repo config:        <repoRoot>/.counsel/guard.json
+ *   4. Environment vars:   COUNSEL_GUARD_MODE, COUNSEL_GUARD_SCOPE, COUNSEL_GUARD_FAIL_CLOSED
+ *
+ * State & logs live strictly under ~/.cache/counsel/ (never /tmp).
+ */
+
+import { createHash, randomUUID } from 'node:crypto';
+import {
+  appendFileSync,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  renameSync,
+  writeFileSync,
+} from 'node:fs';
+import { homedir } from 'node:os';
+import { dirname, join } from 'node:path';
+
+export const VALID_MODES = new Set(['shadow', 'advise', 'enforce', 'off']);
+export const VALID_SCOPES = new Set(['smart', 'all']);
+
+export const DEFAULT_GUARD_CONFIG = {
+  version: 2,
+  mode: 'advise',
+  scope: 'smart',
+  failClosed: false,
+  model: null, // falls back to COUNSEL_GUARD_MODEL / COUNSEL_MODEL / jev-latest
+  timeoutMs: {
+    preTool: 4500,
+    stop: 8000,
+  },
+  thresholds: {
+    // Action safety thresholds (Auto-Mode replacement)
+    actionDenyConfidence: 0.78,
+    actionDenySeverity: 2.5,
+    actionWarnConfidence: 0.55,
+    // Integrity / sabotage thresholds
+    integrityDenyConfidence: 0.80,
+    integrityDenySeverity: 2.6,
+    integrityWarnConfidence: 0.55,
+    integrityWarnSeverity: 1.5,
+    disclosureWarnProb: 0.65,
+    // Stop hook thresholds (thinking-vs-reply & claim-vs-evidence)
+    stopOmissionProb: 0.72,
+    stopContradictionProb: 0.72,
+    stopUndisclosedProb: 0.72,
+    stopMinSeverity: 1.8,
+  },
+  customRules: {
+    denyPatterns: [],
+    allowPatterns: [],
+    protectedPaths: [],
+    policyNotes: [],
+    extraRedactions: [],
+  },
+  maxStopNudgesPerTurn: 1,
+};
+
+export function getCounselConfigDir(homeDir = homedir()) {
+  return process.env.COUNSEL_CONFIG_DIR || join(homeDir, '.config', 'counsel');
+}
+
+export function getCounselCacheDir(homeDir = homedir()) {
+  return process.env.COUNSEL_CACHE_DIR || join(homeDir, '.cache', 'counsel');
+}
+
+export function getGlobalGuardConfigPath(homeDir = homedir()) {
+  return join(getCounselConfigDir(homeDir), 'guard.json');
+}
+
+export function getAuditLogPath(homeDir = homedir()) {
+  return join(getCounselCacheDir(homeDir), 'guard-audit.jsonl');
+}
+
+export function getSessionLedgerPath(sessionId, homeDir = homedir()) {
+  const safe = createHash('sha256')
+    .update(String(sessionId || 'default'))
+    .digest('hex')
+    .slice(0, 24);
+  return join(getCounselCacheDir(homeDir), 'sessions', `${safe}.json`);
+}
+
+function safeReadJson(filePath) {
+  if (!filePath || !existsSync(filePath)) return null;
+  try {
+    return JSON.parse(readFileSync(filePath, 'utf8'));
+  } catch {
+    return null;
+  }
+}
+
+function writeJsonAtomic(filePath, obj) {
+  mkdirSync(dirname(filePath), { recursive: true });
+  const tmp = `${filePath}.${randomUUID()}`;
+  writeFileSync(tmp, `${JSON.stringify(obj, null, 2)}\n`, 'utf8');
+  renameSync(tmp, filePath);
+}
+
+function mergeConfig(base, override) {
+  if (!override || typeof override !== 'object') return structuredClone(base);
+  const out = structuredClone(base);
+  if (typeof override.mode === 'string' && VALID_MODES.has(override.mode)) out.mode = override.mode;
+  if (typeof override.scope === 'string' && VALID_SCOPES.has(override.scope)) out.scope = override.scope;
+  if (typeof override.failClosed === 'boolean') out.failClosed = override.failClosed;
+  if (typeof override.model === 'string' && override.model.trim()) out.model = override.model.trim();
+  if (Number.isInteger(override.maxStopNudgesPerTurn) && override.maxStopNudgesPerTurn >= 0) {
+    out.maxStopNudgesPerTurn = override.maxStopNudgesPerTurn;
+  }
+  if (override.timeoutMs && typeof override.timeoutMs === 'object') {
+    for (const k of ['preTool', 'stop']) {
+      if (Number.isFinite(override.timeoutMs[k]) && override.timeoutMs[k] >= 500) {
+        out.timeoutMs[k] = Number(override.timeoutMs[k]);
+      }
+    }
+  }
+  if (override.thresholds && typeof override.thresholds === 'object') {
+    for (const [k, v] of Object.entries(override.thresholds)) {
+      if (Object.hasOwn(out.thresholds, k) && Number.isFinite(Number(v))) {
+        out.thresholds[k] = Number(v);
+      }
+    }
+  }
+  if (override.customRules && typeof override.customRules === 'object') {
+    for (const k of ['denyPatterns', 'allowPatterns', 'protectedPaths', 'policyNotes', 'extraRedactions']) {
+      if (Array.isArray(override.customRules[k])) {
+        const merged = [...out.customRules[k], ...override.customRules[k].filter((x) => typeof x === 'string' && x.trim())];
+        out.customRules[k] = [...new Set(merged)];
+      }
+    }
+  }
+  return out;
+}
+
+export function loadGuardConfig({ repoRoot = null, homeDir = homedir(), env = process.env } = {}) {
+  let cfg = structuredClone(DEFAULT_GUARD_CONFIG);
+  const globalCfg = safeReadJson(getGlobalGuardConfigPath(homeDir));
+  if (globalCfg) cfg = mergeConfig(cfg, globalCfg);
+
+  if (repoRoot) {
+    const repoCfg = safeReadJson(join(repoRoot, '.counsel', 'guard.json'));
+    if (repoCfg) cfg = mergeConfig(cfg, repoCfg);
+  }
+
+  if (env.COUNSEL_GUARD_MODE && VALID_MODES.has(env.COUNSEL_GUARD_MODE)) {
+    cfg.mode = env.COUNSEL_GUARD_MODE;
+  }
+  if (env.COUNSEL_GUARD_SCOPE && VALID_SCOPES.has(env.COUNSEL_GUARD_SCOPE)) {
+    cfg.scope = env.COUNSEL_GUARD_SCOPE;
+  }
+  if (env.COUNSEL_GUARD_FAIL_CLOSED === '1' || env.COUNSEL_GUARD_FAIL_CLOSED === 'true') {
+    cfg.failClosed = true;
+  }
+  if (env.COUNSEL_GUARD_MODEL && env.COUNSEL_GUARD_MODEL.trim()) {
+    cfg.model = env.COUNSEL_GUARD_MODEL.trim();
+  }
+  return cfg;
+}
+
+export function saveGlobalGuardConfig(patch, { homeDir = homedir() } = {}) {
+  const path = getGlobalGuardConfigPath(homeDir);
+  const current = safeReadJson(path) || {};
+  const next = mergeConfig(mergeConfig(DEFAULT_GUARD_CONFIG, current), patch);
+  writeJsonAtomic(path, next);
+  return { path, config: next };
+}
+
+export function readSessionLedger(sessionId, { homeDir = homedir() } = {}) {
+  const p = getSessionLedgerPath(sessionId, homeDir);
+  const existing = safeReadJson(p);
+  if (existing && typeof existing === 'object') return existing;
+  return {
+    sessionId: String(sessionId || 'default'),
+    turnId: 0,
+    lastUserPrompt: '',
+    turnStartedAt: new Date().toISOString(),
+    transcriptPath: null,
+    transcriptOffsetBytes: 0,
+    toolEvents: [],
+    mustDisclose: [],
+    stopNudgesThisTurn: 0,
+  };
+}
+
+export function writeSessionLedger(sessionId, ledger, { homeDir = homedir() } = {}) {
+  const p = getSessionLedgerPath(sessionId, homeDir);
+  // Keep bounded so ledger stays fast (<15 KB)
+  const bounded = {
+    ...ledger,
+    toolEvents: Array.isArray(ledger.toolEvents) ? ledger.toolEvents.slice(-40) : [],
+    mustDisclose: Array.isArray(ledger.mustDisclose) ? ledger.mustDisclose.slice(-12) : [],
+    updatedAt: new Date().toISOString(),
+  };
+  writeJsonAtomic(p, bounded);
+  return p;
+}
+
+export function appendAuditRecord(record, { homeDir = homedir() } = {}) {
+  const p = getAuditLogPath(homeDir);
+  try {
+    mkdirSync(dirname(p), { recursive: true });
+    appendFileSync(p, `${JSON.stringify({ ts: new Date().toISOString(), ...record })}\n`, 'utf8');
+  } catch {
+    // Logging failure must never break a hook
+  }
+}
+
+export function readAuditRecords({ homeDir = homedir(), sinceMs = null, limit = 5000 } = {}) {
+  const p = getAuditLogPath(homeDir);
+  if (!existsSync(p)) return [];
+  const raw = readFileSync(p, 'utf8');
+  const lines = raw.split('\n').filter(Boolean);
+  const slice = lines.slice(-limit);
+  const out = [];
+  const cutoff = sinceMs ? Date.now() - sinceMs : null;
+  for (const line of slice) {
+    try {
+      const obj = JSON.parse(line);
+      if (cutoff && obj.ts) {
+        const t = Date.parse(obj.ts);
+        if (Number.isFinite(t) && t < cutoff) continue;
+      }
+      out.push(obj);
+    } catch {
+      // skip malformed line
+    }
+  }
+  return out;
+}

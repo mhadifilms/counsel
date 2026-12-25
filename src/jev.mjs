@@ -9,8 +9,11 @@
  */
 
 import { createHash } from 'node:crypto';
+import { existsSync, readFileSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
 
-export const JEV_API_URL = 'https://api.typesafe.ai/v1/systemone';
+export const JEV_API_URL = process.env.JEV_API_URL || 'https://api.typesafe.ai/v1/systemone';
 export const DEFAULT_JEV_MODEL = 'jev-latest';
 export const JEV_PRICE_PER_MTOK = 0.042;
 export const LONG_CONTEXT_BYTE_THRESHOLD = 75_000;
@@ -34,14 +37,24 @@ export function costUsdForTokens(inputTokens) {
   return Number(((Number(inputTokens || 0) * JEV_PRICE_PER_MTOK) / 1_000_000).toFixed(6));
 }
 
-export function resolveApiKey() {
-  const key = (process.env.TYPESAFE_AI_API_KEY || process.env.TYPESAFE_API_KEY || '').trim();
-  if (!key) {
-    throw new JevError(
-      'Missing TypeSafe API key. Set TYPESAFE_AI_API_KEY (or TYPESAFE_API_KEY).',
-    );
+export function resolveApiKey({ homeDir = homedir(), env = process.env } = {}) {
+  const fromEnv = (env.TYPESAFE_AI_API_KEY || env.TYPESAFE_API_KEY || '').trim();
+  if (fromEnv) return fromEnv;
+
+  const cfgDir = env.COUNSEL_CONFIG_DIR || join(homeDir, '.config', 'counsel');
+  const keyFile = join(cfgDir, 'typesafe.key');
+  if (existsSync(keyFile)) {
+    try {
+      const fromFile = readFileSync(keyFile, 'utf8').trim();
+      if (fromFile) return fromFile;
+    } catch {
+      // fall through to missing-key error
+    }
   }
-  return key;
+
+  throw new JevError(
+    `Missing TypeSafe API key. Set TYPESAFE_AI_API_KEY (or TYPESAFE_API_KEY), or store it in ${keyFile}.`,
+  );
 }
 
 export function validateJevResponse(raw, questions) {

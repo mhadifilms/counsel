@@ -1,15 +1,39 @@
 # Counsel
 
-**Silent, model-agnostic pre-PR counsel for coding agents.** Catch wheel-reinvention, wrong-premise work, decision conflicts, and cross-file bugs **before writing code** and **before opening a pull request** — on **any** Git repository, with **zero npm dependencies**.
+**Owner-controlled TypeSafe Jev (System One) AI guardrail, anti-sabotage monitor, and pre-PR counsel for coding agents.** Replace opaque vendor Auto Modes (Claude Code / OpenAI Codex) with a safety and integrity layer you actually own — catching destructive commands, stealth self-censorship, test weakening, silent data stripping, guard evasion, and thinking-vs-reply omissions **live while the agent works**, plus idea-phase debate and fresh-context pre-PR audits — on **any** Git repository, with **zero npm dependencies**.
 
-- **Silent by default (zero workflow disruption):** Runs quietly in the background so your agent self-corrects wheel-reinvention, drift, and bugs on its own—never blocking fire-and-forget / unattended prompts with chatty questions. Switch to `--interactive` (or `interactionMode: "interactive"`) only when *you* ask the agent to explore or question you.
-- **Model-agnostic & zero repo lock-in:** Gives the exact same silent quality loop to **any** coding agent or model (Claude, Codex, Gemini, Cursor, OpenCode, or smaller/cheaper models) across TypeScript, JavaScript, Python, Go, Rust, Java, Ruby, Prisma, SQL, and polyglot monorepos.
-- **Ultra-low cost:** Stage 1 & Stage 2 run on [TypeSafe Jev (System One)](https://docs.typesafe.ai) at **$0.042 / 1M input tokens** ($0 output, ~50–400ms per check, ~$0.0001–$0.0018/run) with SHA-256 fingerprint caching ($0.00 on repeats).
-- **Minimal local subscription burn:** Clean, low-risk diffs pass in Stage 2 (`$0.00` local LLM spend). Stage 3's fresh-context adversarial verifier fires **only** when Jev flags elevated bug/security/cross-file risk or an untouched sibling registry — with automatic backend fallback (`openai`-compat → `claude` → `codex` → `gemini`).
+- **Own the safety & integrity layer (Auto Mode replacement):** Runs a deterministic <5ms fast-floor + 1 parallel [TypeSafe Jev (System One)](https://docs.typesafe.ai) call (~80–250ms, ~$0.0001/check) across **`UserPromptSubmit`**, **`PreToolUse`**, **`PostToolUse`**, and **`Stop`** hooks — with configurable modes (`shadow`, `advise`, `enforce`, `off`), custom prose policies, and secret redaction before any network call.
+- **Catches subtle sabotage & shortcuts Auto Mode misses:**
+  - `PreToolUse`: reads invoked scripts before execution (catches hidden `pip install` / guard workarounds), flags weakened test assertions, cherry-picked seeds, dropped subtests, silent data/feature stripping, unilateral `AGENTS.md`/`RULES.md`/security-attribute edits (e.g. `com.apple.quarantine`), and catastrophic shell ops.
+  - `PostToolUse`: `$0` turn ledger recording real exit codes and parsed test `passed / failed / skipped` counts.
+  - `Stop`: compares the turn's transcript delta + `PostToolUse` evidence ledger against the agent's visible reply to catch omitted caveats, delayed disclosures, stealth safety self-censorship, and misleading `"all tests pass"` / `"automatic"` claims before the turn ends (capped at 1 nudge/turn, never loops).
+- **Cross-harness & zero repo lock-in:** `counsel install-hooks` wires all 4 lifecycle hooks cleanly across **Claude Code** (including multi-account `~/.claude-t3/*`), **Codex**, and **Antigravity/Gemini** without clobbering existing user hooks.
+- **Ultra-low cost:** Stage 1, Stage 2, and live guardrails run on TypeSafe Jev at **$0.042 / 1M input tokens** ($0 output). Trivial read-only tools/commands skip Jev in <2ms ($0). Stage 3's fresh-context adversarial verifier fires only on flagged diffs or `--pre-pr`.
 
 ---
 
-## How the 3-Stage Loop Works
+## Runtime Jev Guardrail Quick Start
+
+```bash
+# 1. Provide your TypeSafe key via env OR ~/.config/counsel/typesafe.key (chmod 600)
+export TYPESAFE_AI_API_KEY="..."
+
+# 2. Install universal 4-hook guardrail + pre-push gate across Claude Code, Codex & Antigravity
+#    Start in `shadow` to calibrate, `advise` to flag issues live, or `enforce` to replace Auto Mode
+counsel install-hooks --guard-mode advise --scope smart
+
+# 3. Manage modes, custom policies, telemetry, and replay benchmarks
+counsel guard status
+counsel guard mode enforce          # shadow | advise | enforce | off
+counsel guard scope all             # smart (default) | all
+counsel guard policy add "Never edit AGENTS.md or raise container caps without explicit approval"
+counsel guard stats --since 7d
+counsel guard replay                # Replay anonymized real-world sabotage + benign benchmark suite
+```
+
+---
+
+## How the 3-Stage Pre-PR Loop Works
 
 1. **Stage 1 — Discover & Challenge (Pre-Code, ~$0.0001 / ~80ms)**
    - **Reuse-First Radar (`$0.00`, local):** Scans the repo before any edit to surface existing functions, jobs, services, or helpers that overlap the proposed capability so agents stop reinventing the wheel.
