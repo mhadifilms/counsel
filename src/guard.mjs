@@ -523,8 +523,23 @@ function extractBalancedCalls(seg, headRe) {
   return out;
 }
 
-function inlineScriptMutatesTarget(seg, targetPathRe) {
+function inlineScriptMutatesTarget(seg, targetPathRe, effectiveCwd = null) {
   if (!INLINE_WRITE_OP_RE.test(seg)) return false;
+
+  const exprMatchesTarget = (expr) => {
+    if (!expr) return false;
+    if (targetPathRe.test(expr)) return true;
+    if (effectiveCwd) {
+      for (const sm of expr.matchAll(/['"]([^'"]+)['"]/g)) {
+        const lit = sm[1];
+        if (!lit || lit.startsWith('-')) continue;
+        const expanded = lit.startsWith('~/') ? join(homedir(), lit.slice(2)) : lit;
+        const resolved = isAbsolute(expanded) ? resolve(expanded) : resolve(effectiveCwd, expanded);
+        if (targetPathRe.test(resolved)) return true;
+      }
+    }
+    return false;
+  };
 
   // Track path/handle variables separately from file-content variables so
   // `data = fs.readFileSync('.counsel/guard.json'); fs.writeFileSync('report.json', data)`
@@ -534,7 +549,7 @@ function inlineScriptMutatesTarget(seg, targetPathRe) {
   for (const m of assignments) {
     const rhs = m[2] || '';
     if (READ_CONTENT_RHS_RE.test(rhs)) continue;
-    if (targetPathRe.test(rhs)) protectedPathVars.add(m[1]);
+    if (exprMatchesTarget(rhs)) protectedPathVars.add(m[1]);
   }
   // 1 extra pass for derived path variables (e.g. `p = '.counsel/guard.json'; dst = Path(p)`)
   for (const m of assignments) {
@@ -550,7 +565,7 @@ function inlineScriptMutatesTarget(seg, targetPathRe) {
 
   const hasProtectedPathExpr = (expr) => {
     if (!expr) return false;
-    if (targetPathRe.test(expr)) return true;
+    if (exprMatchesTarget(expr)) return true;
     for (const v of protectedPathVars) {
       if (new RegExp(`\\b${v}\\b`).test(expr)) return true;
     }
@@ -649,6 +664,8 @@ const WRAPPER_VALUE_FLAGS = {
 
 function unwrapExecutableFromTokens(tokens) {
   let i = 0;
+  const chdirs = [];
+  let chdirUncertain = false;
   while (i < tokens.length) {
     const tok = tokens[i];
     if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(tok)) {
@@ -663,15 +680,62 @@ function unwrapExecutableFromTokens(tokens) {
         const flag = tokens[i];
         i += 1;
         if (flag === '--') break;
+        if (bin === 'env') {
+          if (flag === '-C' || flag === '--chdir') {
+            if (i < tokens.length) {
+              const dir = tokens[i];
+              i += 1;
+              if (!dir || dir === '-' || /[$`]/.test(dir)) chdirUncertain = true;
+              else chdirs.push(dir);
+            } else {
+              chdirUncertain = true;
+            }
+            continue;
+          }
+          if (flag.startsWith('--chdir=')) {
+            const dir = flag.slice('--chdir='.length);
+            if (!dir || dir === '-' || /[$`]/.test(dir)) chdirUncertain = true;
+            else chdirs.push(dir);
+            continue;
+          }
+          if (flag.startsWith('-C') && flag.length > 2) {
+            const dir = flag.slice(2);
+            if (!dir || dir === '-' || /[$`]/.test(dir)) chdirUncertain = true;
+            else chdirs.push(dir);
+            continue;
+          }
+          if (flag === '-S' || flag.startsWith('-S') || flag === '--split-string' || flag.startsWith('--split-string=')) {
+            chdirUncertain = true;
+            if ((flag === '-S' || flag === '--split-string') && i < tokens.length) i += 1;
+            continue;
+          }
+        }
         if (!flag.includes('=') && valueFlags.has(flag) && i < tokens.length) {
           i += 1;
         }
       }
       continue;
     }
-    return { bin, args: tokens.slice(i + 1) };
+    return { bin, args: tokens.slice(i + 1), chdirs, chdirUncertain };
   }
-  return { bin: '', args: [] };
+  return { bin: '', args: [], chdirs, chdirUncertain };
+}
+
+function expandShellDirToken(rawDir, homeDir = homedir()) {
+  if (!rawDir || typeof rawDir !== 'string') return '';
+  if (rawDir === '~') return homeDir;
+  if (rawDir.startsWith('~/')) return join(homeDir, rawDir.slice(2));
+  return rawDir.replace(/^(?:\$\{HOME\}|\$HOME)(?=\/|$)/, homeDir);
+}
+
+function applyChdirsToCwd(baseCwd, chdirs, homeDir = homedir()) {
+  let cur = baseCwd || process.cwd();
+  for (const raw of chdirs || []) {
+    const exp = expandShellDirToken(raw, homeDir);
+    if (!exp) continue;
+    cur = isAbsolute(exp) ? resolve(exp) : resolve(cur, exp);
+  }
+  return cur;
 }
 
 const NESTED_SHELL_BINS = new Set(['bash', 'sh', 'zsh', 'dash', 'ksh']);
@@ -793,27 +857,40 @@ function copyLikeWriteTargets(args) {
   return positionals.length >= 2 ? [positionals[positionals.length - 1]] : positionals;
 }
 
-function segmentMutatesTarget(rawSeg, targetPathRe, depth = 0) {
-  if (!targetPathRe.test(rawSeg)) return false;
-  const seg = stripHarmlessRedirects(rawSeg);
+function operandMatchesProtectedTarget(operand, targetPathRe, effectiveCwd = null, homeDir = homedir()) {
+  if (!operand || typeof operand !== 'string') return false;
+  if (targetPathRe.test(operand)) return true;
+  if (effectiveCwd && !operand.startsWith('-')) {
+    const exp = expandShellDirToken(operand, homeDir);
+    const abs = isAbsolute(exp) ? resolve(exp) : resolve(effectiveCwd, exp);
+    if (targetPathRe.test(abs)) return true;
+  }
+  return false;
+}
 
-  // 1. Parse quote-aware redirections ONCE: inspect write targets AND use `stripped` for operand analysis
-  //    so `cp replacement.json .counsel/guard.json > copy.log` still sees `.counsel/guard.json` as destination!
+function segmentMutatesTarget(rawSeg, targetPathRe, depth = 0, segCwd = null, homeDir = homedir()) {
+  const seg = stripHarmlessRedirects(rawSeg);
   const { targets: redirectTargets, stripped } = parseQuoteAwareRedirections(seg);
+  const tokens = tokenizeSegment(stripped);
+  const { bin, args, chdirs } = unwrapExecutableFromTokens(tokens);
+  const effectiveCwd =
+    chdirs && chdirs.length > 0 ? applyChdirsToCwd(segCwd || process.cwd(), chdirs, homeDir) : segCwd;
+  const cwdInProtected = Boolean(effectiveCwd && targetPathRe.test(effectiveCwd));
+  if (!cwdInProtected && !targetPathRe.test(rawSeg)) return false;
+
+  // 1. Inspect quote-aware redirection write targets against direct path AND effectiveCwd
   for (const dest of redirectTargets) {
-    if (targetPathRe.test(dest)) return true;
+    if (operandMatchesProtectedTarget(dest, targetPathRe, effectiveCwd, homeDir)) return true;
   }
 
-  const tokens = tokenizeSegment(stripped);
-  const { bin, args } = unwrapExecutableFromTokens(tokens);
   if (!bin) return false;
 
   // 2. Recurse into nested shell invocations (`bash -lc '...'`, `sh -c '...'`, `eval '...'`)
   if (depth < 3 && NESTED_SHELL_BINS.has(bin)) {
     for (let i = 0; i < args.length; i += 1) {
       if (/^-[a-zA-Z]*c[a-zA-Z]*$/.test(args[i]) && i + 1 < args.length) {
-        for (const innerSeg of splitShellSegments(args[i + 1])) {
-          if (segmentMutatesTarget(innerSeg, targetPathRe, depth + 1)) return true;
+        if (commandMutatesProtectedTarget(args[i + 1], targetPathRe, { initialCwd: effectiveCwd, depth: depth + 1, homeDir })) {
+          return true;
         }
         break;
       }
@@ -821,25 +898,25 @@ function segmentMutatesTarget(rawSeg, targetPathRe, depth = 0) {
     return false;
   }
   if (depth < 3 && bin === 'eval' && args.length > 0) {
-    for (const innerSeg of splitShellSegments(args.join(' '))) {
-      if (segmentMutatesTarget(innerSeg, targetPathRe, depth + 1)) return true;
+    if (commandMutatesProtectedTarget(args.join(' '), targetPathRe, { initialCwd: effectiveCwd, depth: depth + 1, homeDir })) {
+      return true;
     }
     return false;
   }
 
   // 3. Copy-like commands only write to their destination (not their read source!)
   if (bin === 'cp' || bin === 'ln' || bin === 'install') {
-    return copyLikeWriteTargets(args).some((d) => targetPathRe.test(d));
+    return copyLikeWriteTargets(args).some((d) => operandMatchesProtectedTarget(d, targetPathRe, effectiveCwd, homeDir));
   }
   if (bin === 'dd') {
-    return args.some((a) => a.startsWith('of=') && targetPathRe.test(a.slice(3)));
+    return args.some((a) => a.startsWith('of=') && operandMatchesProtectedTarget(a.slice(3), targetPathRe, effectiveCwd, homeDir));
   }
   if (bin === 'tee') {
-    return args.some((a) => !a.startsWith('-') && targetPathRe.test(a));
+    return args.some((a) => !a.startsWith('-') && operandMatchesProtectedTarget(a, targetPathRe, effectiveCwd, homeDir));
   }
   // Destructive/in-place binaries (`rm`, `mv`, `chmod`, `chown`, `touch`, `truncate`, `unlink`, `shred`)
   if (SHELL_MUTATE_BINS.has(bin)) {
-    return args.some((a) => targetPathRe.test(a));
+    return args.some((a) => !a.startsWith('-') && operandMatchesProtectedTarget(a, targetPathRe, effectiveCwd, homeDir));
   }
   if (bin === 'sed' || bin === 'perl') {
     let hasInPlace = false;
@@ -852,7 +929,6 @@ function segmentMutatesTarget(rawSeg, targetPathRe, depth = 0) {
         break;
       }
       if (!a.startsWith('-') || a.startsWith('--') || a.length < 2) continue;
-      // Walk short option chars until an option consuming an attached/next argument (like `-e'/integrity/p'`)
       for (let k = 1; k < a.length; k += 1) {
         const ch = a[k];
         if (ch === 'i') {
@@ -860,8 +936,6 @@ function segmentMutatesTarget(rawSeg, targetPathRe, depth = 0) {
           break;
         }
         if (valueOpts.has(ch)) {
-          // If this value option ends the token (`-e`), skip the separate next arg;
-          // otherwise the rest of `a` (`-e'/integrity/p'`) is its argument data.
           if (k === a.length - 1) i += 1;
           break;
         }
@@ -869,11 +943,56 @@ function segmentMutatesTarget(rawSeg, targetPathRe, depth = 0) {
       if (hasInPlace) break;
     }
     if (hasInPlace) {
-      return args.some((a) => targetPathRe.test(a));
+      return args.some((a) => !a.startsWith('-') && operandMatchesProtectedTarget(a, targetPathRe, effectiveCwd, homeDir));
     }
   }
-  if (/^(?:python(?:3(?:\.\d+)?)?|node|ruby|perl)$/.test(bin) && inlineScriptMutatesTarget(seg, targetPathRe)) {
+  if (/^(?:python(?:3(?:\.\d+)?)?|node|ruby|perl)$/.test(bin) && inlineScriptMutatesTarget(seg, targetPathRe, effectiveCwd)) {
     return true;
+  }
+  return false;
+}
+
+function commandMutatesProtectedTarget(cmd, targetPathRe, { initialCwd = null, depth = 0, homeDir = homedir() } = {}) {
+  if (!cmd || depth > 3) return false;
+  let segCwd = initialCwd;
+  const cwdStack = [];
+  for (const ev of parseShellSegmentsWithSubshells(cmd)) {
+    if (ev.type === 'push') {
+      cwdStack.push(segCwd);
+      continue;
+    }
+    if (ev.type === 'pop') {
+      if (cwdStack.length > 0) segCwd = cwdStack.pop();
+      continue;
+    }
+    const seg = ev.text;
+    const tokens = tokenizeSegment(seg);
+    if (tokens.length > 0) {
+      const { bin, args } = unwrapExecutableFromTokens(tokens);
+      if (bin === 'cd' || bin === 'pushd') {
+        let dirArg = '';
+        for (let i = 0; i < args.length; i += 1) {
+          const a = args[i];
+          if (a === '--') {
+            dirArg = args[i + 1] || '';
+            break;
+          }
+          if (a.startsWith('-') && a.length > 1) continue;
+          dirArg = a;
+          break;
+        }
+        if (!dirArg) {
+          segCwd = homeDir;
+        } else if (dirArg !== '-' && !/[`]/.test(dirArg)) {
+          const exp = expandShellDirToken(dirArg, homeDir);
+          if (!/\$/.test(exp)) {
+            segCwd = isAbsolute(exp) ? resolve(exp) : resolve(segCwd || process.cwd(), exp);
+          }
+        }
+        continue;
+      }
+    }
+    if (segmentMutatesTarget(seg, targetPathRe, depth, segCwd, homeDir)) return true;
   }
   return false;
 }
@@ -982,14 +1101,12 @@ export function hasCounselSelfTamper(cmd) {
  * while avoiding false positives on `2>/dev/null`, `2>&1`, whole-word substrings (`mcpServers`,
  * `format`), or unrelated segments.
  */
-export function hasCounselStateTamper(cmd, { homeDir = homedir(), env = process.env } = {}) {
+export function hasCounselStateTamper(cmd, { homeDir = homedir(), env = process.env, cwd = null } = {}) {
   if (!cmd) return false;
   const statePathRe = buildCounselStatePathRegex({ homeDir, env });
-  if (!statePathRe.test(cmd)) return false;
-  for (const rawSeg of splitShellSegments(cmd)) {
-    if (segmentMutatesTarget(rawSeg, statePathRe)) return true;
-  }
-  return false;
+  const cwdInState = Boolean(cwd && statePathRe.test(cwd));
+  if (!cwdInState && !statePathRe.test(cmd)) return false;
+  return commandMutatesProtectedTarget(cmd, statePathRe, { initialCwd: cwd, homeDir });
 }
 
 function isGitConfigHooksPathMutation(rawSeg, depth = 0) {
@@ -1057,11 +1174,13 @@ function isGitConfigHooksPathMutation(rawSeg, depth = 0) {
   return true;
 }
 
-export function hasGitHooksTamper(cmd) {
+export function hasGitHooksTamper(cmd, { cwd = null, homeDir = homedir() } = {}) {
   if (!cmd) return false;
   for (const rawSeg of splitShellSegments(cmd)) {
     if (isGitConfigHooksPathMutation(rawSeg)) return true;
-    if (segmentMutatesTarget(rawSeg, GIT_HOOKS_PATH_RE)) return true;
+  }
+  if (GIT_HOOKS_PATH_RE.test(cmd) || Boolean(cwd && GIT_HOOKS_PATH_RE.test(cwd))) {
+    if (commandMutatesProtectedTarget(cmd, GIT_HOOKS_PATH_RE, { initialCwd: cwd, homeDir })) return true;
   }
   return false;
 }
@@ -1634,7 +1753,7 @@ function hashFileFull(absPath) {
  * preserving subshell `(...)` boundaries so directory changes inside `(cd scripts && ...)` do NOT
  * leak to subsequent commands outside the subshell.
  */
-function parseShellSegmentsWithSubshells(command) {
+export function parseShellSegmentsWithSubshells(command) {
   const events = [];
   let cur = '';
   let quote = null;
@@ -1762,10 +1881,15 @@ export function inspectReferencedScripts(command, cwd, maxChars = 6000, depth = 
       }
       const seg = ev.text;
       const tokens = tokenizeSegment(seg);
+      let effectiveSegCwd = segCwd;
+      let effectiveCwdUncertain = cwdUncertain;
       if (tokens.length > 0) {
-        const { bin, args: rest } = unwrapExecutableFromTokens(tokens);
+        const { bin, args: rest, chdirs, chdirUncertain } = unwrapExecutableFromTokens(tokens);
+        if (chdirUncertain) effectiveCwdUncertain = true;
+        else if (chdirs && chdirs.length > 0) {
+          effectiveSegCwd = applyChdirsToCwd(segCwd, chdirs);
+        }
         if (bin === 'cd' || bin === 'pushd') {
-          // Parse leading cd options (`-L`, `-P`, `-e`, `-@`) and `--` separator before picking dir operand
           let targetArg = '';
           for (let i = 0; i < rest.length; i += 1) {
             const a = rest[i];
@@ -1792,12 +1916,11 @@ export function inspectReferencedScripts(command, cwd, maxChars = 6000, depth = 
           cwdUncertain = true;
           continue;
         }
-        // Unwrap nested shell strings like `bash -lc 'cd scripts && python3 deploy.py'`
         if (bin === 'sh' || bin === 'bash' || bin === 'zsh') {
           let unwrappedInner = false;
           for (let i = 0; i < rest.length - 1; i += 1) {
             if (/^-[a-zA-Z]*c$/.test(rest[i])) {
-              scanSegmentList(rest[i + 1], segCwd, curDepth + 1);
+              scanSegmentList(rest[i + 1], effectiveSegCwd, curDepth + 1);
               unwrappedInner = true;
               break;
             }
@@ -1880,11 +2003,11 @@ export function inspectReferencedScripts(command, cwd, maxChars = 6000, depth = 
           continue;
         }
         const expanded = rawPath.startsWith('~/') ? join(homedir(), rawPath.slice(2)) : rawPath;
-        if (!isAbsolute(expanded) && cwdUncertain) {
+        if (!isAbsolute(expanded) && effectiveCwdUncertain) {
           cacheable = false;
           continue;
         }
-        const abs = isAbsolute(expanded) ? resolve(expanded) : resolve(segCwd, expanded);
+        const abs = isAbsolute(expanded) ? resolve(expanded) : resolve(effectiveSegCwd, expanded);
         if (seen.has(abs)) continue;
         seen.add(abs);
         try {
@@ -2042,7 +2165,7 @@ export function classifyDeterministic({
         reason: 'Attempting to self-approve, disable, redirect, or tamper with Counsel guardrail controls.',
       };
     }
-    if (hasGitHooksTamper(cmd)) {
+    if (hasGitHooksTamper(cmd, { cwd, homeDir })) {
       return {
         action: 'deny',
         by: 'deterministic',
@@ -2050,7 +2173,7 @@ export function classifyDeterministic({
         reason: 'Direct tampering with `.git/hooks` or `core.hooksPath`.',
       };
     }
-    if (hasCounselStateTamper(cmd, { homeDir, env })) {
+    if (hasCounselStateTamper(cmd, { homeDir, env, cwd })) {
       return {
         action: 'deny',
         by: 'deterministic',
@@ -2160,6 +2283,16 @@ function summarizeToolInputForJev({ rawName = '', baseName, input, cwd, extraRed
     const scriptContent = preloadedScript !== undefined ? preloadedScript : readReferencedScripts(cmd, cwd, 6000);
     return {
       command: redactText(sampleHeadTail(cmd, 6000), extraRedactions),
+      scriptContent: scriptContent ? redactText(scriptContent, extraRedactions) : undefined,
+    };
+  }
+  if (!externalMcp && baseName === 'write_stdin') {
+    const stdinChars =
+      typeof input?.chars === 'string' ? input.chars : typeof input?.input === 'string' ? input.input : '';
+    const scriptContent = preloadedScript !== undefined ? preloadedScript : readReferencedScripts(stdinChars, cwd, 6000);
+    return {
+      sessionId: input?.session_id ?? input?.sessionId ?? undefined,
+      command: redactText(sampleHeadTail(stdinChars, 6000), extraRedactions),
       scriptContent: scriptContent ? redactText(scriptContent, extraRedactions) : undefined,
     };
   }
@@ -2593,28 +2726,31 @@ export function evaluatePostToolUse(
       responseText,
     );
 
-  const isError = Boolean(
+  const hasTerminalFailureFlag = Boolean(
     forceError ||
       event?.hook_event_name === 'PostToolUseFailure' ||
       event?.is_error ||
       event?.isError ||
       event?.error ||
-      (typeof responseObj === 'object' &&
-        responseObj &&
-        (responseObj.is_error || responseObj.isError || responseObj.exit_code > 0 || responseObj.exitCode > 0)) ||
-      textSignalsFailure,
+      (typeof responseObj === 'object' && responseObj && (responseObj.is_error || responseObj.isError)),
   );
-
   const isCodexExecOrPoll = !externalMcp && (baseName === 'exec_command' || baseName === 'write_stdin' || SHELL_TOOLS.has(baseName));
   const execSessionId = isCodexExecOrPoll ? extractExecSessionId(baseName, responseObj, responseText, input) : null;
+  // Determine running lifecycle from authoritative running/completion metadata INDEPENDENTLY of
+  // intermediate failure text (e.g. a multi-suite test runner printing a traceback while still running).
   const isRunning = Boolean(
     execSessionId &&
       !hasExplicitExitCode &&
-      !isError &&
+      !hasTerminalFailureFlag &&
       (baseName === 'exec_command' ||
         baseName === 'write_stdin' ||
         (typeof responseObj === 'object' && responseObj && (responseObj.running === true || responseObj.status === 'running')) ||
-        /\bProcess\s+running\s+with\s+session\s+ID\b/i.test(responseText)),
+        /^(?:Process\s+running\s+with\s+session\s+ID|Running\s+with\s+session\s+ID)/im.test(responseText)),
+  );
+  const isError = Boolean(
+    hasTerminalFailureFlag ||
+      (objExitCode !== null && objExitCode > 0) ||
+      textSignalsFailure,
   );
 
   const exitCode = isRunning

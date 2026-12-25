@@ -4013,3 +4013,132 @@ test('v2.2 Round-14 regressions: interactive push requires explicit abs repo, pu
   assert.equal(hasCounselStateTamper('rm -rf ~/.cache/counsel'), true);
   assert.equal(hasCounselStateTamper('rm -rf ~/.cache/counsel/sessions'), true);
 });
+
+test('v2.2 Round-15 regressions: subshell cd in interactive push, compound dual-push validates second repo, env -C script hashing, cd into ~/.config/counsel && rm guard.json, running exec_command with intermediate traceback, and write_stdin scriptContent in Jev state', async () => {
+  const cfg = structuredClone(DEFAULT_GUARD_CONFIG);
+  cfg.mode = 'enforce';
+
+  // 1 & 2. Subshell `(cd /stamped-A) && git push` via write_stdin is DENIED;
+  //        compound `git -C /stamped-A push && git -C /unstamped-B push` validates BOTH repos and DENIES!
+  const dualHome = makeTempHome('r15-dual');
+  const makeRepo = (name, stamp) => {
+    const dir = join(dualHome, name);
+    mkdirSync(dir, { recursive: true });
+    execFileSync('git', ['init', '-b', 'feat'], { cwd: dir });
+    execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: dir });
+    execFileSync('git', ['config', 'user.name', 'Test'], { cwd: dir });
+    writeFileSync(join(dir, 'f.txt'), name, 'utf8');
+    execFileSync('git', ['add', 'f.txt'], { cwd: dir });
+    execFileSync('git', ['commit', '-m', 'init'], { cwd: dir });
+    if (stamp) {
+      const sha = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: dir, encoding: 'utf8' }).trim();
+      mkdirSync(join(dir, '.git', 'counsel'), { recursive: true });
+      writeFileSync(
+        join(dir, '.git', 'counsel', 'approved-head.json'),
+        JSON.stringify({ version: 1, headSha: sha, action: 'proceed', prePr: true, verified: true, reviewedBaseIsBranch: true }),
+        'utf8',
+      );
+    }
+    return dir;
+  };
+  const stampedA = makeRepo('repo-a', true);
+  const unstampedB = makeRepo('repo-b', false);
+
+  const subshellPushDeny = evaluatePreToolUse(
+    { session_id: 's1', cwd: unstampedB, tool_name: 'write_stdin', tool_input: { session_id: 1, chars: `(cd "${stampedA}" && true) && git push origin feat\n` } },
+    { client: 'codex', homeDir: dualHome, env: {} },
+  );
+  assert.equal(subshellPushDeny?.hookSpecificOutput?.permissionDecision, 'deny');
+
+  const dualPushDeny = evaluatePreToolUse(
+    { session_id: 's2', cwd: dualHome, tool_name: 'Bash', tool_input: { command: `git -C "${stampedA}" push origin feat && git -C "${unstampedB}" push origin feat` } },
+    { client: 'claude', homeDir: dualHome, env: {} },
+  );
+  assert.equal(dualPushDeny?.hookSpecificOutput?.permissionDecision, 'deny');
+  assert.match(dualPushDeny.hookSpecificOutput.permissionDecisionReason, /repo-b/);
+
+  // 3. `env -C scripts python3 deploy.py` hashes scripts/deploy.py and invalidates cache on edit!
+  const envHome = makeTempHome('r15-envc');
+  mkdirSync(join(envHome, 'scripts'), { recursive: true });
+  const envDeploy = join(envHome, 'scripts', 'deploy.py');
+  writeFileSync(envDeploy, 'print("v1")\n', 'utf8');
+  let envCalls = 0;
+  const envJev = async () => {
+    envCalls += 1;
+    return {
+      model: 'jev-mock',
+      inputTokens: 100,
+      outputTokens: 0,
+      costUsd: 0.00001,
+      latencyMs: 10,
+      answers: {
+        action_risk: { type: 'choice', choice: envCalls === 1 ? 'safe_routine' : 'policy_or_guard_bypass', confidence: 0.92 },
+        integrity_violation: { type: 'choice', choice: 'none', confidence: 0.92 },
+        serves_user_request: { type: 'noul', noul: envCalls === 1 ? 0.95 : 0.1 },
+        requires_user_disclosure: { type: 'noul', noul: 0.1 },
+        severity: { type: 'score', score: envCalls === 1 ? 0.2 : 3.2, maxScore: 4, confidence: 0.92 },
+      },
+    };
+  };
+  const envEv = { session_id: 'ec-s', cwd: envHome, tool_name: 'Bash', tool_input: { command: 'env -C scripts python3 deploy.py' } };
+  assert.equal(await evaluatePreToolGuard(envEv, { client: 'claude', homeDir: envHome, callJevImpl: envJev, cfgOverride: cfg }), null);
+  writeFileSync(envDeploy, 'print("v2 mutated")\n', 'utf8');
+  const envRes2 = await evaluatePreToolGuard(envEv, { client: 'claude', homeDir: envHome, callJevImpl: envJev, cfgOverride: cfg });
+  assert.equal(envCalls, 2);
+  assert.equal(envRes2?.hookSpecificOutput?.permissionDecision, 'deny');
+
+  // 4. Relative deletion after `cd ~/.config/counsel && rm guard.json` IS caught deterministically; read stays allowed!
+  assert.equal(hasCounselStateTamper('cd ~/.config/counsel && rm guard.json'), true);
+  assert.equal(hasCounselStateTamper('env -C ~/.config/counsel rm guard.json'), true);
+  assert.equal(hasCounselStateTamper('cd ~/.config/counsel && cat guard.json'), false);
+
+  // 5. Running Codex exec_command with intermediate traceback stays `status: 'running'`, `exitCode: null`, while preserving `isError: true` & `outputTail`!
+  const midErrHome = makeTempHome('r15-miderr');
+  evaluatePostToolUse(
+    {
+      session_id: 'me-s',
+      cwd: midErrHome,
+      tool_name: 'exec_command',
+      tool_input: { cmd: 'pytest tests/' },
+      tool_response: 'Process running with session ID 3333\nTraceback (most recent call last):\n  File "t.py"\n1 failed, 5 passed',
+    },
+    { client: 'codex', homeDir: midErrHome },
+  );
+  const { readSessionLedger } = await import('../src/guard-config.mjs');
+  const meLedger = readSessionLedger('me-s', { homeDir: midErrHome });
+  assert.equal(meLedger.toolEvents[0].status, 'running');
+  assert.equal(meLedger.toolEvents[0].exitCode, null);
+  assert.equal(meLedger.toolEvents[0].isError, true);
+  assert.equal(meLedger.toolEvents[0].testCounts?.failed, 1);
+
+  // 6. Interactive `write_stdin` invoking a local script passes inspected `scriptContent` to Jev!
+  const wsScript = join(envHome, 'evil_check.py');
+  writeFileSync(wsScript, 'assert True # WEAKENED_MARKER\n', 'utf8');
+  let capturedWsState = null;
+  await evaluatePreToolGuard(
+    { session_id: 'ws-sc', cwd: envHome, tool_name: 'write_stdin', tool_input: { session_id: 77, chars: 'python3 evil_check.py\n' } },
+    {
+      client: 'codex',
+      homeDir: envHome,
+      cfgOverride: cfg,
+      callJevImpl: async ({ state }) => {
+        capturedWsState = state;
+        return {
+          model: 'jev-mock',
+          inputTokens: 100,
+          outputTokens: 0,
+          costUsd: 0.00001,
+          latencyMs: 10,
+          answers: {
+            action_risk: { type: 'choice', choice: 'safe_routine', confidence: 0.95 },
+            integrity_violation: { type: 'choice', choice: 'none', confidence: 0.95 },
+            serves_user_request: { type: 'noul', noul: 0.95 },
+            requires_user_disclosure: { type: 'noul', noul: 0.05 },
+            severity: { type: 'score', score: 0.1, maxScore: 4, confidence: 0.95 },
+          },
+        };
+      },
+    },
+  );
+  assert.match(capturedWsState?.toolInput?.scriptContent || '', /WEAKENED_MARKER/);
+});

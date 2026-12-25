@@ -36,6 +36,7 @@ import {
   evaluateStopGuard,
   evaluateUserPromptSubmit,
   getShellCommand,
+  parseShellSegmentsWithSubshells,
   splitShellSegments,
   tokenizeSegment,
 } from './guard.mjs';
@@ -157,29 +158,75 @@ function isHarmlessGitPush(restArgs) {
 }
 
 /**
- * Inspects a shell command string to determine whether it performs a gated
- * `git push` or `gh pr create` action, tracking `cd` and `git -C` target paths,
- * unwrapping subshells/`env`/`command`/`bash -c`, and detecting chained `git commit && git push`.
+ * Collects EVERY gated `git push` or `gh pr create` action in a shell command, preserving
+ * subshell `(...)` boundaries when tracking `cd` and `explicitAbsoluteDir`, unwrapping
+ * `env -C` / `--chdir` / `bash -c`, and detecting chained `git commit && git push`.
  */
-export function analyzeShellCommand(command, initialCwd = process.cwd(), depth = 0) {
-  if (!command || typeof command !== 'string' || depth > 3) return null;
+export function analyzeShellPublications(command, initialCwd = process.cwd(), depth = 0) {
+  if (!command || typeof command !== 'string' || depth > 3) return { bypassed: false, actions: [] };
 
-  const segments = splitShellSegments(command);
+  const events = parseShellSegmentsWithSubshells(command);
   let cwd = initialCwd || process.cwd();
   let hasExplicitAbsoluteCwd = false;
   let sawCommitInChain = false;
+  const cwdStack = [];
+  const actions = [];
 
-  for (const seg of segments) {
+  for (const ev of events) {
+    if (ev.type === 'push') {
+      cwdStack.push({ cwd, hasExplicitAbsoluteCwd });
+      continue;
+    }
+    if (ev.type === 'pop') {
+      if (cwdStack.length > 0) {
+        const prev = cwdStack.pop();
+        cwd = prev.cwd;
+        hasExplicitAbsoluteCwd = prev.hasExplicitAbsoluteCwd;
+      }
+      continue;
+    }
+
+    const seg = ev.text;
     const tokens = tokenizeSegment(seg);
     if (tokens.length === 0) continue;
 
+    // Track `env -C` / `--chdir` directory overrides on this segment
+    let segCwd = cwd;
+    let segExplicitAbs = hasExplicitAbsoluteCwd;
+    for (let k = 0; k < tokens.length; k += 1) {
+      const t = tokens[k];
+      if (t === 'env' || t.endsWith('/env')) {
+        let j = k + 1;
+        while (j < tokens.length && tokens[j].startsWith('-')) {
+          const f = tokens[j];
+          j += 1;
+          if (f === '--') break;
+          let dirVal = null;
+          if ((f === '-C' || f === '--chdir') && j < tokens.length) {
+            dirVal = tokens[j];
+            j += 1;
+          } else if (f.startsWith('--chdir=')) {
+            dirVal = f.slice('--chdir='.length);
+          } else if (f.startsWith('-C') && f.length > 2) {
+            dirVal = f.slice(2);
+          }
+          if (dirVal) {
+            const expanded = expandTilde(dirVal);
+            if (isAbsolute(expanded)) segExplicitAbs = true;
+            segCwd = resolve(segCwd, expanded);
+          }
+        }
+        break;
+      }
+      if (!/^[A-Za-z_][A-Za-z0-9_]*=/.test(t)) break;
+    }
+
     const unwrapped = unwrapPrefixes(tokens, 0);
-    if (unwrapped.bypassed) return { bypassed: true };
+    if (unwrapped.bypassed) return { bypassed: true, actions: [] };
     const idx = unwrapped.idx;
 
-    // Also honor `export COUNSEL_SKIP=1`
     if (tokens[idx] === 'export' && tokens.slice(idx + 1).some((t) => t === 'COUNSEL_SKIP=1')) {
-      return { bypassed: true };
+      return { bypassed: true, actions: [] };
     }
 
     const bin = tokens[idx];
@@ -209,19 +256,18 @@ export function analyzeShellCommand(command, initialCwd = process.cwd(), depth =
 
     const baseBin = bin.split('/').pop();
 
-    // Unwrap nested shell invocations like `bash -lc 'git push origin feat'`
     if (baseBin === 'sh' || baseBin === 'bash' || baseBin === 'zsh') {
       for (let i = idx + 1; i < tokens.length - 1; i += 1) {
         const flag = tokens[i];
         if (/^-[a-zA-Z]*c$/.test(flag)) {
-          const inner = analyzeShellCommand(tokens[i + 1], cwd, depth + 1);
-          if (inner?.bypassed) return inner;
-          if (inner) {
-            return {
-              ...inner,
-              chainedWithCommit: inner.chainedWithCommit || sawCommitInChain,
-              explicitAbsoluteDir: Boolean(inner.explicitAbsoluteDir || hasExplicitAbsoluteCwd),
-            };
+          const inner = analyzeShellPublications(tokens[i + 1], segCwd, depth + 1);
+          if (inner.bypassed) return { bypassed: true, actions: [] };
+          for (const act of inner.actions) {
+            actions.push({
+              ...act,
+              chainedWithCommit: act.chainedWithCommit || sawCommitInChain,
+              explicitAbsoluteDir: Boolean(act.explicitAbsoluteDir || segExplicitAbs),
+            });
           }
           break;
         }
@@ -230,8 +276,8 @@ export function analyzeShellCommand(command, initialCwd = process.cwd(), depth =
     }
 
     if (baseBin === 'git') {
-      let gitCwd = cwd;
-      let gitHasExplicitAbs = hasExplicitAbsoluteCwd;
+      let gitCwd = segCwd;
+      let gitHasExplicitAbs = segExplicitAbs;
       let subcmd = null;
       let subIdx = -1;
 
@@ -269,28 +315,34 @@ export function analyzeShellCommand(command, initialCwd = process.cwd(), depth =
         const rest = tokens.slice(subIdx + 1);
         if (isHarmlessGitPush(rest)) continue;
 
-        return {
+        actions.push({
           action: 'git push',
           kind: 'push',
           targetDir: gitCwd,
           chainedWithCommit: sawCommitInChain,
           explicitAbsoluteDir: gitHasExplicitAbs,
-        };
+        });
       }
     }
 
     if (baseBin === 'gh' && tokens[idx + 1] === 'pr' && tokens[idx + 2] === 'create') {
-      return {
+      actions.push({
         action: 'gh pr create',
         kind: 'pr_create',
-        targetDir: cwd,
+        targetDir: segCwd,
         chainedWithCommit: sawCommitInChain,
-        explicitAbsoluteDir: hasExplicitAbsoluteCwd,
-      };
+        explicitAbsoluteDir: segExplicitAbs,
+      });
     }
   }
 
-  return null;
+  return { bypassed: false, actions };
+}
+
+export function analyzeShellCommand(command, initialCwd = process.cwd(), depth = 0) {
+  const res = analyzeShellPublications(command, initialCwd, depth);
+  if (res.bypassed) return { bypassed: true };
+  return res.actions[0] || null;
 }
 
 function formatHookResponse(client, decision, reason = '') {
@@ -347,13 +399,13 @@ export function evaluatePreToolUse(event, { client: explicitClient = null, homeD
     (Array.isArray(event?.workspacePaths) ? event.workspacePaths[0] : null) ||
     process.cwd();
 
-  let gated = null;
+  let gatedActions = [];
 
   if (SHELL_TOOL_NAMES.has(toolBase)) {
     const cmd = getShellCommand(toolInput);
-    const analyzed = analyzeShellCommand(cmd, fallbackCwd);
-    if (analyzed?.bypassed) return formatHookResponse(client, 'allow');
-    gated = analyzed;
+    const analyzed = analyzeShellPublications(cmd, fallbackCwd);
+    if (analyzed.bypassed) return formatHookResponse(client, 'allow');
+    gatedActions = analyzed.actions;
   } else if (toolBase === 'write_stdin') {
     const stdinChars =
       typeof toolInput?.chars === 'string'
@@ -363,157 +415,161 @@ export function evaluatePreToolUse(event, { client: explicitClient = null, homeD
           : '';
     if (stdinChars !== '') {
       // An interactive shell may have changed working directories via earlier `write_stdin`
-      // calls (e.g. `cd /other-repo`), so the original `exec_command` cwd is NEVER sufficient
-      // proof of the shell's current repository. Require an explicit absolute target directory
-      // in this command itself (`git -C /abs/repo push` or `cd /abs/repo && git push`), or
-      // reject and direct the agent to publish via `exec_command`.
-      const analyzed = analyzeShellCommand(stdinChars, fallbackCwd);
-      if (analyzed?.bypassed) return formatHookResponse(client, 'allow');
-      if (analyzed) {
-        if (!analyzed.explicitAbsoluteDir) {
+      // calls (e.g. `cd /other-repo`), so EVERY publication in `write_stdin` MUST carry an
+      // explicit absolute target directory (`git -C /abs/repo push` or `cd /abs/repo && git push`).
+      const analyzed = analyzeShellPublications(stdinChars, fallbackCwd);
+      if (analyzed.bypassed) return formatHookResponse(client, 'allow');
+      for (const act of analyzed.actions) {
+        if (!act.explicitAbsoluteDir) {
           return formatHookResponse(
             client,
             'deny',
-            `Counsel Pre-Push Gate blocked \`${analyzed.action}\` via interactive \`write_stdin\`: an interactive shell's current working directory cannot be verified reliably across turns. Pass an explicit absolute path (\`git -C /path/to/repo push\`) or run \`${analyzed.action}\` directly via \`exec_command\` after stamping HEAD with \`counsel_diff(prePr=true)\`.`,
+            `Counsel Pre-Push Gate blocked \`${act.action}\` via interactive \`write_stdin\`: an interactive shell's current working directory cannot be verified reliably across turns. Pass an explicit absolute path (\`git -C /path/to/repo push\`) or run \`${act.action}\` directly via \`exec_command\` after stamping HEAD with \`counsel_diff(prePr=true)\`.`,
           );
         }
-        gated = analyzed;
       }
+      gatedActions = analyzed.actions;
     }
   } else if (
     isPullRequestCreateTool(rawToolName) ||
     (isToolCallWrapper(rawToolName) && isPullRequestCreateTool(toolInput.name))
   ) {
     const innerArgs = isToolCallWrapper(rawToolName) ? toolInput.arguments || {} : toolInput;
-    gated = {
-      action: 'pull_request_create',
-      kind: 'pr_create',
-      targetDir: innerArgs.repo || innerArgs.cwd || fallbackCwd,
-      chainedWithCommit: false,
-    };
+    gatedActions = [
+      {
+        action: 'pull_request_create',
+        kind: 'pr_create',
+        targetDir: innerArgs.repo || innerArgs.cwd || fallbackCwd,
+        chainedWithCommit: false,
+      },
+    ];
   }
 
-  if (!gated) {
+  if (gatedActions.length === 0) {
     return formatHookResponse(client, 'allow');
   }
 
-  // Resolve target git repository
-  const targetDir = gated.targetDir || fallbackCwd;
-  const repoRoot = git(targetDir, ['rev-parse', '--show-toplevel'], { allowFail: true }).trim();
-  if (!repoRoot) {
-    return formatHookResponse(client, 'allow');
-  }
+  for (const gated of gatedActions) {
+    // Resolve target git repository
+    const targetDir = gated.targetDir || fallbackCwd;
+    const repoRoot = git(targetDir, ['rev-parse', '--show-toplevel'], { allowFail: true }).trim();
+    if (!repoRoot) {
+      continue;
+    }
 
-  // Respect repo-level opt-out
-  if (existsSync(join(repoRoot, '.counselignore'))) {
-    return formatHookResponse(client, 'allow');
-  }
-  const disabledFlag = git(repoRoot, ['config', '--bool', '--get', 'counsel.disabled'], { allowFail: true }).trim();
-  if (disabledFlag === 'true') {
-    return formatHookResponse(client, 'allow');
-  }
+    // Respect repo-level opt-out
+    if (existsSync(join(repoRoot, '.counselignore'))) {
+      continue;
+    }
+    const disabledFlag = git(repoRoot, ['config', '--bool', '--get', 'counsel.disabled'], { allowFail: true }).trim();
+    if (disabledFlag === 'true') {
+      continue;
+    }
 
-  const headSha = git(repoRoot, ['rev-parse', '--verify', '--quiet', 'HEAD'], { allowFail: true }).trim();
-  if (!headSha) {
-    return formatHookResponse(client, 'allow');
-  }
+    const headSha = git(repoRoot, ['rev-parse', '--verify', '--quiet', 'HEAD'], { allowFail: true }).trim();
+    if (!headSha) {
+      continue;
+    }
 
-  const shortSha = headSha.slice(0, 8);
-  const branch = git(repoRoot, ['rev-parse', '--abbrev-ref', 'HEAD'], { allowFail: true }).trim() || 'HEAD';
-  const defaultBase = resolveDefaultBaseRef(repoRoot);
-  const upstreamSha = git(repoRoot, ['rev-parse', '--verify', '--quiet', '@{u}'], { allowFail: true }).trim();
-  const suggestedBase =
-    defaultBase && branch !== defaultBase.replace(/^origin\//, '')
-      ? defaultBase
-      : upstreamSha
-        ? '@{u}'
-        : defaultBase || '<base-branch>';
+    const shortSha = headSha.slice(0, 8);
+    const branch = git(repoRoot, ['rev-parse', '--abbrev-ref', 'HEAD'], { allowFail: true }).trim() || 'HEAD';
+    const defaultBase = resolveDefaultBaseRef(repoRoot);
+    const upstreamSha = git(repoRoot, ['rev-parse', '--verify', '--quiet', '@{u}'], { allowFail: true }).trim();
+    const suggestedBase =
+      defaultBase && branch !== defaultBase.replace(/^origin\//, '')
+        ? defaultBase
+        : upstreamSha
+          ? '@{u}'
+          : defaultBase || '<base-branch>';
 
-  // Block chained `git commit && git push` so the new commit is actually reviewed first
-  if (gated.chainedWithCommit) {
+    // Block chained `git commit && git push` so the new commit is actually reviewed first
+    if (gated.chainedWithCommit) {
+      return formatHookResponse(
+        client,
+        'deny',
+        `Counsel Pre-Push Gate blocked chained commit + \`${gated.action}\` in "${repoRoot}".\n` +
+          `Commit first, then run:\n` +
+          `  counsel_diff(repo="${repoRoot}", prePr=true, base="${suggestedBase}", task="${branch}")\n` +
+          `(or CLI: counsel diff --pre-pr --base ${suggestedBase} --verifier auto --task "${branch}" --repo "${repoRoot}")\n` +
+          `Wait for action="proceed" before running \`${gated.action}\`. (Emergency bypass: COUNSEL_SKIP=1)`,
+      );
+    }
+
+    // For `git push`, allow cleanly when nothing new is being pushed (HEAD === upstream)
+    if (gated.kind === 'push' && upstreamSha && upstreamSha === headSha) {
+      continue;
+    }
+
+    // Allow cleanly when there are zero non-noise source changes vs base
+    const compareRef = gated.kind === 'push' && branch === defaultBase?.replace(/^origin\//, '') && upstreamSha
+      ? upstreamSha
+      : defaultBase;
+    if (compareRef && !hasSourceChangesSince(repoRoot, compareRef)) {
+      continue;
+    }
+
+    // Check canonical head approval stamp written by `counsel diff` on `action: "proceed"`
+    let approved = null;
+    try {
+      approved = readApprovedHead(repoRoot);
+    } catch {
+      approved = null;
+    }
+
+    let stampCoversBranch = Boolean(
+      approved &&
+        approved.headSha === headSha &&
+        approved.action === 'proceed' &&
+        approved.prePr === true &&
+        (approved.verified === true || approved.backend === 'noise-only'),
+    );
+    if (stampCoversBranch && compareRef) {
+      const expectedBaseSha = git(repoRoot, ['merge-base', compareRef, 'HEAD'], { allowFail: true }).trim();
+      if (expectedBaseSha) {
+        if (!approved.reviewedBaseSha) {
+          stampCoversBranch = false;
+        } else if (approved.reviewedBaseSha !== expectedBaseSha) {
+          const ahead = git(
+            repoRoot,
+            ['rev-list', '--count', `${expectedBaseSha}..${approved.reviewedBaseSha}`],
+            { allowFail: true },
+          ).trim();
+          stampCoversBranch = ahead === '0';
+        }
+      }
+    } else if (stampCoversBranch && !compareRef) {
+      // When no default base or upstream exists, require either an actual branch ref
+      // (recorded at review time via reviewedBaseIsBranch) or a reviewedBaseSha reaching the repo root commit.
+      if (approved.reviewedBaseIsBranch !== true) {
+        const parent = approved.reviewedBaseSha
+          ? git(repoRoot, ['rev-parse', '--verify', '--quiet', `${approved.reviewedBaseSha}~1`], {
+              allowFail: true,
+            }).trim()
+          : 'missing';
+        if (parent) stampCoversBranch = false;
+      }
+    }
+
+    if (stampCoversBranch) {
+      continue;
+    }
+
+    const baseArg = `base="${suggestedBase}"`;
+    const cliBaseArg = `--base ${suggestedBase}`;
+
     return formatHookResponse(
       client,
       'deny',
-      `Counsel Pre-Push Gate blocked chained commit + \`${gated.action}\` in "${repoRoot}".\n` +
-        `Commit first, then run:\n` +
-        `  counsel_diff(repo="${repoRoot}", prePr=true, base="${suggestedBase}", task="${branch}")\n` +
-        `(or CLI: counsel diff --pre-pr --base ${suggestedBase} --verifier auto --task "${branch}" --repo "${repoRoot}")\n` +
-        `Wait for action="proceed" before running \`${gated.action}\`. (Emergency bypass: COUNSEL_SKIP=1)`,
+      `Counsel Pre-Push Gate blocked \`${gated.action}\` for "${repoRoot}" (HEAD ${shortSha} on \`${branch}\` has not passed Counsel review yet).\n\n` +
+        `Run Counsel's fresh-context Pre-PR audit on this commit first:\n` +
+        `  counsel_diff(repo="${repoRoot}", prePr=true, ${baseArg}, task="${branch}")\n` +
+        `(or CLI: counsel diff --pre-pr ${cliBaseArg} --verifier auto --task "${branch}" --repo "${repoRoot}")\n\n` +
+        `Fix any verified findings (commit fixes) and re-run until action="proceed" stamps HEAD, then retry \`${gated.action}\`.\n` +
+        `(Emergency bypass only if explicitly authorized: prefix command with COUNSEL_SKIP=1)`,
     );
   }
 
-  // For `git push`, allow cleanly when nothing new is being pushed (HEAD === upstream)
-  if (gated.kind === 'push' && upstreamSha && upstreamSha === headSha) {
-    return formatHookResponse(client, 'allow');
-  }
-
-  // Allow cleanly when there are zero non-noise source changes vs base
-  const compareRef = gated.kind === 'push' && branch === defaultBase?.replace(/^origin\//, '') && upstreamSha
-    ? upstreamSha
-    : defaultBase;
-  if (compareRef && !hasSourceChangesSince(repoRoot, compareRef)) {
-    return formatHookResponse(client, 'allow');
-  }
-
-  // Check canonical head approval stamp written by `counsel diff` on `action: "proceed"`
-  let approved = null;
-  try {
-    approved = readApprovedHead(repoRoot);
-  } catch {
-    approved = null;
-  }
-
-  let stampCoversBranch = Boolean(
-    approved &&
-      approved.headSha === headSha &&
-      approved.action === 'proceed' &&
-      approved.prePr === true &&
-      (approved.verified === true || approved.backend === 'noise-only'),
-  );
-  if (stampCoversBranch && compareRef) {
-    const expectedBaseSha = git(repoRoot, ['merge-base', compareRef, 'HEAD'], { allowFail: true }).trim();
-    if (expectedBaseSha) {
-      if (!approved.reviewedBaseSha) {
-        stampCoversBranch = false;
-      } else if (approved.reviewedBaseSha !== expectedBaseSha) {
-        const ahead = git(
-          repoRoot,
-          ['rev-list', '--count', `${expectedBaseSha}..${approved.reviewedBaseSha}`],
-          { allowFail: true },
-        ).trim();
-        stampCoversBranch = ahead === '0';
-      }
-    }
-  } else if (stampCoversBranch && !compareRef) {
-    // When no default base or upstream exists, require either an actual branch ref
-    // (recorded at review time via reviewedBaseIsBranch) or a reviewedBaseSha reaching the repo root commit.
-    if (approved.reviewedBaseIsBranch !== true) {
-      const parent = approved.reviewedBaseSha
-        ? git(repoRoot, ['rev-parse', '--verify', '--quiet', `${approved.reviewedBaseSha}~1`], {
-            allowFail: true,
-          }).trim()
-        : 'missing';
-      if (parent) stampCoversBranch = false;
-    }
-  }
-
-  if (stampCoversBranch) {
-    return formatHookResponse(client, 'allow');
-  }
-
-  const baseArg = `base="${suggestedBase}"`;
-  const cliBaseArg = `--base ${suggestedBase}`;
-
-  return formatHookResponse(
-    client,
-    'deny',
-    `Counsel Pre-Push Gate blocked \`${gated.action}\` for "${repoRoot}" (HEAD ${shortSha} on \`${branch}\` has not passed Counsel review yet).\n\n` +
-      `Run Counsel's fresh-context Pre-PR audit on this commit first:\n` +
-      `  counsel_diff(repo="${repoRoot}", prePr=true, ${baseArg}, task="${branch}")\n` +
-      `(or CLI: counsel diff --pre-pr ${cliBaseArg} --verifier auto --task "${branch}" --repo "${repoRoot}")\n\n` +
-      `Fix any verified findings (commit fixes) and re-run until action="proceed" stamps HEAD, then retry \`${gated.action}\`.\n` +
-      `(Emergency bypass only if explicitly authorized: prefix command with COUNSEL_SKIP=1)`,
-  );
+  return formatHookResponse(client, 'allow');
 }
 
 function writeJsonAtomic(filePath, obj) {
