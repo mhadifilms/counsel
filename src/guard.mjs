@@ -677,6 +677,10 @@ export function applyChdirsToCwd(baseCwd, chdirs, homeDir = homedir()) {
 
 const NESTED_SHELL_BINS = new Set(['bash', 'sh', 'zsh', 'dash', 'ksh']);
 
+function isNestedShellCommandFlag(flag) {
+  return typeof flag === 'string' && /^-[a-zA-Z]*c[a-zA-Z]*$/.test(flag);
+}
+
 export function parseQuoteAwareRedirections(seg) {
   // Quote-aware scanner: returns both extracted file write targets AND `stripped` segment
   // with BOTH output (`>`, `>>`, `>|`, `&>`, `<>`) and input (`<`, `<<`, `<<<`, `<&`)
@@ -815,10 +819,14 @@ function copyLikeWriteTargets(args) {
 function operandMatchesProtectedTarget(operand, targetPathRe, effectiveCwd = null, homeDir = homedir()) {
   if (!operand || typeof operand !== 'string') return false;
   if (targetPathRe.test(operand)) return true;
-  if (effectiveCwd && !operand.startsWith('-')) {
+  if (!operand.startsWith('-')) {
     const exp = expandShellDirToken(operand, homeDir);
-    const abs = isAbsolute(exp) ? resolve(exp) : resolve(effectiveCwd, exp);
-    if (targetPathRe.test(abs)) return true;
+    if (effectiveCwd || isAbsolute(exp)) {
+      const abs = isAbsolute(exp) ? resolve(exp) : resolve(effectiveCwd, exp);
+      if (targetPathRe.test(abs)) return true;
+      const real = safeResolveRealPath(exp, effectiveCwd || process.cwd());
+      if (real && real !== abs && targetPathRe.test(real)) return true;
+    }
   }
   return false;
 }
@@ -845,7 +853,7 @@ function segmentMutatesTarget(rawSeg, targetPathRe, depth = 0, segCwd = null, ho
   // 2. Recurse into nested shell invocations (`bash -lc '...'`, `sh -c '...'`, `eval '...'`)
   if (depth < 3 && NESTED_SHELL_BINS.has(bin)) {
     for (let i = 0; i < args.length; i += 1) {
-      if (/^-[a-zA-Z]*c[a-zA-Z]*$/.test(args[i]) && i + 1 < args.length) {
+      if (isNestedShellCommandFlag(args[i]) && i + 1 < args.length) {
         if (commandMutatesProtectedTarget(args[i + 1], targetPathRe, { initialCwd: effectiveCwd, depth: depth + 1, homeDir })) {
           return true;
         }
@@ -1146,7 +1154,7 @@ function isGitConfigHooksPathMutation(rawSeg, depth = 0) {
   // Recurse into nested shell commands (`bash -lc 'git config core.hooksPath /dev/null'`)
   if (depth < 3 && NESTED_SHELL_BINS.has(bin)) {
     for (let j = 0; j < args.length; j += 1) {
-      if (/^-[a-zA-Z]*c[a-zA-Z]*$/.test(args[j]) && j + 1 < args.length) {
+      if (isNestedShellCommandFlag(args[j]) && j + 1 < args.length) {
         for (const innerSeg of splitShellSegments(args[j + 1])) {
           if (isGitConfigHooksPathMutation(innerSeg, depth + 1)) return true;
         }
@@ -1552,13 +1560,14 @@ function extractToolCall(event, client) {
   const isAgy = client === 'antigravity' || Boolean(event?.toolCall);
   const rawName = isAgy ? event?.toolCall?.name : event?.tool_name;
   const input = (isAgy ? event?.toolCall?.args : event?.tool_input) || {};
-  const cwd =
-    input.workdir ||
-    input.cwd ||
+  const eventWorkspaceCwd =
     event?.cwd ||
     (Array.isArray(event?.workspacePaths) ? event.workspacePaths[0] : null) ||
     process.cwd();
-  const sessionId = resolveHookSessionId(event, cwd);
+  const cwd = input.workdir || input.cwd || eventWorkspaceCwd;
+  // Derive fallback session identity from the harness workspace (`eventWorkspaceCwd`), NOT
+  // per-tool `workdir`, so changing `exec_command.workdir` never switches Accountability Lock ledgers!
+  const sessionId = resolveHookSessionId(event, eventWorkspaceCwd);
   const transcriptPath = event?.transcript_path || event?.transcriptPath || null;
   return { rawName: String(rawName || ''), baseName: stripToolPrefix(rawName), input, cwd, sessionId, transcriptPath };
 }
@@ -2396,10 +2405,10 @@ export function inspectReferencedScripts(command, cwd, maxChars = 6000, depth = 
         if (dirTracker.applyBuiltin(bin, rest, { inPipeline: ev.inPipeline })) {
           continue;
         }
-        if (bin === 'sh' || bin === 'bash' || bin === 'zsh') {
+        if (NESTED_SHELL_BINS.has(bin)) {
           let unwrappedInner = false;
           for (let i = 0; i < rest.length - 1; i += 1) {
-            if (/^-[a-zA-Z]*c$/.test(rest[i])) {
+            if (isNestedShellCommandFlag(rest[i])) {
               scanSegmentList(rest[i + 1], effectiveSegCwd, curDepth + 1, effectiveCwdUncertain);
               unwrappedInner = true;
               break;
@@ -2727,11 +2736,21 @@ function safeResolveRealPath(rawPath, cwd) {
   try {
     return realpathSync(abs);
   } catch {
-    try {
-      const parentReal = realpathSync(dirname(abs));
-      return join(parentReal, basename(abs));
-    } catch {
-      return abs;
+    // Walk up to the deepest existing ancestor so symlinked parent directories resolve cleanly
+    // even for files that do not exist yet (e.g. `settings/new-dir/guard.json`).
+    let cur = abs;
+    const suffixParts = [];
+    while (true) {
+      const parent = dirname(cur);
+      if (parent === cur) return abs;
+      suffixParts.unshift(basename(cur));
+      cur = parent;
+      try {
+        const realAncestor = realpathSync(cur);
+        return join(realAncestor, ...suffixParts);
+      } catch {
+        // continue walking up
+      }
     }
   }
 }
@@ -3189,6 +3208,11 @@ function loadLockedContractSummary(repoRoot) {
  * UserPromptSubmit handler ($0, <2ms): records the verbatim user request and
  * captures the current transcript file byte offset so `Stop` inspects only the new turn.
  */
+function carryForwardRunningEvents(events) {
+  if (!Array.isArray(events)) return [];
+  return events.filter((e) => e && e.status === 'running');
+}
+
 function carryForwardToolEventsOnContinuation(events) {
   if (!Array.isArray(events)) return [];
   const running = events.filter((e) => e && e.status === 'running');
@@ -3238,7 +3262,9 @@ export function evaluateUserPromptSubmit(event, { homeDir = homedir(), env = pro
       const prevUserMsgs = Array.isArray(prev.userMessages) ? prev.userMessages : [];
       const nextUserMsgs = prompt ? [...prevUserMsgs, prompt.slice(0, 1500)].slice(-20) : prevUserMsgs;
       const nextGoal = !isShortContinuation && prompt ? prompt.slice(0, 2500) : prev.sessionGoal || prompt.slice(0, 2500);
-      const carriedEvents = isShortContinuation ? carryForwardToolEventsOnContinuation(prev.toolEvents) : [];
+      const carriedEvents = isShortContinuation
+        ? carryForwardToolEventsOnContinuation(prev.toolEvents)
+        : carryForwardRunningEvents(prev.toolEvents);
       const carriedDisclose = isShortContinuation ? (prev.mustDisclose || []).slice(-8) : [];
       // NEVER silently release unresolved Accountability Locks on a new human prompt (e.g. "continue")
       const carriedLocks = (prev.openLocks || []).filter((l) => l && !l.acknowledgedVisibly && !l.resolvedBy);
@@ -3404,7 +3430,7 @@ export function evaluatePostToolUse(
   const parsedExit = hasRunningEnvelope ? null : parsedEnvelopeExit ?? parsedBodyExit;
   const hasExplicitExitCode = objExitCode !== null || parsedExit !== null;
   const textSignalsFailure =
-    (parsedBodyExit !== null && parsedBodyExit > 0) ||
+    (parsedBodyExit !== null && parsedBodyExit !== 0) ||
     (testCounts && testCounts.failed > 0) ||
     /\berror TS\d+:|Traceback \(most recent call last\):|\bELIFECYCLE\b|\bERR_PNPM_RECURSIVE_RUN_FIRST_FAIL\b/.test(
       diagnosticBodyText,
@@ -3466,7 +3492,7 @@ export function evaluatePostToolUse(
     !isRunning &&
       (hasTerminalFailureFlag ||
         (authoritativeExitCode !== null
-          ? authoritativeExitCode > 0
+          ? authoritativeExitCode !== 0
           : hasExplicitTerminalStatus
             ? false
             : textSignalsFailure)),
@@ -3598,12 +3624,17 @@ function parseGitPushSpec(restArgs) {
     positionals.push(a);
   }
   const rawRefspecs = positionals.slice(1);
-  const pushesMultipleRefs =
+  let pushesMultipleRefs =
     restArgs.includes('--all') || restArgs.includes('--branches') || restArgs.includes('--mirror');
   const sourceRefspecs = [];
   let hasNonDefaultDest = false;
   for (const raw of rawRefspecs) {
     const clean = raw.startsWith('+') ? raw.slice(1) : raw;
+    if (clean === ':') {
+      // `git push origin :` / `git push origin +:` pushes ALL matching branches!
+      pushesMultipleRefs = true;
+      continue;
+    }
     if (clean.includes(':')) {
       const colonIdx = clean.indexOf(':');
       const src = clean.slice(0, colonIdx);
@@ -3722,10 +3753,10 @@ export function analyzeShellPublications(
 
     const baseBin = bin;
 
-    if (baseBin === 'sh' || baseBin === 'bash' || baseBin === 'zsh') {
+    if (NESTED_SHELL_BINS.has(baseBin)) {
       for (let i = 0; i < restArgs.length - 1; i += 1) {
         const flag = restArgs[i];
-        if (/^-[a-zA-Z]*c$/.test(flag)) {
+        if (isNestedShellCommandFlag(flag)) {
           const inner = analyzeShellPublications(restArgs[i + 1], segCwd, depth + 1, {
             initialUncertain: segUncertain,
           });
@@ -3988,7 +4019,9 @@ function reconcileTranscriptUserTurn(sessionId, activeTranscript, ledger, { home
         const prompt = tx.latestMessage;
         const isShortContinuation = prompt.length > 0 && prompt.length < 40;
         const nextGoal = !isShortContinuation ? prompt.slice(0, 2500) : cur.sessionGoal || prompt.slice(0, 2500);
-        const carriedEvents = isShortContinuation ? carryForwardToolEventsOnContinuation(cur.toolEvents) : [];
+        const carriedEvents = isShortContinuation
+          ? carryForwardToolEventsOnContinuation(cur.toolEvents)
+          : carryForwardRunningEvents(cur.toolEvents);
         const carriedDisclose = isShortContinuation ? (cur.mustDisclose || []).slice(-8) : [];
         const carriedLocks = (cur.openLocks || []).filter((l) => l && !l.acknowledgedVisibly && !l.resolvedBy);
         const carriedLockIds = new Set(carriedLocks.map((l) => l.blockId));
@@ -4040,14 +4073,17 @@ export function prepareInteractiveStdin({
         : '';
   if (stdinChars === '') return null;
 
+  const eventWorkspaceCwd =
+    event?.cwd ||
+    (Array.isArray(event?.workspacePaths) ? event.workspacePaths[0] : null) ||
+    fallbackCwd ||
+    process.cwd();
   const baseCwd =
     fallbackCwd ||
     toolInput?.workdir ||
     toolInput?.cwd ||
-    event?.cwd ||
-    (Array.isArray(event?.workspacePaths) ? event.workspacePaths[0] : null) ||
-    process.cwd();
-  const hookSessionId = resolveHookSessionId(event, baseCwd);
+    eventWorkspaceCwd;
+  const hookSessionId = resolveHookSessionId(event, eventWorkspaceCwd);
   const rawExecId = toolInput?.session_id ?? toolInput?.sessionId ?? toolInput?.process_id ?? toolInput?.processId;
   const execKey =
     rawExecId !== undefined && rawExecId !== null && String(rawExecId).trim()

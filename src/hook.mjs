@@ -161,17 +161,22 @@ function normalizeRequestedRepoSlug(raw) {
   return m ? m[1].toLowerCase() : null;
 }
 
-function getRepoRemoteSlugs(repoRoot) {
+function getRepoRemotesWithSlugs(repoRoot) {
   const out = git(repoRoot, ['remote', '-v'], { allowFail: true });
-  const slugs = new Set();
+  const remotes = [];
+  const seen = new Set();
   for (const line of out.split('\n')) {
     const parts = line.trim().split(/\s+/);
     if (parts.length >= 2) {
+      const name = parts[0];
       const slug = extractRepoSlugFromRemoteUrl(parts[1]);
-      if (slug) slugs.add(slug);
+      if (name && slug && !seen.has(`${name}\0${slug}`)) {
+        seen.add(`${name}\0${slug}`);
+        remotes.push({ name, slug });
+      }
     }
   }
-  return slugs;
+  return remotes;
 }
 
 function hasSourceChangesSince(repoRoot, baseRef) {
@@ -413,10 +418,11 @@ export function evaluatePreToolUse(
     // When PR creation names an explicit target repository (`--repo owner/name` or MCP `repository_full_name` / `owner`+`repo`)
     // or explicit head branch/fork (`--head` / MCP `head_branch` / `head` / `head_repo`), bind them to this local checkout
     // BEFORE trusting its approval stamp so an approved checkout A can NEVER authorize a PR for unapproved repo/fork/branch B!
-    const localSlugs =
-      gated.requestedRepoSlug || gated.requestedHead || gated.requestedHeadRepo
-        ? getRepoRemoteSlugs(repoRoot)
-        : null;
+    const localRemotes =
+      gated.requestedRepoSlug || gated.requestedHead || gated.requestedHeadRepo || gated.isMcpPrTool
+        ? getRepoRemotesWithSlugs(repoRoot)
+        : [];
+    const localSlugs = new Set(localRemotes.map((r) => r.slug));
     if (gated.requestedRepoSlug) {
       const wantSlug = normalizeRequestedRepoSlug(gated.requestedRepoSlug);
       if (!wantSlug || !localSlugs.has(wantSlug)) {
@@ -445,7 +451,7 @@ export function evaluatePreToolUse(
       }
       if (headOwner) {
         // Fork-qualified head `other-owner:branch` MUST match a local remote owned by `headOwner`!
-        const hasMatchingOwnerRemote = [...localSlugs].some((s) => s.split('/')[0] === headOwner);
+        const hasMatchingOwnerRemote = localRemotes.some((r) => r.slug.split('/')[0] === headOwner);
         if (!hasMatchingOwnerRemote) {
           return finish(
             'deny',
@@ -462,18 +468,62 @@ export function evaluatePreToolUse(
           `Counsel Pre-Push Gate blocked \`${gated.action}\` for head \`${gated.requestedHead}\`: the current checkout "${repoRoot}" is on \`${branch}\` (${shortSha}), which does not match the requested PR head. Check out and stamp \`${wantBranch || gated.requestedHead}\` with \`counsel_diff(prePr=true)\` first.`,
         );
       }
+      // Verify the source remote branch commit matches reviewed local HEAD!
+      // For GitHub MCP PR creation (which opens directly from remote commits without pushing),
+      // a verified matching remote tracking ref equal to `headSha` is MANDATORY.
+      const sourceRemotes = gated.requestedHeadRepo
+        ? localRemotes.filter((r) => r.slug === normalizeRequestedRepoSlug(gated.requestedHeadRepo))
+        : headOwner
+          ? localRemotes.filter((r) => r.slug.split('/')[0] === headOwner)
+          : gated.requestedRepoSlug
+            ? localRemotes.filter((r) => r.slug === normalizeRequestedRepoSlug(gated.requestedRepoSlug))
+            : localRemotes;
+      let verifiedRemoteMatch = false;
+      for (const rem of sourceRemotes) {
+        const remRef = `refs/remotes/${rem.name}/${wantBranch}^{commit}`;
+        const remSha = git(repoRoot, ['rev-parse', '--verify', '--quiet', remRef], { allowFail: true }).trim();
+        if (remSha) {
+          if (remSha !== headSha) {
+            return finish(
+              'deny',
+              `Counsel Pre-Push Gate blocked \`${gated.action}\` for head \`${gated.requestedHead}\`: remote \`${rem.name}/${wantBranch}\` (${remSha.slice(0, 8)}) diverges from reviewed local HEAD (${shortSha}). Push your reviewed commit before creating the PR.`,
+            );
+          }
+          verifiedRemoteMatch = true;
+        }
+      }
+      if (gated.isMcpPrTool && !verifiedRemoteMatch) {
+        return finish(
+          'deny',
+          `Counsel Pre-Push Gate blocked \`${gated.action}\` for head \`${gated.requestedHead}\`: could not verify that the remote branch matches reviewed local HEAD (${shortSha}). Push your reviewed branch first so its remote tracking ref matches HEAD.`,
+        );
+      }
     }
 
-    // For `git push`, verify explicit refspecs / `--all` / `--mirror` only publish the reviewed HEAD commit!
+    // For `git push`, verify explicit refspecs / `--all` / `--mirror` / `:` only publish the reviewed HEAD commit!
     if (gated.kind === 'push') {
       if (gated.pushesMultipleRefs) {
-        const refsOut = git(repoRoot, ['for-each-ref', '--format=%(refname:short) %(objectname) %(upstream:objectname)', 'refs/heads'], {
-          allowFail: true,
-        });
+        // Use standard Git format `%(refname:short) %(objectname) %(upstream)` (compatible across all Git versions)
+        // and resolve each upstream commit separately; fail CLOSED if enumeration returns empty!
+        const refsOut = git(
+          repoRoot,
+          ['for-each-ref', '--format=%(refname:short)\t%(objectname)\t%(upstream)', 'refs/heads'],
+          { allowFail: true },
+        ).trim();
+        if (!refsOut) {
+          return finish(
+            'deny',
+            `Counsel Pre-Push Gate blocked multi-ref \`git push\` in "${repoRoot}": could not enumerate local branches to verify review coverage. Push a single reviewed branch explicitly.`,
+          );
+        }
         for (const line of refsOut.split('\n')) {
-          const [refName, refSha, refUpSha] = line.trim().split(/\s+/);
+          const [refName, refSha, upstreamRef] = line.split('\t');
           if (!refName || !refSha) continue;
-          if (refSha !== headSha && (!refUpSha || refSha !== refUpSha)) {
+          if (refSha === headSha) continue;
+          const refUpSha = upstreamRef
+            ? git(repoRoot, ['rev-parse', '--verify', '--quiet', `${upstreamRef}^{commit}`], { allowFail: true }).trim()
+            : '';
+          if (!refUpSha || refSha !== refUpSha) {
             return finish(
               'deny',
               `Counsel Pre-Push Gate blocked multi-ref \`git push\` in "${repoRoot}": branch \`${refName}\` (${refSha.slice(0, 8)}) has unreviewed commits different from checked-out HEAD (${shortSha}). Push one reviewed branch at a time after running \`counsel_diff(prePr=true)\`.`,

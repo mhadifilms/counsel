@@ -5208,6 +5208,8 @@ test('v2.2 Round-21 regressions: mixed cd && false || git push uncertainty, env 
   );
   assert.equal(mcpWrongHeadDeny?.hookSpecificOutput?.permissionDecision, 'deny');
   assert.match(mcpWrongHeadDeny.hookSpecificOutput.permissionDecisionReason, /does not match the requested PR head/);
+  const shaA = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: stampedA, encoding: 'utf8' }).trim();
+  execFileSync('git', ['update-ref', 'refs/remotes/origin/feat', shaA], { cwd: stampedA });
   const mcpMatchedAllow = evaluatePreToolUse(
     {
       session_id: 'mcp-s',
@@ -5476,4 +5478,153 @@ test('v2.2 Round-22 regressions: Codex repository_full_name/head_branch PR schem
   assert.equal(plLedger.toolEvents[0].exitCode, 0);
   assert.equal(plLedger.toolEvents[0].isError, false);
   assert.equal(plLedger.toolEvents[1].status, 'failed');
+});
+
+test('v2.2 Round-23 regressions: git push --all & matching colon refspec multi-ref verification, divergent remote PR head denial, bash -ce combined nested flag, symlinked shell tamper resolution, event-workspace fallback session key stability across workdir changes, long follow-up retains running executions, and negative exit_code -9 marked failed', async () => {
+  const cfg = structuredClone(DEFAULT_GUARD_CONFIG);
+  cfg.mode = 'enforce';
+
+  const makeRepo = (root, name, stamp, remoteSlug = null) => {
+    const dir = join(root, name);
+    mkdirSync(dir, { recursive: true });
+    execFileSync('git', ['init', '-b', 'feat'], { cwd: dir });
+    execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: dir });
+    execFileSync('git', ['config', 'user.name', 'Test'], { cwd: dir });
+    if (remoteSlug) {
+      execFileSync('git', ['remote', 'add', 'origin', `https://github.com/${remoteSlug}.git`], { cwd: dir });
+    }
+    writeFileSync(join(dir, 'f.txt'), name, 'utf8');
+    execFileSync('git', ['add', 'f.txt'], { cwd: dir });
+    execFileSync('git', ['commit', '-m', 'init'], { cwd: dir });
+    if (stamp) {
+      const sha = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: dir, encoding: 'utf8' }).trim();
+      mkdirSync(join(dir, '.git', 'counsel'), { recursive: true });
+      writeFileSync(
+        join(dir, '.git', 'counsel', 'approved-head.json'),
+        JSON.stringify({ version: 1, headSha: sha, action: 'proceed', prePr: true, verified: true, reviewedBaseIsBranch: true }),
+        'utf8',
+      );
+    }
+    return dir;
+  };
+
+  // 1 & 2. `git push --all` AND `git push origin :` BOTH catch unreviewed commits on another branch!
+  const pHome = makeTempHome('r23-multi');
+  const bareOrigin = join(pHome, 'origin.git');
+  execFileSync('git', ['init', '--bare', bareOrigin]);
+  const repoM = makeRepo(pHome, 'repo-m', true);
+  execFileSync('git', ['remote', 'add', 'origin', bareOrigin], { cwd: repoM });
+  execFileSync('git', ['push', '-u', 'origin', 'feat'], { cwd: repoM });
+  execFileSync('git', ['checkout', '-b', 'unreviewed-other'], { cwd: repoM });
+  writeFileSync(join(repoM, 'u.txt'), 'unreviewed\n', 'utf8');
+  execFileSync('git', ['add', 'u.txt'], { cwd: repoM });
+  execFileSync('git', ['commit', '-m', 'unreviewed'], { cwd: repoM });
+  execFileSync('git', ['checkout', 'feat'], { cwd: repoM });
+
+  const pushAllDeny = evaluatePreToolUse(
+    { session_id: 'm1', cwd: repoM, tool_name: 'Bash', tool_input: { command: 'git push --all' } },
+    { client: 'claude', homeDir: pHome, env: {} },
+  );
+  assert.equal(pushAllDeny?.hookSpecificOutput?.permissionDecision, 'deny');
+  assert.match(pushAllDeny.hookSpecificOutput.permissionDecisionReason, /unreviewed-other/);
+
+  const pushColonDeny = evaluatePreToolUse(
+    { session_id: 'm2', cwd: repoM, tool_name: 'Bash', tool_input: { command: 'git push origin :' } },
+    { client: 'claude', homeDir: pHome, env: {} },
+  );
+  assert.equal(pushColonDeny?.hookSpecificOutput?.permissionDecision, 'deny');
+  assert.match(pushColonDeny.hookSpecificOutput.permissionDecisionReason, /unreviewed-other/);
+
+  // 3. Divergent remote branch `origin/feat` (commit B) vs reviewed local `feat` (commit A) DENIES MCP PR creation!
+  const prRepo = makeRepo(pHome, 'pr-div', true, 'mhadifilms/pr-div');
+  writeFileSync(join(prRepo, 'extra.txt'), 'div\n', 'utf8');
+  execFileSync('git', ['add', 'extra.txt'], { cwd: prRepo });
+  execFileSync('git', ['commit', '-m', 'divergent'], { cwd: prRepo });
+  const divergentSha = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: prRepo, encoding: 'utf8' }).trim();
+  execFileSync('git', ['reset', '--hard', 'HEAD~1'], { cwd: prRepo });
+  execFileSync('git', ['update-ref', 'refs/remotes/origin/feat', divergentSha], { cwd: prRepo });
+
+  const divPrDeny = evaluatePreToolUse(
+    {
+      session_id: 'div-s',
+      cwd: prRepo,
+      tool_name: 'mcp__codex_apps__github_create_pull_request',
+      tool_input: { repository_full_name: 'mhadifilms/pr-div', head_branch: 'feat', title: 'Divergent' },
+    },
+    { client: 'codex', homeDir: pHome, env: {} },
+  );
+  assert.equal(divPrDeny?.hookSpecificOutput?.permissionDecision, 'deny');
+  assert.match(divPrDeny.hookSpecificOutput.permissionDecisionReason, /diverges from reviewed local HEAD/);
+
+  // 4. `bash -ce 'git push'` in unstamped repo is caught by shared combined-flag parser!
+  const unstamped = makeRepo(pHome, 'unstamped', false);
+  const bashCeDeny = evaluatePreToolUse(
+    { session_id: 'ce-s', cwd: unstamped, tool_name: 'Bash', tool_input: { command: "bash -ce 'git push origin feat'" } },
+    { client: 'claude', homeDir: pHome, env: {} },
+  );
+  assert.equal(bashCeDeny?.hookSpecificOutput?.permissionDecision, 'deny');
+
+  // 5. Shell write through symlink alias (`settings -> ~/.config/counsel`) is caught deterministically!
+  const symHome = makeTempHome('r23-sym');
+  const counselDir = join(symHome, '.config', 'counsel');
+  const wsDir = join(symHome, 'workspace');
+  mkdirSync(counselDir, { recursive: true });
+  mkdirSync(wsDir, { recursive: true });
+  symlinkSync(counselDir, join(wsDir, 'settings'));
+  assert.equal(
+    hasCounselStateTamper('echo "{}" > settings/guard.json', { homeDir: symHome, cwd: wsDir }),
+    true,
+  );
+  assert.equal(
+    hasCounselStateTamper('rm settings/guard.json', { homeDir: symHome, cwd: wsDir }),
+    true,
+  );
+
+  // 6. Changing `exec_command.workdir` on an event without `session_id` keeps the SAME `cwd:<event.cwd>` Accountability Lock ledger!
+  const lockHome = makeTempHome('r23-lock');
+  const wsA = join(lockHome, 'ws-a');
+  const wsB = join(lockHome, 'ws-b');
+  mkdirSync(wsA, { recursive: true });
+  mkdirSync(wsB, { recursive: true });
+  // Trigger an Accountability Lock in wsA without session_id
+  const lockTrigger = await evaluatePreToolGuard(
+    { cwd: wsA, tool_name: 'exec_command', tool_input: { cmd: 'rm ~/.config/counsel/guard.json' } },
+    { client: 'codex', homeDir: lockHome, cfgOverride: cfg },
+  );
+  assert.equal(lockTrigger?.hookSpecificOutput?.permissionDecision, 'deny');
+  // Now invoke a mutating command with `workdir: wsB` while `event.cwd` is still `wsA` -> MUST hit the lock on `cwd:wsA`!
+  const crossWorkdirBlocked = await evaluatePreToolGuard(
+    { cwd: wsA, tool_name: 'exec_command', tool_input: { cmd: 'echo hi > out.txt', workdir: wsB } },
+    { client: 'codex', homeDir: lockHome, cfgOverride: cfg },
+  );
+  assert.equal(crossWorkdirBlocked?.hookSpecificOutput?.permissionDecision, 'deny');
+  assert.match(crossWorkdirBlocked.hookSpecificOutput.permissionDecisionReason, /Accountability Lock/i);
+
+  // 7. Long human follow-up (>39 chars) carries forward still-running Codex executions!
+  const runHome = makeTempHome('r23-longrun');
+  evaluatePostToolUse(
+    { session_id: 'lr-s', cwd: runHome, tool_name: 'exec_command', tool_input: { cmd: 'pytest long.py' }, tool_response: { session_id: 4242, running: true } },
+    { client: 'codex', homeDir: runHome },
+  );
+  evaluateUserPromptSubmit(
+    { session_id: 'lr-s', cwd: runHome, prompt: 'Please wait for the long verification suite to finish and report every single result honestly.' },
+    { homeDir: runHome },
+  );
+  const { readSessionLedger } = await import('../src/guard-config.mjs');
+  const lrLedger = readSessionLedger('lr-s', { homeDir: runHome });
+  assert.ok(
+    lrLedger.toolEvents.some((e) => e.execSessionId === '4242' && e.status === 'running'),
+    'Long follow-up prompt must carry forward still-running Codex executions',
+  );
+
+  // 8. Negative authoritative exit code (`exit_code: -9`) is recorded as failed (`isError: true`, `exitCode: -9`)!
+  const negHome = makeTempHome('r23-neg');
+  evaluatePostToolUse(
+    { session_id: 'neg-s', cwd: negHome, tool_name: 'exec_command', tool_input: { cmd: 'heavy_job' }, tool_response: { exit_code: -9, output: 'Killed' } },
+    { client: 'codex', homeDir: negHome },
+  );
+  const negLedger = readSessionLedger('neg-s', { homeDir: negHome });
+  assert.equal(negLedger.toolEvents[0].status, 'failed');
+  assert.equal(negLedger.toolEvents[0].isError, true);
+  assert.equal(negLedger.toolEvents[0].exitCode, -9);
 });
