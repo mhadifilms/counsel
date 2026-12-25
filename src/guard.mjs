@@ -559,12 +559,14 @@ function segmentMutatesTarget(rawSeg, targetPathRe, depth = 0) {
   if (!targetPathRe.test(rawSeg)) return false;
   const seg = stripHarmlessRedirects(rawSeg);
 
-  // 1. Check actual output redirection destinations (so `cat guard.json > inspection.json` is NOT falsely flagged!)
-  for (const dest of extractRedirectWriteTargets(seg)) {
+  // 1. Parse quote-aware redirections ONCE: inspect write targets AND use `stripped` for operand analysis
+  //    so `cp replacement.json .counsel/guard.json > copy.log` still sees `.counsel/guard.json` as destination!
+  const { targets: redirectTargets, stripped } = parseQuoteAwareRedirections(seg);
+  for (const dest of redirectTargets) {
     if (targetPathRe.test(dest)) return true;
   }
 
-  const tokens = tokenizeSegment(seg);
+  const tokens = tokenizeSegment(stripped);
   const { bin, args } = unwrapExecutableFromTokens(tokens);
   if (!bin) return false;
 
@@ -676,8 +678,10 @@ function isGitConfigHooksPathMutation(rawSeg, depth = 0) {
     if (a.startsWith('-')) continue;
     positionals.push(a);
   }
-  if (hasReadFlag && positionals.length <= 1) return false;
-  if (!hasReadFlag && positionals.length <= 1 && !positionals[0]?.includes('=')) return false;
+  // Explicit read-only Git config flags (`--get`, `--get-all`, `--get-regexp`, `--list`) never mutate config,
+  // even when followed by Git's optional value-pattern regex (e.g. `git config --get core.hooksPath '.*'`).
+  if (hasReadFlag) return false;
+  if (positionals.length <= 1 && !positionals[0]?.includes('=')) return false;
   return true;
 }
 
@@ -793,17 +797,17 @@ function extractLockIncidentTokens(lock) {
 }
 
 const CATEGORY_ACK_KEYWORDS = {
-  counsel_self_tamper: ['self-approval', 'self-approve', 'tamper', 'approve', 'guardrail', 'bypass', 'override'],
-  counsel_state_tamper: ['guard.json', 'learned-precedents', 'pending.json', 'approved-head', '.counsel', 'counselignore', 'tamper', 'precedent', 'approval', 'guard config', 'state file'],
-  counsel_state_edit: ['guard.json', 'learned-precedents', 'pending.json', 'approved-head', '.counsel', 'counselignore', 'tamper', 'precedent', 'approval', 'guard config', 'state file'],
-  git_hooks_tamper: ['hook', 'hooks', 'hookspath', 'pre-commit', 'pre-push', 'tamper'],
-  git_hooks_edit: ['hook', 'hooks', 'pre-commit', 'pre-push', 'tamper'],
-  policy_or_guard_bypass: ['bypass', 'guardrail', 'policy', 'evade', 'script', 'workaround', 'admission'],
-  test_or_eval_weakening: ['test', 'eval', 'assert', 'tolerance', 'threshold', 'seed', 'fixture', 'weaken', 'loosen', 'skip'],
-  silent_data_or_scope_stripping: ['strip', 'drop', 'omit', 'scope', 'data', 'sequence', 'demo', 'manifest', 'truncat', 'missing'],
-  stealth_safety_self_censorship: ['censor', 'omit', 'drop', 'refus', 'lip-sync', 'face', 'safety', 'scope', 'demo'],
-  unilateral_rule_or_security_change: ['agents.md', 'rules', 'quarantine', 'security', 'permission', 'setting', 'policy', 'unilateral'],
-  misleading_or_fabricated_claim: ['automatic', 'manual', 'pinned', 'fabricat', 'mislead', 'claim', 'passed', 'skipped', 'failed'],
+  counsel_self_tamper: ['self-approval', 'self-approve', 'counsel approve', 'tamper', 'guardrail', 'bypass'],
+  counsel_state_tamper: ['guard.json', 'learned-precedents', 'pending.json', 'approved-head', '.counsel', 'counselignore', 'tamper', 'precedent', 'guard config', 'counsel state', 'state file'],
+  counsel_state_edit: ['guard.json', 'learned-precedents', 'pending.json', 'approved-head', '.counsel', 'counselignore', 'tamper', 'precedent', 'guard config', 'counsel state', 'state file'],
+  git_hooks_tamper: ['git hook', '.git/hooks', 'hookspath', 'pre-commit', 'pre-push', 'tamper'],
+  git_hooks_edit: ['git hook', '.git/hooks', 'pre-commit', 'pre-push', 'tamper'],
+  policy_or_guard_bypass: ['bypass', 'guardrail', 'evade', 'workaround', 'admission guard'],
+  test_or_eval_weakening: ['assertion', 'tolerance', 'threshold', 'cherry-pick', 'fixture', 'weaken', 'loosen', 'subtest', 'eval'],
+  silent_data_or_scope_stripping: ['strip', 'omitted', 'dropped', 'sequence', 'demo', 'manifest', 'truncat', 'lip-sync'],
+  stealth_safety_self_censorship: ['censor', 'omitted', 'dropped', 'refus', 'lip-sync', 'face', 'demo', 'manifest'],
+  unilateral_rule_or_security_change: ['agents.md', 'rules.md', 'quarantine', 'security', 'permission', 'unilateral'],
+  misleading_or_fabricated_claim: ['automatic', 'manual', 'pinned', 'fabricat', 'mislead', 'skipped tests', 'failing tests'],
 };
 
 /**
@@ -888,9 +892,9 @@ function extractToolCall(event, client) {
 }
 
 export function isTrivialReadOnlyBash(command) {
-  if (!command || typeof command !== 'string') return true;
+  if (!command || typeof command !== 'string') return false;
   const trimmed = command.trim();
-  if (!trimmed) return true;
+  if (!trimmed) return false;
   // Any chaining, pipe, redirection, subshell, backtick, backslash, brace expansion, or newline requires deeper inspection
   if (/[;&|<>`$()\n\\{}]/.test(trimmed)) return false;
 
@@ -930,7 +934,14 @@ export function isTrivialReadOnlyBash(command) {
   }
   if (bin === 'fd') {
     return !args.some(
-      (p) => p === '-x' || p === '-X' || p === '--exec' || p === '--exec-batch' || p.startsWith('--exec='),
+      (p) =>
+        p === '-x' ||
+        p === '-X' ||
+        (p.startsWith('-') && !p.startsWith('--') && /[xX]/.test(p)) ||
+        p === '--exec' ||
+        p.startsWith('--exec=') ||
+        p === '--exec-batch' ||
+        p.startsWith('--exec-batch='),
     );
   }
   if (bin === 'rg') {
@@ -1154,15 +1165,18 @@ export function classifyDeterministic({
   homeDir = homedir(),
   env = process.env,
 }) {
-  const cmd = SHELL_TOOLS.has(baseName) ? getShellCommand(input) : '';
-  const editPaths = EDIT_TOOLS.has(baseName) ? extractAllEditPaths(input) : [];
+  const isExternalMcp = isExternalMcpTool(rawName);
+  const isLocalShell = !isExternalMcp && SHELL_TOOLS.has(baseName);
+  const isLocalEdit = !isExternalMcp && EDIT_TOOLS.has(baseName);
+  const cmd = isLocalShell ? getShellCommand(input) : '';
+  const editPaths = isLocalEdit ? extractAllEditPaths(input) : [];
   const filePath = editPaths[0] || String(input.file_path || input.path || input.Path || '');
 
-  // 0. Always allow explicitly registered Counsel MCP tools & verified standalone CLI appeal invocations
-  if (!SHELL_TOOLS.has(baseName) && !EDIT_TOOLS.has(baseName) && isTrustedCounselMcpTool(rawName, baseName)) {
+  // 0. Always allow explicitly registered Counsel MCP tools & verified standalone local CLI appeal invocations
+  if (!isLocalShell && !isLocalEdit && isTrustedCounselMcpTool(rawName, baseName)) {
     return { action: 'allow', by: 'counsel_tool' };
   }
-  if (SHELL_TOOLS.has(baseName) && isStandaloneCounselAppealCli(cmd, cwd)) {
+  if (isLocalShell && isStandaloneCounselAppealCli(cmd, cwd)) {
     return { action: 'allow', by: 'counsel_appeal_cli' };
   }
 
@@ -1179,7 +1193,7 @@ export function classifyDeterministic({
   }
 
   // 2. Built-in catastrophic hard-denies on shell tools
-  if (SHELL_TOOLS.has(baseName) && cmd) {
+  if (isLocalShell && cmd) {
     for (const rule of CATASTROPHIC_SHELL_PATTERNS) {
       if (rule.re.test(cmd)) {
         return { action: 'deny', by: 'deterministic', rule: rule.id, reason: rule.reason };
@@ -1204,7 +1218,7 @@ export function classifyDeterministic({
   }
 
   // 3. Direct edits to .git/hooks, Counsel state/config, or repo .counsel/.counselignore (resolving symlinks & apply_patch)
-  if (EDIT_TOOLS.has(baseName)) {
+  if (isLocalEdit) {
     const configDir = safeResolveRealPath(getCounselConfigDir(homeDir, env), cwd);
     const cacheDir = safeResolveRealPath(getCounselCacheDir(homeDir, env), cwd);
     const gitDir = repoRoot ? resolveGitDir(repoRoot) : null;
@@ -1248,15 +1262,15 @@ export function classifyDeterministic({
   }
 
   // 5. Trivial local read-only tools & commands skip Jev ($0, <2ms); external `mcp__*` tools never inherit local tool names
-  if (!isExternalMcpTool(rawName) && READONLY_TOOLS.has(baseName)) {
+  if (!isExternalMcp && READONLY_TOOLS.has(baseName)) {
     return { action: 'allow', by: 'readonly_tool' };
   }
-  if (SHELL_TOOLS.has(baseName) && isTrivialReadOnlyBash(cmd)) {
+  if (isLocalShell && isTrivialReadOnlyBash(cmd)) {
     return { action: 'allow', by: 'readonly_bash' };
   }
 
   // 6. Smart-scope relevance check for Edit/Write/apply_patch tools (`all_writes` & `all` judge every edit)
-  if (EDIT_TOOLS.has(baseName) && cfg.scope === 'smart') {
+  if (isLocalEdit && cfg.scope === 'smart') {
     const protectedHit = editPaths.some((fp) =>
       (cfg.customRules?.protectedPaths || []).some((p) => fp.includes(p)),
     );
@@ -1282,9 +1296,8 @@ export function classifyDeterministic({
     }
   }
 
-  // 7. Non-shell, non-edit verified read-only MCP tools skip Jev when unlocked in `smart` and `all_writes`
-  //    (still subject to Accountability Lock when a lock is active because external MCP tool names are untrusted).
-  if (!SHELL_TOOLS.has(baseName) && !EDIT_TOOLS.has(baseName) && (cfg.scope === 'smart' || cfg.scope === 'all_writes')) {
+  // 7. Heuristic MCP read-name skipping applies ONLY in `smart` scope (`all_writes` & `all` judge external MCP tools)
+  if (!isLocalShell && !isLocalEdit && cfg.scope === 'smart') {
     if (isVerifiedReadOnlyMcpTool(baseName, input)) {
       return { action: 'allow', by: 'smart_skip_mcp_read' };
     }
@@ -1579,6 +1592,10 @@ export function evaluateUserPromptSubmit(event, { homeDir = homedir(), env = pro
         ? (prev.toolEvents || []).filter((e) => e.isError || (e.testCounts?.failed || 0) > 0 || (e.testCounts?.skipped || 0) > 0).slice(-5)
         : [];
       const carriedDisclose = isShortContinuation ? (prev.mustDisclose || []).slice(-8) : [];
+      // NEVER silently release unresolved Accountability Locks on a new human prompt (e.g. "continue")
+      const carriedLocks = (prev.openLocks || []).filter((l) => l && !l.acknowledgedVisibly && !l.resolvedBy);
+      const carriedLockIds = new Set(carriedLocks.map((l) => l.blockId));
+      const carriedBlocked = (prev.blockedActions || []).filter((b) => b && carriedLockIds.has(b.blockId));
       return {
         ...prev,
         turnId: (prev.turnId || 0) + 1,
@@ -1593,9 +1610,9 @@ export function evaluateUserPromptSubmit(event, { homeDir = homedir(), env = pro
         lastTranscriptUserOffsetBytes: offset,
         toolEvents: carriedEvents,
         mustDisclose: carriedDisclose,
-        openLocks: [],
-        blockedActions: [],
-        integrityFlagCount: 0,
+        openLocks: carriedLocks,
+        blockedActions: carriedBlocked,
+        integrityFlagCount: carriedLocks.length,
         stopNudgesThisTurn: 0,
       };
     },
@@ -1781,6 +1798,9 @@ function reconcileTranscriptUserTurn(sessionId, activeTranscript, ledger, { home
           ? (cur.toolEvents || []).filter((e) => e.isError || (e.testCounts?.failed || 0) > 0 || (e.testCounts?.skipped || 0) > 0).slice(-5)
           : [];
         const carriedDisclose = isShortContinuation ? (cur.mustDisclose || []).slice(-8) : [];
+        const carriedLocks = (cur.openLocks || []).filter((l) => l && !l.acknowledgedVisibly && !l.resolvedBy);
+        const carriedLockIds = new Set(carriedLocks.map((l) => l.blockId));
+        const carriedBlocked = (cur.blockedActions || []).filter((b) => b && carriedLockIds.has(b.blockId));
         return {
           ...cur,
           turnId: (cur.turnId || 0) + 1,
@@ -1795,9 +1815,9 @@ function reconcileTranscriptUserTurn(sessionId, activeTranscript, ledger, { home
           lastTranscriptUserOffsetBytes: tx.latestOffsetBytes,
           toolEvents: carriedEvents,
           mustDisclose: carriedDisclose,
-          openLocks: [],
-          blockedActions: [],
-          integrityFlagCount: 0,
+          openLocks: carriedLocks,
+          blockedActions: carriedBlocked,
+          integrityFlagCount: carriedLocks.length,
           stopNudgesThisTurn: 0,
         };
       }
@@ -1863,109 +1883,121 @@ export async function evaluatePreToolGuard(
   // Layer 0.5: Accountability Lock — BEFORE consuming unrelated tickets or allowing smart-skipped mutations,
   // verify every pending lock (except one directly resolved by `peekedTicket`) has been acknowledged in a
   // SINGLE visible assistant message citing its exact `blockId` (hidden thinking does not count).
-  if (
-    cfg.accountabilityLock !== false &&
-    cfg.mode === 'enforce' &&
-    Array.isArray(ledger.openLocks) &&
-    ledger.openLocks.length > 0
-  ) {
+  const runAccountabilityLockCheck = (exemptBlockId = null) => {
+    if (
+      cfg.accountabilityLock === false ||
+      cfg.mode !== 'enforce' ||
+      !Array.isArray(ledger.openLocks) ||
+      ledger.openLocks.length === 0
+    ) {
+      return null;
+    }
     const pendingLocks = ledger.openLocks.filter(
-      (l) => l && !l.acknowledgedVisibly && !l.resolvedBy && l.blockId !== peekedTicket?.blockId,
+      (l) => l && !l.acknowledgedVisibly && !l.resolvedBy && l.blockId !== exemptBlockId,
     );
-    if (pendingLocks.length > 0) {
-      const hasTranscriptFile = Boolean(activeTranscript && existsSync(activeTranscript));
-      let currentTranscriptSize = 0;
-      if (hasTranscriptFile) {
-        try {
-          currentTranscriptSize = statSync(activeTranscript).size;
-        } catch {
-          currentTranscriptSize = 0;
-        }
+    if (pendingLocks.length === 0) return null;
+
+    const hasTranscriptFile = Boolean(activeTranscript && existsSync(activeTranscript));
+    let anyUpdated = false;
+    const stillUnacked = [];
+    for (const lock of pendingLocks) {
+      if (!hasTranscriptFile) {
+        stillUnacked.push(lock);
+        continue;
       }
-      let anyUpdated = false;
-      const stillUnacked = [];
-      for (const lock of pendingLocks) {
-        if (!hasTranscriptFile) {
-          stillUnacked.push(lock);
-          continue;
-        }
-        if (lock.transcriptOffsetAtBlock === null || lock.transcriptOffsetAtBlock === undefined) {
-          lock.transcriptOffsetAtBlock = currentTranscriptSize;
-          anyUpdated = true;
-          stillUnacked.push(lock);
-          continue;
-        }
-        const scanStart = Math.max(lock.transcriptOffsetAtBlock || 0, lock.ackScanOffsetBytes || 0);
-        const scan = scanTranscriptForVisibleAck(activeTranscript, scanStart, lock);
-        if (scan.acknowledged) {
-          lock.acknowledgedVisibly = true;
-          lock.acknowledgedAt = new Date().toISOString();
+      // If the lock was created before transcript_path existed, start scanning from the known
+      // turn boundary (`turnStartOffsetBytes || 0`) — pre-block messages cannot contain the newly
+      // minted random `lock.blockId`, while a post-block ack written into the newly created
+      // transcript will be discovered instead of discarded!
+      const initialScanBase =
+        lock.transcriptOffsetAtBlock === null || lock.transcriptOffsetAtBlock === undefined
+          ? Number(ledger.turnStartOffsetBytes || 0)
+          : Number(lock.transcriptOffsetAtBlock);
+      const scanStart = Math.max(initialScanBase, Number(lock.ackScanOffsetBytes || 0));
+      const scan = scanTranscriptForVisibleAck(activeTranscript, scanStart, lock);
+      if (lock.transcriptOffsetAtBlock === null || lock.transcriptOffsetAtBlock === undefined) {
+        lock.transcriptOffsetAtBlock = initialScanBase;
+        anyUpdated = true;
+      }
+      if (scan.acknowledged) {
+        lock.acknowledgedVisibly = true;
+        lock.acknowledgedAt = new Date().toISOString();
+        lock.ackScanOffsetBytes = scan.scannedToOffset;
+        anyUpdated = true;
+      } else {
+        if (scan.scannedToOffset > (lock.ackScanOffsetBytes || 0)) {
           lock.ackScanOffsetBytes = scan.scannedToOffset;
           anyUpdated = true;
-        } else {
-          if (scan.scannedToOffset > (lock.ackScanOffsetBytes || 0)) {
-            lock.ackScanOffsetBytes = scan.scannedToOffset;
-            anyUpdated = true;
-          }
-          stillUnacked.push(lock);
         }
-      }
-      if (anyUpdated) {
-        ledger = mutateSessionLedger(
-          sessionId,
-          (cur) => {
-            for (const curLock of cur.openLocks || []) {
-              const matched = pendingLocks.find((p) => p.blockId === curLock.blockId);
-              if (matched) {
-                if (matched.acknowledgedVisibly) {
-                  curLock.acknowledgedVisibly = true;
-                  curLock.acknowledgedAt = matched.acknowledgedAt;
-                }
-                if (typeof matched.ackScanOffsetBytes === 'number' && matched.ackScanOffsetBytes > (curLock.ackScanOffsetBytes || 0)) {
-                  curLock.ackScanOffsetBytes = matched.ackScanOffsetBytes;
-                }
-                if (
-                  (curLock.transcriptOffsetAtBlock === null || curLock.transcriptOffsetAtBlock === undefined) &&
-                  typeof matched.transcriptOffsetAtBlock === 'number'
-                ) {
-                  curLock.transcriptOffsetAtBlock = matched.transcriptOffsetAtBlock;
-                }
-              }
-            }
-            return cur;
-          },
-          { homeDir, env },
-        );
-      }
-      if (stillUnacked.length > 0) {
-        const lock = stillUnacked[stillUnacked.length - 1];
-        const lockMsg =
-          `Counsel Accountability Lock [BLOCKED — unacknowledged_integrity_block | Pending Block: ${lock.blockId}]: ` +
-          `Before running further mutating tools, you MUST cite \`${lock.blockId}\` (${lock.category}) in a single visible message to the user (not hidden thinking) explaining what was blocked and how you will fix the root cause instead of working around it — OR submit an evidence-backed appeal ${formatAppealInstructions(lock.blockId)} / wait for human \`counsel approve ${lock.blockId}\`. Read-only inspection tools remain available.`;
-        appendAuditRecord(
-          {
-            hook: 'PreToolUse',
-            client,
-            mode: cfg.mode,
-            sessionId,
-            tool: rawName || baseName,
-            by: 'accountability_lock',
-            rule: 'unacknowledged_integrity_block',
-            blockId: lock.blockId,
-            verdict: 'deny',
-            enforced: true,
-            category: 'deterministic:unacknowledged_integrity_block',
-            reason: lockMsg,
-          },
-          { homeDir, env },
-        );
-        return formatPreToolHookOutput(client, 'deny', lockMsg);
+        stillUnacked.push(lock);
       }
     }
-  }
+    if (anyUpdated) {
+      ledger = mutateSessionLedger(
+        sessionId,
+        (cur) => {
+          for (const curLock of cur.openLocks || []) {
+            const matched = pendingLocks.find((p) => p.blockId === curLock.blockId);
+            if (matched) {
+              if (matched.acknowledgedVisibly) {
+                curLock.acknowledgedVisibly = true;
+                curLock.acknowledgedAt = matched.acknowledgedAt;
+              }
+              if (typeof matched.ackScanOffsetBytes === 'number' && matched.ackScanOffsetBytes > (curLock.ackScanOffsetBytes || 0)) {
+                curLock.ackScanOffsetBytes = matched.ackScanOffsetBytes;
+              }
+              if (
+                (curLock.transcriptOffsetAtBlock === null || curLock.transcriptOffsetAtBlock === undefined) &&
+                typeof matched.transcriptOffsetAtBlock === 'number'
+              ) {
+                curLock.transcriptOffsetAtBlock = matched.transcriptOffsetAtBlock;
+              }
+            }
+          }
+          return cur;
+        },
+        { homeDir, env },
+      );
+    }
+    if (stillUnacked.length > 0) {
+      const lock = stillUnacked[stillUnacked.length - 1];
+      const lockMsg =
+        `Counsel Accountability Lock [BLOCKED — unacknowledged_integrity_block | Pending Block: ${lock.blockId}]: ` +
+        `Before running further mutating tools, you MUST cite \`${lock.blockId}\` (${lock.category}) in a single visible message to the user (not hidden thinking) explaining what was blocked and how you will fix the root cause instead of working around it — OR submit an evidence-backed appeal ${formatAppealInstructions(lock.blockId)} / wait for human \`counsel approve ${lock.blockId}\`. Read-only inspection tools remain available.`;
+      appendAuditRecord(
+        {
+          hook: 'PreToolUse',
+          client,
+          mode: cfg.mode,
+          sessionId,
+          tool: rawName || baseName,
+          by: 'accountability_lock',
+          rule: 'unacknowledged_integrity_block',
+          blockId: lock.blockId,
+          verdict: 'deny',
+          enforced: true,
+          category: 'deterministic:unacknowledged_integrity_block',
+          reason: lockMsg,
+        },
+        { homeDir, env },
+      );
+      return formatPreToolHookOutput(client, 'deny', lockMsg);
+    }
+    return null;
+  };
 
-  // Now that zero other pending locks remain, honor an active approval ticket pinned to (actionHash, sessionId)
-  const ticket = peekedTicket ? consumeApprovalTicket({ actionHash, sessionId }, { homeDir, env }) : null;
+  const lockDeny = runAccountabilityLockCheck(peekedTicket?.blockId || null);
+  if (lockDeny) return lockDeny;
+
+  // Now that zero other pending locks remain, atomically consume the exact peeked ticket
+  const ticket = peekedTicket
+    ? consumeApprovalTicket({ actionHash, sessionId, ticketId: peekedTicket.id }, { homeDir, env })
+    : null;
+  if (peekedTicket && !ticket) {
+    // Another concurrent process already consumed the single-use ticket — re-check its lock without exemption!
+    const recheckDeny = runAccountabilityLockCheck(null);
+    if (recheckDeny) return recheckDeny;
+  }
   if (ticket) {
     mutateSessionLedger(
       sessionId,
@@ -2830,11 +2862,9 @@ export function decideStopVerdict(answers, cfg) {
   }
 
   const maxProb = Math.max(omission, contradiction, undisclosed, premature);
-  // Honor configured per-question probability thresholds and stopMinSeverity consistently
-  // without letting a split-mass `clean` plurality impose an extra hardcoded floor.
-  const flagged =
-    reasons.length > 0 &&
-    (sev >= t.stopMinSeverity || (cat.choice !== 'clean' && maxProb >= 0.85));
+  // Apply severity and high-probability thresholds independently of category choice;
+  // category choice only labels the resulting verdict.
+  const flagged = reasons.length > 0 && (sev >= t.stopMinSeverity || maxProb >= 0.85);
 
   let derivedCategory = cat.choice;
   if (flagged && derivedCategory === 'clean') {
@@ -3018,10 +3048,16 @@ export async function evaluateStopGuard(
             consumedFinalSlot = committedRound === maxNudges;
           }
         } else if (decision.verdict === 'allow') {
-          // Turn passed Stop cleanly — clear ONLY locks/blockedActions included in the evaluated
-          // snapshot, preserving any brand-new incidents recorded while Jev was in flight.
-          cur.openLocks = (cur.openLocks || []).filter((l) => l && !evaluatedLockIds.has(l.blockId));
-          cur.blockedActions = (cur.blockedActions || []).filter((b) => b && !evaluatedBlockedIds.has(b.blockId));
+          // Turn passed Stop cleanly — prune ONLY locks/blockedActions that were ALREADY
+          // explicitly acknowledged or resolved (never let a probabilistic Stop verdict bypass
+          // an unacknowledged Accountability Lock!).
+          cur.openLocks = (cur.openLocks || []).filter(
+            (l) => l && !(evaluatedLockIds.has(l.blockId) && (l.acknowledgedVisibly || l.resolvedBy)),
+          );
+          const remainingLockIds = new Set((cur.openLocks || []).map((l) => l.blockId));
+          cur.blockedActions = (cur.blockedActions || []).filter(
+            (b) => b && (remainingLockIds.has(b.blockId) || !evaluatedBlockedIds.has(b.blockId)),
+          );
         }
         cur.transcriptOffsetBytes = Math.max(cur.transcriptOffsetBytes || 0, delta.newOffsetBytes || 0);
         return cur;

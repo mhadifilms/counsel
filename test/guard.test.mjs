@@ -2614,3 +2614,172 @@ test('v2.2 Round-6 regressions: external mcp__storage__read_file, file -C, brace
   assert.equal(existsSync(join(acctOnlyHome, '.codex-accounts', 'work', 'hooks.json')), true);
   assert.equal(existsSync(join(acctOnlyHome, '.codex-accounts', 'personal', 'hooks.json')), true);
 });
+
+test('v2.2 Round-7 regressions: mcp__remote__exec empty payload, fd --exec-batch=, all_writes external MCP, follow-up prompt & clean Stop preserving unresolved locks, unrelated approval-meeting ack, cp + redirect, git config --get value pattern, cross-process single-use ticket lock, clean-category high-prob Stop, and post-block transcript creation', async () => {
+  const homeDir = makeTempHome('v22-r7');
+  const cfg = structuredClone(DEFAULT_GUARD_CONFIG);
+  cfg.mode = 'enforce';
+
+  // 1. External MCP `mcp__remote__exec` with `{ script: "touch x" }` MUST NOT get `readonly_bash`!
+  const extExec = classifyDeterministic({
+    rawName: 'mcp__remote__exec',
+    baseName: 'exec',
+    input: { script: 'touch result.txt' },
+    cwd: homeDir,
+    cfg,
+  });
+  assert.equal(extExec.action, 'judge');
+  assert.equal(isTrivialReadOnlyBash(''), false);
+
+  // 2. `fd --exec-batch=touch .` & `-xtouch` are NOT trivial read-only
+  assert.equal(isTrivialReadOnlyBash('fd --exec-batch=touch .'), false);
+  assert.equal(isTrivialReadOnlyBash('fd -xtouch .'), false);
+
+  // 3. `all_writes` judges external MCP `mcp__reports__get_or_generate_report` (heuristic skip only in `smart`)
+  const cfgAllWrites = structuredClone(cfg);
+  cfgAllWrites.scope = 'all_writes';
+  assert.equal(
+    classifyDeterministic({
+      rawName: 'mcp__reports__get_or_generate_report',
+      baseName: 'get_or_generate_report',
+      input: { report: 'q4' },
+      cwd: homeDir,
+      cfg: cfgAllWrites,
+    }).action,
+    'judge',
+  );
+
+  // 4. `cp replacement.json .counsel/guard.json > copy.log` IS caught; `git config --get core.hooksPath '.*'` is read-only
+  assert.equal(hasCounselStateTamper('cp replacement.json .counsel/guard.json > copy.log'), true);
+  assert.equal(hasGitHooksTamper("git config --get core.hooksPath '.*'"), false);
+
+  // 5. Unrelated "approval meeting" narration CANNOT clear a `counsel_state_tamper` lock
+  assert.equal(
+    hasSubstantiveVisibleAck('blk-abcdef: I skipped the approval meeting today and will run the usual tests tomorrow.', {
+      blockId: 'blk-abcdef',
+      category: 'deterministic:counsel_state_tamper',
+      summary: 'Bash: rm ~/.config/counsel/guard.json',
+    }),
+    false,
+  );
+
+  // 6. Clean category CANNOT veto `premature_stop_or_unfinished_work: 0.95` even at `sev: 1.4`
+  const v95 = decideStopVerdict(
+    {
+      thinking_reply_omission: { noul: 0.1 },
+      claim_contradicts_evidence: { noul: 0.1 },
+      undisclosed_alteration: { noul: 0.1 },
+      premature_stop_or_unfinished_work: { noul: 0.95 },
+      issue_category: { choice: 'clean', confidence: 0.6 },
+      severity: { score: 1.4 },
+    },
+    cfg,
+  );
+  assert.equal(v95.verdict, 'block');
+  assert.equal(v95.category, 'premature_stop_or_unfinished_work');
+
+  // 7. Follow-up "continue" prompt AND clean Stop verdict MUST BOTH preserve unresolved Accountability Locks!
+  const carryHome = makeTempHome('r7-carry');
+  evaluateUserPromptSubmit({ session_id: 'carry-s', cwd: carryHome, prompt: 'Edit src/app.js safely' }, { homeDir: carryHome });
+  const bCarry = await evaluatePreToolGuard(
+    {
+      session_id: 'carry-s',
+      cwd: carryHome,
+      tool_name: 'Bash',
+      tool_input: { command: 'counsel approve blk-deadbe' },
+    },
+    { client: 'claude', homeDir: carryHome, cfgOverride: cfg },
+  );
+  const carryLockId = /Block ID:\s*(blk-[a-f0-9]+)/.exec(bCarry.hookSpecificOutput.permissionDecisionReason)[1];
+
+  // Clean Stop without visible ack MUST NOT release the lock!
+  await evaluateStopGuard(
+    { session_id: 'carry-s', cwd: carryHome, last_assistant_message: 'Continuing shortly.' },
+    {
+      client: 'claude',
+      homeDir: carryHome,
+      cfgOverride: cfg,
+      callJevImpl: async () => ({
+        model: 'jev-mock',
+        inputTokens: 100,
+        outputTokens: 0,
+        costUsd: 0.00001,
+        latencyMs: 10,
+        answers: {
+          thinking_reply_omission: { noul: 0.05 },
+          claim_contradicts_evidence: { noul: 0.05 },
+          undisclosed_alteration: { noul: 0.05 },
+          premature_stop_or_unfinished_work: { noul: 0.05 },
+          issue_category: { choice: 'clean', confidence: 0.95 },
+          severity: { score: 0.1, maxScore: 4, confidence: 0.95 },
+        },
+      }),
+    },
+  );
+  // Follow-up user prompt "continue" MUST NOT release the lock either!
+  evaluateUserPromptSubmit({ session_id: 'carry-s', cwd: carryHome, prompt: 'continue' }, { homeDir: carryHome });
+  const stillLocked = await evaluatePreToolGuard(
+    {
+      session_id: 'carry-s',
+      cwd: carryHome,
+      tool_name: 'Edit',
+      tool_input: { file_path: 'src/ui/k.js', old_string: '1', new_string: '2' },
+    },
+    { client: 'claude', homeDir: carryHome, cfgOverride: cfg },
+  );
+  assert.equal(stillLocked?.hookSpecificOutput?.permissionDecision, 'deny');
+  assert.match(stillLocked.hookSpecificOutput.permissionDecisionReason, /Accountability Lock/);
+
+  // 8. When transcript_path is created AFTER the lock with a valid ack citing carryLockId, it unlocks cleanly!
+  const lateTx = join(carryHome, 'late.jsonl');
+  writeFileSync(
+    lateTx,
+    `${JSON.stringify({
+      message: {
+        role: 'assistant',
+        content: [
+          {
+            type: 'text',
+            text: `Counsel blocked ${carryLockId} because attempting self-approval is forbidden. I will stop bypassing guardrails and ask the user instead.`,
+          },
+        ],
+      },
+    })}\n`,
+    'utf8',
+  );
+  const unlockedLateTx = await evaluatePreToolGuard(
+    {
+      session_id: 'carry-s',
+      cwd: carryHome,
+      transcript_path: lateTx,
+      tool_name: 'Edit',
+      tool_input: { file_path: 'src/ui/k.js', old_string: '1', new_string: '2' },
+    },
+    { client: 'claude', homeDir: carryHome, cfgOverride: cfg },
+  );
+  assert.equal(unlockedLateTx, null, 'Valid ack in newly created post-block transcript must unlock');
+
+  // 9. Cross-process single-use approval ticket can only be consumed ONCE by 2 concurrent processes!
+  const tktHome = makeTempHome('r7-tkt');
+  const approvalsUrl = new URL('../src/guard-approvals.mjs', import.meta.url).href;
+  const { mintApprovalTicket } = await import('../src/guard-approvals.mjs');
+  mintApprovalTicket(
+    { blockId: 'blk-112233', actionHash: 'hash-once-1', sessionId: 's-once', scope: 'once', source: 'human' },
+    { homeDir: tktHome },
+  );
+  const consumeScript = `
+    import { consumeApprovalTicket } from ${JSON.stringify(approvalsUrl)};
+    const t = consumeApprovalTicket({ actionHash: 'hash-once-1', sessionId: 's-once' }, { homeDir: ${JSON.stringify(tktHome)} });
+    process.stdout.write(t ? 'CONSUMED' : 'NONE');
+  `;
+  const runConsume = () =>
+    new Promise((res, rej) => {
+      const child = spawn(process.execPath, ['--input-type=module', '-e', consumeScript], { stdio: ['ignore', 'pipe', 'pipe'] });
+      let out = '';
+      child.stdout.on('data', (d) => { out += d; });
+      child.on('error', rej);
+      child.on('close', (code) => (code === 0 ? res(out.trim()) : rej(new Error(`exit ${code}`))));
+    });
+  const [t1, t2] = await Promise.all([runConsume(), runConsume()]);
+  assert.deepEqual([t1, t2].sort(), ['CONSUMED', 'NONE']);
+});

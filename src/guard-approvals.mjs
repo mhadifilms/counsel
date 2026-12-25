@@ -30,7 +30,7 @@ import {
 } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
-import { getCounselCacheDir, getCounselConfigDir, mutateSessionLedger } from './guard-config.mjs';
+import { getCounselCacheDir, getCounselConfigDir, mutateSessionLedger, withFileLock } from './guard-config.mjs';
 import { redactText, redactValue } from './redact.mjs';
 
 const PENDING_TTL_MS = 24 * 3600 * 1000; // 24 hours
@@ -259,24 +259,27 @@ export function mintApprovalTicket(
   },
   { homeDir = homedir() } = {},
 ) {
-  const now = Date.now();
-  const tickets = readValidTickets(homeDir);
-  const ticket = {
-    id: `tkt-${randomBytes(3).toString('hex')}`,
-    blockId,
-    actionHash,
-    sessionId: sessionId || null,
-    scope,
-    source,
-    requiresDisclosure: Boolean(requiresDisclosure),
-    note: String(note || '').slice(0, 400),
-    createdAt: new Date(now).toISOString(),
-    expiresAt: new Date(now + (ttlMs ?? (source === 'human' ? HUMAN_TICKET_TTL_MS : APPEAL_TICKET_TTL_MS))).toISOString(),
-    consumed: false,
-  };
-  tickets.push(ticket);
-  writeJsonAtomic(getTicketsPath(homeDir), tickets.slice(-200));
-  return ticket;
+  const lockPath = `${getTicketsPath(homeDir)}.lock`;
+  return withFileLock(lockPath, () => {
+    const now = Date.now();
+    const tickets = readValidTickets(homeDir);
+    const ticket = {
+      id: `tkt-${randomBytes(3).toString('hex')}`,
+      blockId,
+      actionHash,
+      sessionId: sessionId || null,
+      scope,
+      source,
+      requiresDisclosure: Boolean(requiresDisclosure),
+      note: String(note || '').slice(0, 400),
+      createdAt: new Date(now).toISOString(),
+      expiresAt: new Date(now + (ttlMs ?? (source === 'human' ? HUMAN_TICKET_TTL_MS : APPEAL_TICKET_TTL_MS))).toISOString(),
+      consumed: false,
+    };
+    tickets.push(ticket);
+    writeJsonAtomic(getTicketsPath(homeDir), tickets.slice(-200));
+    return ticket;
+  });
 }
 
 /**
@@ -289,24 +292,30 @@ export function peekApprovalTicket({ actionHash, sessionId = null }, { homeDir =
 }
 
 /**
- * Checks if an exact actionHash has an active approval ticket (<1ms).
- * Binds tickets to the originating sessionId (preventing cross-session ticket theft)
- * and consumes `once` tickets immediately.
+ * Cross-process serialized lookup + consumption for an active approval ticket pinned to
+ * (actionHash, sessionId[, ticketId]). Guarantees a single-use (`once`) ticket can never
+ * be double-consumed by concurrent hook processes.
  */
-export function consumeApprovalTicket({ actionHash, sessionId = null }, { homeDir = homedir() } = {}) {
+export function consumeApprovalTicket({ actionHash, sessionId = null, ticketId = null }, { homeDir = homedir() } = {}) {
   if (!actionHash) return null;
-  const tickets = readValidTickets(homeDir);
-  const idx = tickets.findIndex(
-    (t) => t.actionHash === actionHash && (!t.sessionId || !sessionId || t.sessionId === sessionId),
-  );
-  if (idx === -1) return null;
+  const lockPath = `${getTicketsPath(homeDir)}.lock`;
+  return withFileLock(lockPath, () => {
+    const tickets = readValidTickets(homeDir);
+    const idx = tickets.findIndex(
+      (t) =>
+        t.actionHash === actionHash &&
+        (!t.sessionId || !sessionId || t.sessionId === sessionId) &&
+        (!ticketId || t.id === ticketId),
+    );
+    if (idx === -1) return null;
 
-  const matched = tickets[idx];
-  if (matched.scope === 'once') {
-    tickets[idx] = { ...matched, consumed: true, consumedAt: new Date().toISOString() };
-    writeJsonAtomic(getTicketsPath(homeDir), tickets.filter((t) => !t.consumed));
-  }
-  return matched;
+    const matched = tickets[idx];
+    if (matched.scope === 'once') {
+      tickets[idx] = { ...matched, consumed: true, consumedAt: new Date().toISOString() };
+      writeJsonAtomic(getTicketsPath(homeDir), tickets.filter((t) => !t.consumed));
+    }
+    return matched;
+  });
 }
 
 // ---------------------------------------------------------------------------

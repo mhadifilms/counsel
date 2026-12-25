@@ -403,21 +403,36 @@ function releaseFileLock(lockPath, token) {
 }
 
 /**
+ * Runs `fn()` while holding a cross-process exclusive advisory lockfile (with
+ * serialized `.reclaim` stale-lock recovery and verified-token release).
+ * Never runs `fn()` without lock ownership.
+ */
+export function withFileLock(lockPath, fn, timeoutMs = 3000) {
+  const token = acquireFileLock(lockPath, timeoutMs);
+  try {
+    return fn();
+  } finally {
+    releaseFileLock(lockPath, token);
+  }
+}
+
+/**
  * Cross-process serialized read-modify-write on the per-session ledger so concurrent
  * hook processes completing during a Jev await never clobber toolEvents, locks, or
  * Stop nudge budgets. Never executes the mutator without verified lock ownership.
  */
 export function mutateSessionLedger(sessionId, mutator, { homeDir = homedir(), env = process.env, lockTimeoutMs = 3000 } = {}) {
   const lockPath = `${getSessionLedgerPath(sessionId, homeDir, env)}.lock`;
-  const token = acquireFileLock(lockPath, lockTimeoutMs);
-  try {
-    const latest = readSessionLedger(sessionId, { homeDir, env });
-    const next = mutator(latest) || latest;
-    writeSessionLedger(sessionId, next, { homeDir, env });
-    return next;
-  } finally {
-    releaseFileLock(lockPath, token);
-  }
+  return withFileLock(
+    lockPath,
+    () => {
+      const latest = readSessionLedger(sessionId, { homeDir, env });
+      const next = mutator(latest) || latest;
+      writeSessionLedger(sessionId, next, { homeDir, env });
+      return next;
+    },
+    lockTimeoutMs,
+  );
 }
 
 export function appendAuditRecord(record, { homeDir = homedir(), env = process.env } = {}) {
