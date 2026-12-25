@@ -162,21 +162,51 @@ function normalizeRequestedRepoSlug(raw) {
 }
 
 function getRepoRemotesWithSlugs(repoRoot) {
-  const out = git(repoRoot, ['remote', '-v'], { allowFail: true });
   const remotes = [];
   const seen = new Set();
+  const addUrl = (name, url) => {
+    const slug = extractRepoSlugFromRemoteUrl(url);
+    if (name && slug && !seen.has(`${name}\0${slug}`)) {
+      seen.add(`${name}\0${slug}`);
+      remotes.push({ name, slug });
+    }
+  };
+  // Read both raw configured `remote.<name>.url` (preserving GitHub slugs even when `url.*.insteadOf`
+  // rewrites fetch URLs) and `git remote -v` output.
+  const cfgOut = git(repoRoot, ['config', '--get-regexp', '^remote\\.[^.]+\\.url$'], { allowFail: true });
+  for (const line of cfgOut.split('\n')) {
+    const m = /^remote\.([^.\s]+)\.url\s+(.+)$/.exec(line.trim());
+    if (m) addUrl(m[1], m[2].trim());
+  }
+  const out = git(repoRoot, ['remote', '-v'], { allowFail: true });
   for (const line of out.split('\n')) {
     const parts = line.trim().split(/\s+/);
-    if (parts.length >= 2) {
-      const name = parts[0];
-      const slug = extractRepoSlugFromRemoteUrl(parts[1]);
-      if (name && slug && !seen.has(`${name}\0${slug}`)) {
-        seen.add(`${name}\0${slug}`);
-        remotes.push({ name, slug });
-      }
-    }
+    if (parts.length >= 2) addUrl(parts[0], parts[1]);
   }
   return remotes;
+}
+
+function queryLiveRemoteBranchSha(repoRoot, remoteName, branchName) {
+  if (!remoteName || !branchName) return { ok: false, sha: '' };
+  const targetRef = `refs/heads/${branchName}`;
+  const out = git(repoRoot, ['ls-remote', '--heads', remoteName, targetRef], {
+    allowFail: true,
+    timeoutMs: 4000,
+    env: {
+      ...process.env,
+      GIT_TERMINAL_PROMPT: '0',
+      GIT_ASKPASS: 'true',
+      GIT_SSH_COMMAND: process.env.GIT_SSH_COMMAND || 'ssh -o BatchMode=yes -o ConnectTimeout=3',
+    },
+  }).trim();
+  if (!out) return { ok: false, sha: '' };
+  for (const line of out.split('\n')) {
+    const parts = line.trim().split(/\s+/);
+    if (parts.length >= 2 && parts[1] === targetRef && /^[0-9a-f]{40}$/i.test(parts[0])) {
+      return { ok: true, sha: parts[0].toLowerCase() };
+    }
+  }
+  return { ok: false, sha: '' };
 }
 
 function hasSourceChangesSince(repoRoot, baseRef) {
@@ -219,12 +249,19 @@ export function evaluatePreToolUse(
         response,
         assembledStdin: stagedStdin,
         commitPendingStdin: () => {
-          if (stagedStdin) stagedStdin.commit();
+          return stagedStdin ? stagedStdin.commit() : { ok: true, conflict: false };
         },
       };
     }
     if (decision !== 'deny' && stagedStdin) {
-      stagedStdin.commit();
+      const cr = stagedStdin.commit();
+      if (cr?.conflict) {
+        return formatHookResponse(
+          client,
+          'deny',
+          `Counsel Pre-Push Gate blocked concurrent interactive \`write_stdin\` on session \`${stagedStdin.execKey}\`: another interactive input modified this session's buffered command or working directory while this call was in flight. Retry sequentially.`,
+        );
+      }
     }
     return response;
   };
@@ -403,10 +440,14 @@ export function evaluatePreToolUse(
 
     const headSha = git(repoRoot, ['rev-parse', '--verify', '--quiet', 'HEAD'], { allowFail: true }).trim();
     if (!headSha) {
-      if (hasExplicitGitDirOverride) {
+      if (
+        hasExplicitGitDirOverride ||
+        (gated.kind === 'pr_create' &&
+          (gated.isMcpPrTool || gated.requestedRepoSlug || gated.requestedHead || gated.requestedHeadRepo))
+      ) {
         return finish(
           'deny',
-          `Counsel Pre-Push Gate blocked \`${gated.action}\` for "${repoRoot}" because HEAD could not be verified under the explicit \`--git-dir\` override.`,
+          `Counsel Pre-Push Gate blocked \`${gated.action}\` for "${repoRoot}" because HEAD has no commits yet to verify Counsel review coverage. Commit and run \`counsel_diff(prePr=true)\` from a reviewed checkout first.`,
         );
       }
       continue;
@@ -470,7 +511,8 @@ export function evaluatePreToolUse(
       }
       // Verify the source remote branch commit matches reviewed local HEAD!
       // For GitHub MCP PR creation (which opens directly from remote commits without pushing),
-      // a verified matching remote tracking ref equal to `headSha` is MANDATORY.
+      // perform an authoritative live `git ls-remote` check so stale local `refs/remotes/*`
+      // can NEVER authorize a diverged remote branch!
       const sourceRemotes = gated.requestedHeadRepo
         ? localRemotes.filter((r) => r.slug === normalizeRequestedRepoSlug(gated.requestedHeadRepo))
         : headOwner
@@ -478,30 +520,45 @@ export function evaluatePreToolUse(
           : gated.requestedRepoSlug
             ? localRemotes.filter((r) => r.slug === normalizeRequestedRepoSlug(gated.requestedRepoSlug))
             : localRemotes;
-      let verifiedRemoteMatch = false;
+      let verifiedLiveRemoteMatch = false;
       for (const rem of sourceRemotes) {
-        const remRef = `refs/remotes/${rem.name}/${wantBranch}^{commit}`;
-        const remSha = git(repoRoot, ['rev-parse', '--verify', '--quiet', remRef], { allowFail: true }).trim();
-        if (remSha) {
-          if (remSha !== headSha) {
+        const live = queryLiveRemoteBranchSha(repoRoot, rem.name, wantBranch);
+        if (live.ok) {
+          if (live.sha !== headSha.toLowerCase()) {
             return finish(
               'deny',
-              `Counsel Pre-Push Gate blocked \`${gated.action}\` for head \`${gated.requestedHead}\`: remote \`${rem.name}/${wantBranch}\` (${remSha.slice(0, 8)}) diverges from reviewed local HEAD (${shortSha}). Push your reviewed commit before creating the PR.`,
+              `Counsel Pre-Push Gate blocked \`${gated.action}\` for head \`${gated.requestedHead}\`: live remote \`${rem.name}/${wantBranch}\` (${live.sha.slice(0, 8)}) diverges from reviewed local HEAD (${shortSha}). Fetch/rebase or push your reviewed commit before creating the PR.`,
             );
           }
-          verifiedRemoteMatch = true;
+          verifiedLiveRemoteMatch = true;
+          continue;
+        }
+        // Always still check local remote-tracking ref for known divergence
+        const remRef = `refs/remotes/${rem.name}/${wantBranch}^{commit}`;
+        const remSha = git(repoRoot, ['rev-parse', '--verify', '--quiet', remRef], { allowFail: true }).trim();
+        if (remSha && remSha.toLowerCase() !== headSha.toLowerCase()) {
+          return finish(
+            'deny',
+            `Counsel Pre-Push Gate blocked \`${gated.action}\` for head \`${gated.requestedHead}\`: remote \`${rem.name}/${wantBranch}\` (${remSha.slice(0, 8)}) diverges from reviewed local HEAD (${shortSha}). Push your reviewed commit before creating the PR.`,
+          );
         }
       }
-      if (gated.isMcpPrTool && !verifiedRemoteMatch) {
+      if (gated.isMcpPrTool && !verifiedLiveRemoteMatch) {
         return finish(
           'deny',
-          `Counsel Pre-Push Gate blocked \`${gated.action}\` for head \`${gated.requestedHead}\`: could not verify that the remote branch matches reviewed local HEAD (${shortSha}). Push your reviewed branch first so its remote tracking ref matches HEAD.`,
+          `Counsel Pre-Push Gate blocked \`${gated.action}\` for head \`${gated.requestedHead}\`: could not verify live remote branch \`${wantBranch}\` matches reviewed local HEAD (${shortSha}) via \`git ls-remote\`. Ensure the remote is reachable and your reviewed commit is pushed before creating the PR.`,
         );
       }
     }
 
-    // For `git push`, verify explicit refspecs / `--all` / `--mirror` / `:` only publish the reviewed HEAD commit!
+    // For `git push`, reject inline push-config overrides AND verify explicit refspecs / `--all` / `--mirror` / `:` only publish the reviewed HEAD commit!
     if (gated.kind === 'push') {
+      if (gated.hasPushConfigOverride) {
+        return finish(
+          'deny',
+          `Counsel Pre-Push Gate blocked \`${gated.action}\` in "${repoRoot}": inline Git push-config overrides (\`-c remote.*.push\`, \`-c push.*\`, \`--config-env\`, or \`GIT_CONFIG_PARAMETERS\`/\`GIT_CONFIG_COUNT\`) can redirect published refs and bypass refspec verification. Push explicitly without inline push-config overrides after running \`counsel_diff(prePr=true)\`.`,
+        );
+      }
       if (gated.pushesMultipleRefs) {
         // Use standard Git format `%(refname:short) %(objectname) %(upstream)` (compatible across all Git versions)
         // and resolve each upstream commit separately; fail CLOSED if enumeration returns empty!
@@ -555,12 +612,17 @@ export function evaluatePreToolUse(
           ? '@{u}'
           : defaultBase || '<base-branch>';
 
-    // Block chained `git commit && git push` so the new commit is actually reviewed first
+    // Block chained HEAD-mutating git commands (`git commit`/`switch`/`checkout`/`reset`/`merge`/`rebase` + push/PR)
+    // so the resulting HEAD is actually reviewed first!
     if (gated.chainedWithCommit) {
+      const mutLabel =
+        !gated.chainedHeadMutation || gated.chainedHeadMutation === 'commit'
+          ? 'commit'
+          : `git ${gated.chainedHeadMutation}`;
       return finish(
         'deny',
-        `Counsel Pre-Push Gate blocked chained commit + \`${gated.action}\` in "${repoRoot}".\n` +
-          `Commit first, then run:\n` +
+        `Counsel Pre-Push Gate blocked chained ${mutLabel} + \`${gated.action}\` in "${repoRoot}".\n` +
+          `Complete the HEAD change first, then run:\n` +
           `  counsel_diff(repo="${repoRoot}", prePr=true, base="${suggestedBase}", task="${branch}")\n` +
           `(or CLI: counsel diff --pre-pr --base ${suggestedBase} --verifier auto --task "${branch}" --repo "${repoRoot}")\n` +
           `Wait for action="proceed" before running \`${gated.action}\`. (Emergency bypass: COUNSEL_SKIP=1)`,
@@ -858,7 +920,15 @@ export async function evaluateHookEvent(
     guardDecision?.decision === 'deny' ||
     guardDecision?.hookSpecificOutput?.permissionDecision === 'deny';
   if (!guardDenied) {
-    commitPendingStdin();
+    const cr = commitPendingStdin();
+    if (cr?.conflict) {
+      const resolvedClient = client === 'antigravity' || Boolean(event?.toolCall) ? 'antigravity' : client || 'claude-codex';
+      return formatHookResponse(
+        resolvedClient,
+        'deny',
+        `Counsel Guardrail blocked concurrent interactive \`write_stdin\` on session \`${assembledStdin?.execKey || 'unknown'}\`: another interactive input modified this session's buffered command or working directory while this call was in flight. Retry sequentially.`,
+      );
+    }
   }
   return guardDecision;
 }

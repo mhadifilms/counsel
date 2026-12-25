@@ -262,6 +262,9 @@ export function readSessionLedger(sessionId, { homeDir = homedir(), env = proces
     if (!existing.shellDirByExecSession || typeof existing.shellDirByExecSession !== 'object') {
       existing.shellDirByExecSession = {};
     }
+    if (!existing.stdinVersionByExecSession || typeof existing.stdinVersionByExecSession !== 'object') {
+      existing.stdinVersionByExecSession = {};
+    }
     return existing;
   }
   return {
@@ -286,6 +289,7 @@ export function readSessionLedger(sessionId, { homeDir = homedir(), env = proces
     appealsByHash: {},
     pendingStdinByExecSession: {},
     shellDirByExecSession: {},
+    stdinVersionByExecSession: {},
   };
 }
 
@@ -342,6 +346,18 @@ export function writeSessionLedger(sessionId, ledger, { homeDir = homedir(), env
       },
     ]);
 
+  const allStdinVersions =
+    ledger.stdinVersionByExecSession && typeof ledger.stdinVersionByExecSession === 'object'
+      ? Object.entries(ledger.stdinVersionByExecSession).filter(
+          ([, v]) => Number.isInteger(v) && v >= 0,
+        )
+      : [];
+  const protectedVersionKeys = new Set([...activeExecIds, ...pendingExecIds, ...keptShellDirKeys]);
+  const keptStdinVersions = [
+    ...allStdinVersions.filter(([k]) => protectedVersionKeys.has(k)),
+    ...allStdinVersions.filter(([k]) => !protectedVersionKeys.has(k)).slice(-20),
+  ];
+
   const bounded = {
     ...ledger,
     userMessages: Array.isArray(ledger.userMessages) ? ledger.userMessages.slice(-20) : [],
@@ -351,6 +367,7 @@ export function writeSessionLedger(sessionId, ledger, { homeDir = homedir(), env
     blockedActions: boundedBlocked,
     pendingStdinByExecSession: Object.fromEntries(rawPendingStdin),
     shellDirByExecSession: Object.fromEntries(rawShellDirs),
+    stdinVersionByExecSession: Object.fromEntries(keptStdinVersions),
     updatedAt: new Date().toISOString(),
   };
   writeJsonAtomic(p, bounded);

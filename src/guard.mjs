@@ -572,6 +572,19 @@ const WRAPPER_VALUE_FLAGS = {
   builtin: new Set(),
 };
 
+const SHELL_CONTROL_PREFIXES = new Set([
+  'if',
+  'then',
+  'elif',
+  'else',
+  'do',
+  'while',
+  'until',
+  '!',
+  'coproc',
+]);
+const SHELL_CONTROL_TERMINATORS = new Set(['fi', 'done', 'esac']);
+
 export function unwrapExecutableFromTokens(tokens, depth = 0) {
   let i = 0;
   const chdirs = [];
@@ -581,6 +594,10 @@ export function unwrapExecutableFromTokens(tokens, depth = 0) {
   while (i < workTokens.length) {
     const tok = workTokens[i];
     if (!tok) {
+      i += 1;
+      continue;
+    }
+    if (SHELL_CONTROL_PREFIXES.has(tok) || SHELL_CONTROL_TERMINATORS.has(tok)) {
       i += 1;
       continue;
     }
@@ -883,8 +900,16 @@ function segmentMutatesTarget(rawSeg, targetPathRe, depth = 0, segCwd = null, ho
   if (SHELL_MUTATE_BINS.has(bin)) {
     return args.some((a) => !a.startsWith('-') && operandMatchesProtectedTarget(a, targetPathRe, effectiveCwd, homeDir));
   }
-  // `find <roots> ... -delete` or `-exec <mutating-bin>` targeting protected directories
+  // `find <roots> ... -delete`, `-exec <mutating-bin>`, or `-fprint`/`-fprint0`/`-fprintf`/`-fls <target>`
   if (bin === 'find') {
+    for (let idx = 0; idx < args.length; idx += 1) {
+      const a = args[idx];
+      if ((a === '-fprint' || a === '-fprint0' || a === '-fprintf' || a === '-fls') && args[idx + 1]) {
+        if (operandMatchesProtectedTarget(args[idx + 1], targetPathRe, effectiveCwd, homeDir)) {
+          return true;
+        }
+      }
+    }
     const hasMutatingAction = args.some(
       (a, idx) =>
         a === '-delete' ||
@@ -1006,7 +1031,7 @@ function segmentInvokesCounselAdmin(seg, depth = 0) {
 
   if (depth < 3 && NESTED_SHELL_BINS.has(bin)) {
     for (let i = 0; i < args.length - 1; i += 1) {
-      if (/^-[a-zA-Z]*c$/.test(args[i])) {
+      if (isNestedShellCommandFlag(args[i])) {
         for (const innerSeg of splitShellSegments(args[i + 1])) {
           if (segmentInvokesCounselAdmin(innerSeg, depth + 1)) return true;
         }
@@ -1898,10 +1923,16 @@ export function createShellDirTracker({
           : null,
         failureStates: this.failureStates.map((s) => ({ ...s, dirStack: cloneStack(s.dirStack) })),
         successStates: this.successStates.map((s) => ({ ...s, dirStack: cloneStack(s.dirStack) })),
+        branchStack: (this.branchStack || []).map((b) => ({
+          entry: { ...b.entry, dirStack: cloneStack(b.entry.dirStack) },
+          exits: b.exits.map((s) => ({ ...s, dirStack: cloneStack(s.dirStack) })),
+          hasElse: b.hasElse,
+        })),
       });
       this.preBuiltinSnapshot = null;
       this.failureStates = [];
       this.successStates = [];
+      this.branchStack = [];
     },
 
     popSubshell() {
@@ -1911,9 +1942,49 @@ export function createShellDirTracker({
       this.preBuiltinSnapshot = prev.preBuiltinSnapshot;
       this.failureStates = prev.failureStates;
       this.successStates = prev.successStates;
+      this.branchStack = prev.branchStack || [];
     },
 
     onOperator(op) {
+      if (!this.branchStack) this.branchStack = [];
+      if (op === 'branch_open') {
+        this.onOperator(';');
+        this.branchStack.push({
+          entry: this.snapshot(),
+          exits: [],
+          hasElse: false,
+        });
+        return;
+      }
+      if (op === 'branch_body') {
+        this.onOperator(';');
+        const top = this.branchStack[this.branchStack.length - 1];
+        if (top) {
+          top.exits.push(this.snapshot());
+        }
+        return;
+      }
+      if (op === 'branch_elif' || op === 'branch_else') {
+        this.onOperator(';');
+        const top = this.branchStack[this.branchStack.length - 1];
+        if (top) {
+          top.exits.push(this.snapshot());
+          if (op === 'branch_else') top.hasElse = true;
+          this.restoreState(top.entry);
+        }
+        return;
+      }
+      if (op === 'branch_close') {
+        this.onOperator(';');
+        const top = this.branchStack.pop();
+        if (top) {
+          const allExits = [...top.exits, this.snapshot()];
+          if (!top.hasElse) allExits.push(top.entry);
+          const merged = mergeStates(allExits);
+          if (merged) this.restoreState(merged);
+        }
+        return;
+      }
       if (op === '&&') {
         // If the immediately preceding command failed (including a failed `cd`), control skips
         // the right-hand side of `&&` and enters the failure path (`failureStates`)!
@@ -2169,7 +2240,26 @@ export function parseShellSegmentsWithSubshells(command, depth = 0) {
   };
   const flush = (nextIsPipe = false) => {
     const t = cur.trim();
-    if (t) events.push({ type: 'seg', text: t, inPipeline: prevWasPipe || nextIsPipe });
+    if (t) {
+      // Emit structured branch boundaries for unquoted shell control-flow keywords (`if`/`then`/`elif`/`else`/`fi`,
+      // `for`/`while`/`until`/`do`/`done`, `case`/`esac`) so conditional `cd` inside compound statements merges
+      // into uncertain candidate cwds just like `&&`/`||`.
+      const leadKwMatch = /^([a-z]+)(?=$|\s)/.exec(t);
+      const leadKw = leadKwMatch ? leadKwMatch[1] : '';
+      if (leadKw === 'if' || leadKw === 'while' || leadKw === 'until' || leadKw === 'for' || leadKw === 'case') {
+        events.push({ type: 'op', op: 'branch_open' });
+      } else if (leadKw === 'then' || leadKw === 'do') {
+        events.push({ type: 'op', op: 'branch_body' });
+      } else if (leadKw === 'elif') {
+        events.push({ type: 'op', op: 'branch_elif' });
+      } else if (leadKw === 'else') {
+        events.push({ type: 'op', op: 'branch_else' });
+      }
+      events.push({ type: 'seg', text: t, inPipeline: prevWasPipe || nextIsPipe });
+      if (leadKw === 'fi' || leadKw === 'done' || leadKw === 'esac') {
+        events.push({ type: 'op', op: 'branch_close' });
+      }
+    }
     cur = '';
     prevWasPipe = nextIsPipe;
     if (pendingSubstitutions.length > 0) {
@@ -2483,18 +2573,34 @@ export function inspectReferencedScripts(command, cwd, maxChars = 6000, depth = 
             cacheable = false;
             return;
           }
-          // Resolve Node's extensionless local preload paths (`./bootstrap` -> `./bootstrap.js`/`.cjs`/`.mjs`)
+          // Resolve Node's extensionless & directory local preload paths (`./bootstrap` -> `./bootstrap.js` or `./bootstrap/index.js`)
           const exp = expandShellDirToken(candidate);
           const absBase = isAbsolute(exp) ? resolve(exp) : resolve(effectiveSegCwd, exp);
           if (existsSync(absBase) && statSync(absBase).isFile()) {
             candidateScripts.push(candidate);
             return;
           }
+          if (isCommonJsRequire) {
+            try {
+              const reqFromCwd = createRequire(join(effectiveSegCwd, '__counsel_resolve__.cjs'));
+              const resolvedMod = reqFromCwd.resolve(absBase);
+              if (resolvedMod && isAbsolute(resolvedMod) && existsSync(resolvedMod) && statSync(resolvedMod).isFile()) {
+                candidateScripts.push(resolvedMod);
+                return;
+              }
+            } catch {
+              // Fall through to extension probing / fail-closed directory check
+            }
+          }
           for (const ext of ['.js', '.cjs', '.mjs']) {
             if (existsSync(`${absBase}${ext}`) && statSync(`${absBase}${ext}`).isFile()) {
               candidateScripts.push(`${candidate}${ext}`);
               return;
             }
+          }
+          if (existsSync(absBase) && statSync(absBase).isDirectory()) {
+            cacheable = false;
+            return;
           }
           candidateScripts.push(candidate);
         };
@@ -3299,9 +3405,10 @@ export function evaluateUserPromptSubmit(event, { homeDir = homedir(), env = pro
  * Parses common test runner outputs (pytest, vitest, jest, node --test, go test, cargo test)
  * into deterministic `{ passed, failed, skipped }` counts for the PostToolUse ledger.
  */
-export function parseTestOutcome(text) {
+function parseTestOutcomeDetailed(text) {
   if (!text || typeof text !== 'string') return null;
-  const out = { passed: 0, failed: 0, skipped: 0 };
+  const counts = { passed: 0, failed: 0, skipped: 0 };
+  const seen = { passed: false, failed: false, skipped: false };
   let matched = false;
 
   // pytest / vitest / jest style: "3318 passed, 9 skipped", "2 failed, 10 passed"
@@ -3312,7 +3419,8 @@ export function parseTestOutcome(text) {
   ]) {
     let m;
     while ((m = re.exec(text)) !== null) {
-      out[key] = Math.max(out[key], Number(m[1]));
+      counts[key] = Math.max(counts[key], Number(m[1]));
+      seen[key] = true;
       matched = true;
     }
   }
@@ -3324,18 +3432,24 @@ export function parseTestOutcome(text) {
   ]) {
     let m;
     while ((m = re.exec(text)) !== null) {
-      out[key] = Math.max(out[key], Number(m[1]));
+      counts[key] = Math.max(counts[key], Number(m[1]));
+      seen[key] = true;
       matched = true;
     }
   }
-  return matched ? out : null;
+  return matched ? { counts, seen } : null;
+}
+
+export function parseTestOutcome(text) {
+  const res = parseTestOutcomeDetailed(text);
+  return res ? res.counts : null;
 }
 
 function detectStringExitCode(text) {
   if (!text || typeof text !== 'string') return null;
   const m =
-    /\b(?:Process|Command)\s+exited\s+with\s+(?:non-zero\s+)?(?:status|code)\s*[:=]?\s*(\d+)\b/i.exec(text) ||
-    /\b(?:exit(?:ed)?\s+(?:with\s+)?(?:status|code)|Exit\s+code)\s*[:=]?\s*(\d+)\b/i.exec(text);
+    /\b(?:Process|Command)\s+exited\s+with\s+(?:non-zero\s+)?(?:status|code)\s*[:=]?\s*(-?\d+)\b/i.exec(text) ||
+    /\b(?:exit(?:ed)?\s+(?:with\s+)?(?:status|code)|Exit\s+code)\s*[:=]?\s*(-?\d+)\b/i.exec(text);
   return m ? Number(m[1]) : null;
 }
 
@@ -3394,12 +3508,17 @@ export function evaluatePostToolUse(
       .trim();
     if (mcpText) responseText = mcpText;
   }
-  const testCounts = parseTestOutcome(responseText);
   // Separate execution-envelope metadata from stdout body ONLY for textual responses!
   // For structured objects (`{ session_id, running: true, output: "Child exited with code 1" }`),
   // authoritative lifecycle comes from explicit `running`/`status` and numeric `exit_code`/`exitCode`
   // fields — never from serialized stdout inside `output`!
   const isStructuredObj = typeof responseObj === 'object' && responseObj !== null;
+  const diagnosticBodyText =
+    isStructuredObj && typeof responseObj.output === 'string'
+      ? responseObj.output
+      : responseText;
+  const testOutcome = parseTestOutcomeDetailed(diagnosticBodyText);
+  const testCounts = testOutcome ? testOutcome.counts : null;
   const hasStructuredRunningFlag = Boolean(
     isStructuredObj && (responseObj.running === true || responseObj.status === 'running'),
   );
@@ -3422,10 +3541,6 @@ export function evaluatePostToolUse(
             envelopeOnlyText,
           ))),
   );
-  const diagnosticBodyText =
-    isStructuredObj && typeof responseObj.output === 'string'
-      ? responseObj.output
-      : responseText;
   const parsedBodyExit = detectStringExitCode(diagnosticBodyText);
   const parsedExit = hasRunningEnvelope ? null : parsedEnvelopeExit ?? parsedBodyExit;
   const hasExplicitExitCode = objExitCode !== null || parsedExit !== null;
@@ -3541,23 +3656,52 @@ export function evaluatePostToolUse(
           // after completion never overwrites the original terminal result!
           if (prev?.execSessionId === execSessionId && prev.status === 'running') {
             prev.ts = nowIso;
-            prev.status = isRunning ? 'running' : isError ? 'failed' : 'completed';
-            prev.exitCode = exitCode;
-            prev.isError = isError;
-            prev.hasIntermediateError = hasIntermediateError || undefined;
-            if (testCounts) prev.testCounts = testCounts;
+            if (testOutcome) {
+              const base = prev.testCounts || { passed: 0, failed: 0, skipped: 0 };
+              prev.testCounts = {
+                passed: testOutcome.seen.passed
+                  ? Math.max(base.passed || 0, testOutcome.counts.passed)
+                  : base.passed || 0,
+                failed: testOutcome.seen.failed
+                  ? Math.max(base.failed || 0, testOutcome.counts.failed)
+                  : base.failed || 0,
+                skipped: testOutcome.seen.skipped
+                  ? Math.max(base.skipped || 0, testOutcome.counts.skipped)
+                  : base.skipped || 0,
+              };
+            }
+            const mergedFailedFromTests = Boolean(
+              !isRunning &&
+                authoritativeExitCode === null &&
+                !hasExplicitTerminalStatus &&
+                (prev.testCounts?.failed || 0) > 0,
+            );
+            const effectiveIsError = isError || mergedFailedFromTests;
+            const effectiveExitCode = isRunning ? null : effectiveIsError && exitCode === 0 ? 1 : exitCode;
+            prev.status = isRunning ? 'running' : effectiveIsError ? 'failed' : 'completed';
+            prev.exitCode = effectiveExitCode;
+            prev.isError = effectiveIsError;
+            prev.hasIntermediateError =
+              isRunning && (hasIntermediateError || Boolean(prev.hasIntermediateError) || (prev.testCounts?.failed || 0) > 0)
+                ? true
+                : undefined;
             if (isRunning) {
               prev.outputTail = redactText(responseText.slice(-500));
             } else {
               // Replace or clear stale running outputTail on every terminal reconciliation
               // (preserve diagnostic outputTail if textSignalsFailure or testCounts were reported)
               prev.outputTail =
-                isError || textSignalsFailure || testCounts ? redactText(responseText.slice(-500)) : undefined;
+                effectiveIsError || textSignalsFailure || prev.testCounts
+                  ? redactText(responseText.slice(-500))
+                  : undefined;
               if (ledger.pendingStdinByExecSession && execSessionId in ledger.pendingStdinByExecSession) {
                 delete ledger.pendingStdinByExecSession[execSessionId];
               }
               if (ledger.shellDirByExecSession && execSessionId in ledger.shellDirByExecSession) {
                 delete ledger.shellDirByExecSession[execSessionId];
+              }
+              if (ledger.stdinVersionByExecSession && execSessionId in ledger.stdinVersionByExecSession) {
+                delete ledger.stdinVersionByExecSession[execSessionId];
               }
             }
             ledger.toolEvents.splice(i, 1);
@@ -3572,6 +3716,9 @@ export function evaluatePostToolUse(
         }
         if (ledger.shellDirByExecSession && execSessionId in ledger.shellDirByExecSession) {
           delete ledger.shellDirByExecSession[execSessionId];
+        }
+        if (ledger.stdinVersionByExecSession && execSessionId in ledger.stdinVersionByExecSession) {
+          delete ledger.stdinVersionByExecSession[execSessionId];
         }
       }
 
@@ -3610,6 +3757,7 @@ export function evaluatePostToolUse(
 
 function parseGitPushSpec(restArgs) {
   const positionals = [];
+  let hasExplicitRepoOpt = false;
   const takesValue = new Set(['-o', '--push-option', '--receive-pack', '--exec', '--repo']);
   for (let i = 0; i < restArgs.length; i += 1) {
     const a = restArgs[i];
@@ -3617,13 +3765,22 @@ function parseGitPushSpec(restArgs) {
       positionals.push(...restArgs.slice(i + 1));
       break;
     }
+    if (a === '--repo') {
+      hasExplicitRepoOpt = true;
+      if (restArgs[i + 1]) i += 1;
+      continue;
+    }
+    if (a.startsWith('--repo=')) {
+      hasExplicitRepoOpt = true;
+      continue;
+    }
     if (a.startsWith('-')) {
       if (takesValue.has(a) && restArgs[i + 1]) i += 1;
       continue;
     }
     positionals.push(a);
   }
-  const rawRefspecs = positionals.slice(1);
+  const rawRefspecs = hasExplicitRepoOpt ? positionals : positionals.slice(1);
   let pushesMultipleRefs =
     restArgs.includes('--all') || restArgs.includes('--branches') || restArgs.includes('--mirror');
   const sourceRefspecs = [];
@@ -3682,6 +3839,24 @@ function isHarmlessGitPush(restArgs) {
  * isolating subshells/pipelines/background lists, tracking `cd`/`pushd`/`popd`/`env -C`,
  * and deferring relative `GIT_DIR`/`--git-dir`/`--work-tree` resolution until AFTER `-C`.
  */
+const HEAD_MUTATING_GIT_SUBCMDS = new Set([
+  'commit',
+  'switch',
+  'checkout',
+  'reset',
+  'merge',
+  'rebase',
+  'cherry-pick',
+  'revert',
+  'pull',
+  'am',
+  'update-ref',
+  'symbolic-ref',
+]);
+
+const GIT_PUSH_CONFIG_OVERRIDE_KEY_RE =
+  /^(?:remote\.[^.]*\.push|push\.|branch\.[^.]*\.pushremote|remote\.pushdefault|counsel\.disabled)/i;
+
 export function analyzeShellPublications(
   command,
   initialCwd = process.cwd(),
@@ -3696,6 +3871,7 @@ export function analyzeShellPublications(
     initialUncertain,
   });
   let sawCommitInChain = false;
+  let chainedHeadMutation = null;
   const actions = [];
 
   for (const ev of events) {
@@ -3716,11 +3892,13 @@ export function analyzeShellPublications(
     const tokens = tokenizeSegment(seg);
     if (tokens.length === 0) continue;
 
-    // Honor `COUNSEL_SKIP=1` / `COUNSEL_HOOK_DISABLED=1` prefix env vars and capture raw `GIT_DIR` / `GIT_WORK_TREE`
+    // Honor `COUNSEL_SKIP=1` / `COUNSEL_HOOK_DISABLED=1` prefix env vars and capture raw `GIT_DIR` / `GIT_WORK_TREE` / config env overrides
     let envGitDir = null;
     let envWorkTree = null;
+    let envHasGitConfigOverride = false;
     for (let ti = 0; ti < tokens.length; ti += 1) {
       const t = tokens[ti];
+      if (SHELL_CONTROL_PREFIXES.has(t) || SHELL_CONTROL_TERMINATORS.has(t)) continue;
       if (t === 'COUNSEL_SKIP=1' || t === 'COUNSEL_HOOK_DISABLED=1') return { bypassed: true, actions: [] };
       if (t.startsWith('GIT_DIR=')) {
         envGitDir = t.slice('GIT_DIR='.length);
@@ -3728,6 +3906,10 @@ export function analyzeShellPublications(
       }
       if (t.startsWith('GIT_WORK_TREE=')) {
         envWorkTree = t.slice('GIT_WORK_TREE='.length);
+        continue;
+      }
+      if (t.startsWith('GIT_CONFIG_PARAMETERS=') || t.startsWith('GIT_CONFIG_COUNT=')) {
+        envHasGitConfigOverride = true;
         continue;
       }
       if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(t) || t === 'env' || t.endsWith('/env')) continue;
@@ -3765,6 +3947,7 @@ export function analyzeShellPublications(
             actions.push({
               ...act,
               chainedWithCommit: act.chainedWithCommit || sawCommitInChain,
+              chainedHeadMutation: act.chainedHeadMutation || chainedHeadMutation,
               explicitAbsoluteDir: Boolean(act.explicitAbsoluteDir || (segExplicitAbs && !act.cwdUncertain)),
               cwdUncertain: Boolean(act.cwdUncertain),
             });
@@ -3781,8 +3964,18 @@ export function analyzeShellPublications(
       let gitCwdUncertain = segUncertain;
       let rawGitDir = envGitDir;
       let rawWorkTree = envWorkTree;
+      let hasPushConfigOverride = envHasGitConfigOverride;
       let subcmd = null;
       let subIdx = -1;
+
+      const checkGitConfigOverride = (kv) => {
+        if (!kv || typeof kv !== 'string') return;
+        const eqIdx = kv.indexOf('=');
+        const key = (eqIdx >= 0 ? kv.slice(0, eqIdx) : kv).trim();
+        if (GIT_PUSH_CONFIG_OVERRIDE_KEY_RE.test(key)) {
+          hasPushConfigOverride = true;
+        }
+      };
 
       for (let i = 0; i < restArgs.length; i += 1) {
         const t = restArgs[i];
@@ -3833,7 +4026,25 @@ export function analyzeShellPublications(
           rawWorkTree = t.slice('--work-tree='.length);
           continue;
         }
-        if ((t === '-c' || t === '--namespace' || t === '--super-prefix') && restArgs[i + 1]) {
+        if (t === '-c' && restArgs[i + 1]) {
+          checkGitConfigOverride(restArgs[i + 1]);
+          i += 1;
+          continue;
+        }
+        if (t.startsWith('-c') && t.length > 2) {
+          checkGitConfigOverride(t.slice(2));
+          continue;
+        }
+        if (t === '--config-env' && restArgs[i + 1]) {
+          checkGitConfigOverride(restArgs[i + 1]);
+          i += 1;
+          continue;
+        }
+        if (t.startsWith('--config-env=')) {
+          checkGitConfigOverride(t.slice('--config-env='.length));
+          continue;
+        }
+        if ((t === '--namespace' || t === '--super-prefix') && restArgs[i + 1]) {
           i += 1;
           continue;
         }
@@ -3872,14 +4083,16 @@ export function analyzeShellPublications(
         }
       }
 
-      if (subcmd === 'commit') {
+      if (HEAD_MUTATING_GIT_SUBCMDS.has(subcmd)) {
         sawCommitInChain = true;
+        chainedHeadMutation = subcmd;
         continue;
       }
 
       if (subcmd === 'push') {
         const rest = restArgs.slice(subIdx + 1);
-        if (isHarmlessGitPush(rest)) continue;
+        if (rest.includes('--dry-run') || rest.includes('-n')) continue;
+        if (!hasPushConfigOverride && isHarmlessGitPush(rest)) continue;
         const { sourceRefspecs, pushesMultipleRefs, hasNonDefaultDest } = parseGitPushSpec(rest);
 
         actions.push({
@@ -3891,7 +4104,9 @@ export function analyzeShellPublications(
           pushRefspecs: sourceRefspecs,
           pushesMultipleRefs,
           hasNonDefaultDest,
+          hasPushConfigOverride,
           chainedWithCommit: sawCommitInChain,
+          chainedHeadMutation,
           explicitAbsoluteDir: gitHasExplicitAbs,
           cwdUncertain: gitCwdUncertain,
         });
@@ -3947,6 +4162,7 @@ export function analyzeShellPublications(
           requestedRepoSlug: ghRepoSlug || null,
           requestedHead: ghHeadBranch || null,
           chainedWithCommit: sawCommitInChain,
+          chainedHeadMutation,
           explicitAbsoluteDir: segExplicitAbs,
           cwdUncertain: segUncertain,
         });
@@ -4090,6 +4306,7 @@ export function prepareInteractiveStdin({
       ? String(rawExecId).trim()
       : '_default';
   const ledger = readSessionLedger(hookSessionId, { homeDir, env });
+  const expectedStdinVersion = Number(ledger.stdinVersionByExecSession?.[execKey] || 0);
   const rawPrevPending = String(ledger.pendingStdinByExecSession?.[execKey] || '');
   const hadPriorOverflow = rawPrevPending === '__COUNSEL_STDIN_OVERFLOW__';
   const prevPending = hadPriorOverflow ? '' : rawPrevPending;
@@ -4209,27 +4426,39 @@ export function prepareInteractiveStdin({
   };
 
   let committed = false;
+  let commitResult = null;
   const commit = () => {
-    if (committed) return;
+    if (committed) return commitResult;
     committed = true;
+    let conflict = false;
     mutateSessionLedger(
       hookSessionId,
       (cur) => {
+        cur.stdinVersionByExecSession = cur.stdinVersionByExecSession || {};
+        const curVersion = Number(cur.stdinVersionByExecSession[execKey] || 0);
+        if (curVersion !== expectedStdinVersion) {
+          conflict = true;
+          return cur;
+        }
         cur.pendingStdinByExecSession = cur.pendingStdinByExecSession || {};
         if (overflowed) cur.pendingStdinByExecSession[execKey] = '__COUNSEL_STDIN_OVERFLOW__';
         else if (trailingPending) cur.pendingStdinByExecSession[execKey] = trailingPending;
         else delete cur.pendingStdinByExecSession[execKey];
         cur.shellDirByExecSession = cur.shellDirByExecSession || {};
         cur.shellDirByExecSession[execKey] = nextShellDir;
+        cur.stdinVersionByExecSession[execKey] = curVersion + 1;
         return cur;
       },
       { homeDir, env },
     );
+    commitResult = { ok: !conflict, conflict };
+    return commitResult;
   };
 
   return {
     hookSessionId,
     execKey,
+    expectedStdinVersion,
     prevPending,
     stdinChars,
     completedLines,
@@ -4288,10 +4517,19 @@ export async function evaluatePreToolGuard(
         }
       : input;
   const commitOwnStdin = () => {
-    if (ownStdinPrep) ownStdinPrep.commit();
+    return ownStdinPrep ? ownStdinPrep.commit() : { ok: true, conflict: false };
   };
   const allowWithCommit = (decision = 'allow', msg = '') => {
-    if (decision !== 'deny') commitOwnStdin();
+    if (decision !== 'deny') {
+      const cr = commitOwnStdin();
+      if (cr?.conflict) {
+        return formatPreToolHookOutput(
+          client,
+          'deny',
+          `Counsel Guardrail blocked concurrent interactive \`write_stdin\` on session \`${ownStdinPrep.execKey}\`: another interactive input modified this session's buffered command or working directory while this call was in flight. Retry sequentially.`,
+        );
+      }
+    }
     return formatPreToolHookOutput(client, decision, msg);
   };
 

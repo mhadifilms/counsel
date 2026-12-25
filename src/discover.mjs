@@ -81,12 +81,18 @@ function hasRg() {
   return hasRgCache;
 }
 
-export function git(repoRoot, args, { allowFail = false, maxBuffer = 32 * 1024 * 1024 } = {}) {
+export function git(
+  repoRoot,
+  args,
+  { allowFail = false, maxBuffer = 32 * 1024 * 1024, timeoutMs = undefined, env = undefined } = {},
+) {
   try {
     return execFileSync('git', args, {
       cwd: repoRoot,
       encoding: 'utf8',
       maxBuffer,
+      ...(Number.isFinite(timeoutMs) && timeoutMs > 0 ? { timeout: timeoutMs } : {}),
+      ...(env ? { env } : {}),
       stdio: ['ignore', 'pipe', 'pipe'],
     });
   } catch (err) {

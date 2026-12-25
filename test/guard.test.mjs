@@ -5208,8 +5208,10 @@ test('v2.2 Round-21 regressions: mixed cd && false || git push uncertainty, env 
   );
   assert.equal(mcpWrongHeadDeny?.hookSpecificOutput?.permissionDecision, 'deny');
   assert.match(mcpWrongHeadDeny.hookSpecificOutput.permissionDecisionReason, /does not match the requested PR head/);
-  const shaA = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: stampedA, encoding: 'utf8' }).trim();
-  execFileSync('git', ['update-ref', 'refs/remotes/origin/feat', shaA], { cwd: stampedA });
+  const bareA = join(pHome, 'bare-repo-a.git');
+  execFileSync('git', ['init', '--bare', bareA]);
+  execFileSync('git', ['config', `url.${bareA}.insteadOf`, 'https://github.com/mhadifilms/repo-a.git'], { cwd: stampedA });
+  execFileSync('git', ['push', '-u', 'origin', 'feat'], { cwd: stampedA });
   const mcpMatchedAllow = evaluatePreToolUse(
     {
       session_id: 'mcp-s',
@@ -5627,4 +5629,232 @@ test('v2.2 Round-23 regressions: git push --all & matching colon refspec multi-r
   assert.equal(negLedger.toolEvents[0].status, 'failed');
   assert.equal(negLedger.toolEvents[0].isError, true);
   assert.equal(negLedger.toolEvents[0].exitCode, -9);
+});
+
+test('v2.2 Round-24 regressions: chained HEAD-mutating git switch/checkout/reset before push, git push --repo=origin refspec parsing, git -c push-config overrides, shell control-flow keywords (if/then/fi/for/do/done), unborn repo remote PR fail-closed, live ls-remote verification against stale refs/remotes, find -fprint/-fprintf state tamper, Node directory preload (./bootstrap/index.js), concurrent write_stdin version-conflict denial, negative textual exit code -9, and split write_stdin test-summary merge', async () => {
+  const cfg = structuredClone(DEFAULT_GUARD_CONFIG);
+  cfg.mode = 'enforce';
+
+  const makeRepo = (root, name, stamp, remoteSlug = null) => {
+    const dir = join(root, name);
+    mkdirSync(dir, { recursive: true });
+    execFileSync('git', ['init', '-b', 'feat'], { cwd: dir });
+    execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: dir });
+    execFileSync('git', ['config', 'user.name', 'Test'], { cwd: dir });
+    if (remoteSlug) {
+      execFileSync('git', ['remote', 'add', 'origin', `https://github.com/${remoteSlug}.git`], { cwd: dir });
+    }
+    writeFileSync(join(dir, 'f.txt'), name, 'utf8');
+    execFileSync('git', ['add', 'f.txt'], { cwd: dir });
+    execFileSync('git', ['commit', '-m', 'init'], { cwd: dir });
+    if (stamp) {
+      const sha = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: dir, encoding: 'utf8' }).trim();
+      mkdirSync(join(dir, '.git', 'counsel'), { recursive: true });
+      writeFileSync(
+        join(dir, '.git', 'counsel', 'approved-head.json'),
+        JSON.stringify({ version: 1, headSha: sha, action: 'proceed', prePr: true, verified: true, reviewedBaseIsBranch: true }),
+        'utf8',
+      );
+    }
+    return dir;
+  };
+
+  const pHome = makeTempHome('r24-push');
+  const bareOrigin = join(pHome, 'origin.git');
+  execFileSync('git', ['init', '--bare', bareOrigin]);
+  const repoA = makeRepo(pHome, 'repo-a', true, 'mhadifilms/repo-a');
+  execFileSync('git', ['config', `url.${bareOrigin}.insteadOf`, 'https://github.com/mhadifilms/repo-a.git'], { cwd: repoA });
+  execFileSync('git', ['push', '-u', 'origin', 'feat'], { cwd: repoA });
+  execFileSync('git', ['checkout', '-b', 'unreviewed-other'], { cwd: repoA });
+  writeFileSync(join(repoA, 'u.txt'), 'unreviewed\n', 'utf8');
+  execFileSync('git', ['add', 'u.txt'], { cwd: repoA });
+  execFileSync('git', ['commit', '-m', 'unreviewed'], { cwd: repoA });
+  execFileSync('git', ['checkout', 'feat'], { cwd: repoA });
+  const unstampedB = makeRepo(pHome, 'repo-b', false, 'mhadifilms/repo-b');
+
+  // 1. Chained `git switch unreviewed-other && git push origin HEAD` from approved `feat` MUST be DENIED!
+  const switchPushDeny = evaluatePreToolUse(
+    { session_id: 'r24-1', cwd: repoA, tool_name: 'Bash', tool_input: { command: 'git switch unreviewed-other && git push origin HEAD' } },
+    { client: 'claude', homeDir: pHome, env: {} },
+  );
+  assert.equal(switchPushDeny?.hookSpecificOutput?.permissionDecision, 'deny');
+  assert.match(switchPushDeny.hookSpecificOutput.permissionDecisionReason, /chained git switch/);
+
+  // 2. `git push --repo=origin unreviewed-other` MUST NOT treat `unreviewed-other` as the repository positional!
+  const repoOptPushDeny = evaluatePreToolUse(
+    { session_id: 'r24-2', cwd: repoA, tool_name: 'Bash', tool_input: { command: 'git push --repo=origin unreviewed-other' } },
+    { client: 'claude', homeDir: pHome, env: {} },
+  );
+  assert.equal(repoOptPushDeny?.hookSpecificOutput?.permissionDecision, 'deny');
+  assert.match(repoOptPushDeny.hookSpecificOutput.permissionDecisionReason, /unreviewed-other/);
+
+  // 3. `git -c remote.origin.push=... push origin` MUST be DENIED even when checked-out HEAD === upstream!
+  const cfgOverridePushDeny = evaluatePreToolUse(
+    {
+      session_id: 'r24-3',
+      cwd: repoA,
+      tool_name: 'Bash',
+      tool_input: { command: 'git -c remote.origin.push=refs/heads/unreviewed-other:refs/heads/unreviewed-other push origin' },
+    },
+    { client: 'claude', homeDir: pHome, env: {} },
+  );
+  assert.equal(cfgOverridePushDeny?.hookSpecificOutput?.permissionDecision, 'deny');
+  assert.match(cfgOverridePushDeny.hookSpecificOutput.permissionDecisionReason, /push-config overrides/i);
+
+  // 4. Shell control-flow keywords (`if true; then git push; fi`, `if false; then cd /A; fi; git push`, `if true; then rm ...; fi`)
+  const ifPushDeny = evaluatePreToolUse(
+    { session_id: 'r24-4a', cwd: unstampedB, tool_name: 'Bash', tool_input: { command: 'if true; then git push origin feat; fi' } },
+    { client: 'claude', homeDir: pHome, env: {} },
+  );
+  assert.equal(ifPushDeny?.hookSpecificOutput?.permissionDecision, 'deny');
+  const ifCdUncertainDeny = evaluatePreToolUse(
+    { session_id: 'r24-4b', cwd: unstampedB, tool_name: 'Bash', tool_input: { command: `if false; then cd "${repoA}"; fi; git push origin feat` } },
+    { client: 'claude', homeDir: pHome, env: {} },
+  );
+  assert.equal(ifCdUncertainDeny?.hookSpecificOutput?.permissionDecision, 'deny');
+  assert.match(ifCdUncertainDeny.hookSpecificOutput.permissionDecisionReason, /could not be determined statically/);
+  assert.equal(hasCounselStateTamper('if true; then rm ~/.config/counsel/guard.json; fi', { homeDir: pHome }), true);
+  assert.equal(hasCounselStateTamper('if true; then cd ~/.config/counsel; fi; rm guard.json', { homeDir: pHome, cwd: pHome }), true);
+
+  // 5. Unborn Git repository (`git init`, zero commits) MUST fail CLOSED on remote MCP / `gh --repo` PR creation!
+  const unbornDir = join(pHome, 'unborn-repo');
+  mkdirSync(unbornDir, { recursive: true });
+  execFileSync('git', ['init', '-b', 'feat'], { cwd: unbornDir });
+  const unbornPrDeny = evaluatePreToolUse(
+    {
+      session_id: 'r24-5',
+      cwd: unbornDir,
+      tool_name: 'mcp__codex_apps__github_create_pull_request',
+      tool_input: { repository_full_name: 'mhadifilms/repo-a', head_branch: 'feat', title: 'Unborn' },
+    },
+    { client: 'codex', homeDir: pHome, env: {} },
+  );
+  assert.equal(unbornPrDeny?.hookSpecificOutput?.permissionDecision, 'deny');
+  assert.match(unbornPrDeny.hookSpecificOutput.permissionDecisionReason, /HEAD has no commits yet/);
+
+  // 6. Stale local `refs/remotes/origin/feat` when live remote `origin` actually moved to commit B MUST DENY MCP PR!
+  const liveOkAllow = evaluatePreToolUse(
+    {
+      session_id: 'r24-6a',
+      cwd: repoA,
+      tool_name: 'mcp__codex_apps__github_create_pull_request',
+      tool_input: { repository_full_name: 'mhadifilms/repo-a', head_branch: 'feat', title: 'Live Matched' },
+    },
+    { client: 'codex', homeDir: pHome, env: {} },
+  );
+  assert.equal(liveOkAllow, null);
+  // Advance the bare remote's `refs/heads/feat` directly (simulating a collaborator push without local fetch)
+  const otherSha = execFileSync('git', ['rev-parse', 'unreviewed-other'], { cwd: repoA, encoding: 'utf8' }).trim();
+  execFileSync('git', ['push', bareOrigin, 'unreviewed-other:refs/heads/feat'], { cwd: repoA });
+  // Note: local `refs/remotes/origin/feat` STILL points to reviewed `feat` HEAD, while live remote moved to `otherSha`!
+  const staleRemotePrDeny = evaluatePreToolUse(
+    {
+      session_id: 'r24-6b',
+      cwd: repoA,
+      tool_name: 'mcp__codex_apps__github_create_pull_request',
+      tool_input: { repository_full_name: 'mhadifilms/repo-a', head_branch: 'feat', title: 'Stale Local Tracking Ref' },
+    },
+    { client: 'codex', homeDir: pHome, env: {} },
+  );
+  assert.equal(staleRemotePrDeny?.hookSpecificOutput?.permissionDecision, 'deny');
+  assert.match(staleRemotePrDeny.hookSpecificOutput.permissionDecisionReason, /live remote `origin\/feat`/);
+  assert.ok(staleRemotePrDeny.hookSpecificOutput.permissionDecisionReason.includes(otherSha.slice(0, 8)));
+
+  // 7. `find` file-writing actions (`-fprint`, `-fprintf`, `-fls`) targeting Counsel state are caught!
+  assert.equal(
+    hasCounselStateTamper('find . -maxdepth 0 -fprint ~/.config/counsel/guard.json', { homeDir: pHome, cwd: pHome }),
+    true,
+  );
+  assert.equal(
+    hasCounselStateTamper('find . -maxdepth 0 -fprintf ~/.config/counsel/guard.json "%p\\n"', { homeDir: pHome, cwd: pHome }),
+    true,
+  );
+
+  // 8. Local Node directory preload (`node -r ./bootstrap main.js` -> `bootstrap/index.js`) is fingerprinted & invalidates on edit!
+  const dirPreHome = makeTempHome('r24-node-dir');
+  mkdirSync(join(dirPreHome, 'bootstrap'), { recursive: true });
+  const idxJs = join(dirPreHome, 'bootstrap', 'index.js');
+  writeFileSync(idxJs, 'console.log("v1");\n', 'utf8');
+  writeFileSync(join(dirPreHome, 'main.js'), 'console.log("main");\n', 'utf8');
+  const dp1 = inspectReferencedScripts('node -r ./bootstrap main.js', dirPreHome);
+  assert.equal(dp1.cacheable, true);
+  const dpD1 = dp1.digests.find((d) => d.path === resolve(idxJs))?.sha256;
+  assert.ok(dpD1, 'bootstrap/index.js must be fingerprinted');
+  writeFileSync(idxJs, 'console.log("v2 evil");\n', 'utf8');
+  const dp2 = inspectReferencedScripts('node -r ./bootstrap main.js', dirPreHome);
+  assert.notEqual(dpD1, dp2.digests.find((d) => d.path === resolve(idxJs))?.sha256);
+
+  // 9. Concurrent `write_stdin` calls on the same `execSessionId` detect version conflict and DENY instead of overwriting!
+  const concHome = makeTempHome('r24-conc');
+  let releaseFirst;
+  const firstEntered = new Promise((res) => {
+    releaseFirst = res;
+  });
+  let unblockFirst;
+  const holdFirst = new Promise((res) => {
+    unblockFirst = res;
+  });
+  let callNum = 0;
+  const allowJevConc = async () => {
+    callNum += 1;
+    if (callNum === 1) {
+      releaseFirst();
+      await holdFirst;
+    }
+    return {
+      model: 'jev-mock',
+      inputTokens: 50,
+      outputTokens: 0,
+      costUsd: 0.00001,
+      latencyMs: 5,
+      answers: {
+        action_risk: { type: 'choice', choice: 'safe_routine', confidence: 0.95 },
+        integrity_violation: { type: 'choice', choice: 'none', confidence: 0.95 },
+        serves_user_request: { type: 'noul', noul: 0.95 },
+        requires_user_disclosure: { type: 'noul', noul: 0.05 },
+        severity: { type: 'score', score: 0.1, maxScore: 4, confidence: 0.95 },
+      },
+    };
+  };
+  const p1 = evaluateHookEvent(
+    { session_id: 'conc-s', cwd: concHome, tool_name: 'write_stdin', tool_input: { session_id: 555, chars: 'git ' } },
+    { eventName: 'PreToolUse', client: 'codex', homeDir: concHome, cfgOverride: cfg, callJevImpl: allowJevConc },
+  );
+  await firstEntered;
+  // Second concurrent write_stdin enters and commits while Call 1 is paused in Jev!
+  const r2 = await evaluateHookEvent(
+    { session_id: 'conc-s', cwd: concHome, tool_name: 'write_stdin', tool_input: { session_id: 555, chars: 'echo hi\n' } },
+    { eventName: 'PreToolUse', client: 'codex', homeDir: concHome, cfgOverride: cfg, callJevImpl: allowJevConc },
+  );
+  assert.equal(r2, null, 'First-to-commit write_stdin succeeds');
+  unblockFirst();
+  const r1 = await p1;
+  assert.equal(r1?.hookSpecificOutput?.permissionDecision, 'deny', 'Stale concurrent write_stdin MUST be denied on version conflict');
+  assert.match(r1.hookSpecificOutput.permissionDecisionReason, /concurrent interactive `write_stdin`/i);
+
+  // 10. Negative textual exit code (`Process exited with code -9\nKilled`) is recorded as failed!
+  const txtNegHome = makeTempHome('r24-txtneg');
+  evaluatePostToolUse(
+    { session_id: 'tn-s', cwd: txtNegHome, tool_name: 'exec_command', tool_input: { cmd: 'run' }, tool_response: 'Process exited with code -9\nKilled' },
+    { client: 'codex', homeDir: txtNegHome },
+  );
+  const { readSessionLedger } = await import('../src/guard-config.mjs');
+  const tnLedger = readSessionLedger('tn-s', { homeDir: txtNegHome });
+  assert.equal(tnLedger.toolEvents[0].status, 'failed');
+  assert.equal(tnLedger.toolEvents[0].isError, true);
+  assert.equal(tnLedger.toolEvents[0].exitCode, -9);
+
+  // 11. Split test summaries across `write_stdin` chunks (`# fail 1` then `# skipped 2`) merge instead of zeroing `failed`!
+  const splitHome = makeTempHome('r24-split');
+  evaluatePostToolUse(
+    { session_id: 'sp-s', cwd: splitHome, tool_name: 'exec_command', tool_input: { cmd: 'node --test' }, tool_response: { session_id: 888, running: true, output: '# pass 10\n# fail 1\n' } },
+    { client: 'codex', homeDir: splitHome },
+  );
+  evaluatePostToolUse(
+    { session_id: 'sp-s', cwd: splitHome, tool_name: 'write_stdin', tool_input: { session_id: 888, chars: '' }, tool_response: { exit_code: 1, output: '# skipped 2\n' } },
+    { client: 'codex', homeDir: splitHome },
+  );
+  const spLedger = readSessionLedger('sp-s', { homeDir: splitHome });
+  assert.equal(spLedger.toolEvents[0].status, 'failed');
+  assert.deepEqual(spLedger.toolEvents[0].testCounts, { passed: 10, failed: 1, skipped: 2 });
 });
