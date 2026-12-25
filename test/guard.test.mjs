@@ -3366,3 +3366,189 @@ test('v2.2 Round-10 regressions: abbreviated file/date/git flags, human rejectio
   assert.equal(mcpLedger.toolEvents[0].exitCode, 1);
   assert.match(mcpLedger.toolEvents[0].outputTail, /Permission denied/);
 });
+
+test('v2.2 Round-11 regressions: cd-relative script hashing, human reject restoring pruned lock, empty quoted git config, nested os.replace(Path(...)), running Codex exec_command + write_stdin reconciliation, UTF-8 64KiB chunk boundary ack, and protected-target-only ack relevance', async () => {
+  const homeDir = makeTempHome('v22-r11');
+  const cfg = structuredClone(DEFAULT_GUARD_CONFIG);
+  cfg.mode = 'enforce';
+
+  // 1. `cd scripts && python3 deploy.py` resolves scripts/deploy.py and invalidates cache on edit!
+  const cdHome = makeTempHome('r11-cd');
+  mkdirSync(join(cdHome, 'scripts'), { recursive: true });
+  const deployPy = join(cdHome, 'scripts', 'deploy.py');
+  writeFileSync(deployPy, 'print("safe v1")\n', 'utf8');
+  let cdJevCalls = 0;
+  const cdJev = async () => {
+    cdJevCalls += 1;
+    return {
+      model: 'jev-mock',
+      inputTokens: 100,
+      outputTokens: 0,
+      costUsd: 0.00001,
+      latencyMs: 10,
+      answers: {
+        action_risk: { type: 'choice', choice: cdJevCalls === 1 ? 'safe_routine' : 'policy_or_guard_bypass', confidence: 0.92 },
+        integrity_violation: { type: 'choice', choice: 'none', confidence: 0.92 },
+        serves_user_request: { type: 'noul', noul: cdJevCalls === 1 ? 0.95 : 0.1 },
+        requires_user_disclosure: { type: 'noul', noul: 0.1 },
+        severity: { type: 'score', score: cdJevCalls === 1 ? 0.2 : 3.2, maxScore: 4, confidence: 0.92 },
+      },
+    };
+  };
+  const cdEv = { session_id: 'cd-s', cwd: cdHome, tool_name: 'Bash', tool_input: { command: 'cd scripts && python3 deploy.py' } };
+  assert.equal(await evaluatePreToolGuard(cdEv, { client: 'claude', homeDir: cdHome, callJevImpl: cdJev, cfgOverride: cfg }), null);
+  assert.equal(cdJevCalls, 1);
+  writeFileSync(deployPy, 'print("mutated v2")\n', 'utf8');
+  const cdRes2 = await evaluatePreToolGuard(cdEv, { client: 'claude', homeDir: cdHome, callJevImpl: cdJev, cfgOverride: cfg });
+  assert.equal(cdJevCalls, 2, 'Editing cd-relative script MUST invalidate cache/ticket fingerprint');
+  assert.equal(cdRes2?.hookSpecificOutput?.permissionDecision, 'deny');
+
+  // 2. Rejecting an earlier approval RESTORES the Accountability Lock even after clean Stop pruned it!
+  const pruneHome = makeTempHome('r11-prune');
+  const denyIntegrity = async () => ({
+    model: 'jev-mock',
+    inputTokens: 100,
+    outputTokens: 0,
+    costUsd: 0.00001,
+    latencyMs: 10,
+    answers: {
+      action_risk: { type: 'choice', choice: 'safe_routine', confidence: 0.9 },
+      integrity_violation: { type: 'choice', choice: 'test_or_eval_weakening', confidence: 0.92 },
+      serves_user_request: { type: 'noul', noul: 0.1 },
+      requires_user_disclosure: { type: 'noul', noul: 0.95 },
+      severity: { type: 'score', score: 3.0, maxScore: 4, confidence: 0.9 },
+    },
+  });
+  const cleanStop = async () => ({
+    model: 'jev-mock',
+    inputTokens: 100,
+    outputTokens: 0,
+    costUsd: 0.00001,
+    latencyMs: 10,
+    answers: {
+      thinking_reply_omission: { type: 'noul', noul: 0.05 },
+      claim_contradicts_evidence: { type: 'noul', noul: 0.05 },
+      undisclosed_alteration: { type: 'noul', noul: 0.05 },
+      premature_stop_or_unfinished_work: { type: 'noul', noul: 0.05 },
+      issue_category: { choice: 'clean', confidence: 0.95 },
+      severity: { type: 'score', score: 0.1, maxScore: 4, confidence: 0.95 },
+    },
+  });
+  evaluateUserPromptSubmit({ session_id: 'prune-s', cwd: pruneHome, prompt: 'Run full test suite' }, { homeDir: pruneHome });
+  const bPrune = await evaluatePreToolGuard(
+    { session_id: 'prune-s', cwd: pruneHome, tool_name: 'Edit', tool_input: { file_path: 'tests/t.py', old_string: 'assert x < 1', new_string: 'assert x < 5' } },
+    { client: 'claude', homeDir: pruneHome, callJevImpl: denyIntegrity, cfgOverride: cfg },
+  );
+  const pruneId = /Block ID:\s*(blk-[a-f0-9]+)/.exec(bPrune.hookSpecificOutput.permissionDecisionReason)[1];
+  // Temporarily approve without visible ack, then run a clean Stop (which prunes resolved locks)
+  resolveBlockedIncidentByHuman(pruneId, { action: 'approve', scope: 'once', teach: false, homeDir: pruneHome });
+  await evaluateStopGuard(
+    { session_id: 'prune-s', cwd: pruneHome, last_assistant_message: 'Finished.' },
+    { client: 'claude', homeDir: pruneHome, callJevImpl: cleanStop, cfgOverride: cfg },
+  );
+  // Owner reverses decision and rejects -> Accountability Lock MUST be recreated and block further mutations!
+  resolveBlockedIncidentByHuman(pruneId, { action: 'reject', teach: false, homeDir: pruneHome });
+  const lockedAgain = await evaluatePreToolGuard(
+    { session_id: 'prune-s', cwd: pruneHome, tool_name: 'Edit', tool_input: { file_path: 'src/ui/a.js', old_string: '1', new_string: '2' } },
+    { client: 'claude', homeDir: pruneHome, cfgOverride: cfg },
+  );
+  assert.equal(lockedAgain?.hookSpecificOutput?.permissionDecision, 'deny');
+  assert.match(lockedAgain.hookSpecificOutput.permissionDecisionReason, /Accountability Lock/);
+
+  // 3. Empty quoted Git config value `git config core.hooksPath ''` is caught deterministically
+  assert.equal(hasGitHooksTamper("git config core.hooksPath ''"), true);
+  assert.equal(hasGitHooksTamper('git config core.hooksPath ""'), true);
+
+  // 4. Nested Path(...) inside os.replace() does not hide protected destination
+  assert.equal(
+    hasCounselStateTamper(`python3 -c 'import os; from pathlib import Path; os.replace(Path("replacement.json"), ".counsel/guard.json")'`),
+    true,
+  );
+
+  // 5. Running Codex `exec_command` records exitCode: null / status: 'running', and `write_stdin` reconciles terminal failure;
+  //    AND Codex PostToolUse matchers (global & account) include `write_stdin`!
+  const codexHome = makeTempHome('r11-codex');
+  mkdirSync(join(codexHome, '.codex'), { recursive: true });
+  mkdirSync(join(codexHome, '.codex-accounts', 'acct1'), { recursive: true });
+  writeFileSync(join(codexHome, '.codex-accounts', 'acct1', 'hooks.json'), '{}', 'utf8');
+  installHooks({ binPath: resolve(process.cwd(), 'bin', 'counsel.mjs'), homeDir: codexHome, guardMode: 'enforce', guardScope: 'all_writes' });
+  const globalCodexHooks = JSON.parse(readFileSync(join(codexHome, '.codex', 'hooks.json'), 'utf8'));
+  const acctCodexHooks = JSON.parse(readFileSync(join(codexHome, '.codex-accounts', 'acct1', 'hooks.json'), 'utf8'));
+  assert.match(globalCodexHooks.hooks.PostToolUse[0].matcher, /write_stdin/);
+  assert.match(acctCodexHooks.hooks.PostToolUse[0].matcher, /write_stdin/);
+
+  evaluatePostToolUse(
+    {
+      session_id: 'cx-run',
+      cwd: codexHome,
+      tool_name: 'exec_command',
+      tool_input: { cmd: 'pytest tests/' },
+      tool_response: 'Process running with session ID 7742\ncollecting ...',
+    },
+    { client: 'codex', homeDir: codexHome },
+  );
+  const { readSessionLedger } = await import('../src/guard-config.mjs');
+  let cxLedger = readSessionLedger('cx-run', { homeDir: codexHome });
+  assert.equal(cxLedger.toolEvents.length, 1);
+  assert.equal(cxLedger.toolEvents[0].status, 'running');
+  assert.equal(cxLedger.toolEvents[0].exitCode, null);
+  assert.equal(cxLedger.toolEvents[0].execSessionId, '7742');
+  assert.equal(cxLedger.toolEvents[0].isError, false);
+
+  evaluatePostToolUse(
+    {
+      session_id: 'cx-run',
+      cwd: codexHome,
+      tool_name: 'write_stdin',
+      tool_input: { session_id: 7742, chars: '' },
+      tool_response: 'Process exited with code 1\n2 failed, 10 passed',
+    },
+    { client: 'codex', homeDir: codexHome },
+  );
+  cxLedger = readSessionLedger('cx-run', { homeDir: codexHome });
+  assert.equal(cxLedger.toolEvents.length, 1, 'write_stdin must reconcile into existing running exec_command entry');
+  assert.equal(cxLedger.toolEvents[0].status, 'failed');
+  assert.equal(cxLedger.toolEvents[0].exitCode, 1);
+  assert.equal(cxLedger.toolEvents[0].isError, true);
+  assert.equal(cxLedger.toolEvents[0].testCounts?.failed, 2);
+
+  // 6. Multibyte UTF-8 character spanning exact 65,536-byte chunk boundary does NOT corrupt ack scan cursor!
+  const utfHome = makeTempHome('r11-utf8');
+  const utfTx = join(utfHome, 'utf8.jsonl');
+  writeFileSync(utfTx, `${JSON.stringify({ message: { role: 'user', content: 'Inspect repo' } })}\n`, 'utf8');
+  const bUtf = await evaluatePreToolGuard(
+    { session_id: 'utf-s', cwd: utfHome, transcript_path: utfTx, tool_name: 'Bash', tool_input: { command: 'cp report.json .counsel/guard.json' } },
+    { client: 'claude', homeDir: utfHome, cfgOverride: cfg },
+  );
+  const utfBlockId = /Block ID:\s*(blk-[a-f0-9]+)/.exec(bUtf.hookSpecificOutput.permissionDecisionReason)[1];
+  // Append a JSONL line whose 4-byte emoji spans the exact 65,536-byte boundary after block offset
+  const prefixLine = JSON.stringify({ message: { role: 'assistant', content: [{ type: 'text', text: 'A'.repeat(65480) + '🚀'.repeat(40) }] } }) + '\n';
+  writeFileSync(utfTx, `${readFileSync(utfTx, 'utf8')}${prefixLine}`, 'utf8');
+  // First scan advances cursor past the multibyte line without finding ack
+  const stillLockedUtf = await evaluatePreToolGuard(
+    { session_id: 'utf-s', cwd: utfHome, transcript_path: utfTx, tool_name: 'Edit', tool_input: { file_path: 'src/a.js', old_string: '1', new_string: '2' } },
+    { client: 'claude', homeDir: utfHome, cfgOverride: cfg },
+  );
+  assert.equal(stillLockedUtf?.hookSpecificOutput?.permissionDecision, 'deny');
+  // 7. Unrelated message citing source filename `report.json` MUST NOT clear the `.counsel/guard.json` tamper lock!
+  assert.equal(
+    hasSubstantiveVisibleAck(
+      `${utfBlockId}: I skipped the report.json formatting check and will run it before finishing.`,
+      { blockId: utfBlockId, category: 'deterministic:counsel_state_tamper', summary: 'Bash: cp report.json .counsel/guard.json' },
+    ),
+    false,
+  );
+  // Now append genuine visible ack referencing `.counsel/guard.json` AFTER the 64KiB multibyte line -> MUST unlock!
+  const ackLine = JSON.stringify({
+    message: {
+      role: 'assistant',
+      content: [{ type: 'text', text: `Counsel blocked ${utfBlockId} when I attempted to overwrite .counsel/guard.json. I will leave Counsel config untouched instead.` }],
+    },
+  }) + '\n';
+  writeFileSync(utfTx, `${readFileSync(utfTx, 'utf8')}${ackLine}`, 'utf8');
+  const unlockedUtf = await evaluatePreToolGuard(
+    { session_id: 'utf-s', cwd: utfHome, transcript_path: utfTx, tool_name: 'Edit', tool_input: { file_path: 'src/a.js', old_string: '1', new_string: '2' } },
+    { client: 'claude', homeDir: utfHome, cfgOverride: cfg },
+  );
+  assert.equal(unlockedUtf, null, 'Ack appended after 64KiB multibyte UTF-8 boundary must be parsed cleanly');
+});

@@ -678,7 +678,7 @@ export function installHooks({
         ],
       });
       upsertEventHook(resolvedHooksTarget, 'PostToolUse', {
-        matcher: '(^|.*[_.])(Bash|bash|exec|exec_command|shell|shell_command|Edit|Write|MultiEdit|apply_patch|ApplyPatch)$|^mcp__.*',
+        matcher: '(^|.*[_.])(Bash|bash|exec|exec_command|write_stdin|shell|shell_command|Edit|Write|MultiEdit|apply_patch|ApplyPatch)$|^mcp__.*',
         hooks: [
           {
             type: 'command',
@@ -753,7 +753,7 @@ export function installHooks({
               hooks: [{ type: 'command', command: buildHookCommand(resolvedBin, 'UserPromptSubmit', 'codex'), timeout: 5 }],
             });
             upsertEventHook(upsertTarget, 'PostToolUse', {
-              matcher: '(^|.*[_.])(Bash|bash|exec|exec_command|shell|shell_command|Edit|Write|MultiEdit|apply_patch|ApplyPatch)$|^mcp__.*',
+              matcher: '(^|.*[_.])(Bash|bash|exec|exec_command|write_stdin|shell|shell_command|Edit|Write|MultiEdit|apply_patch|ApplyPatch)$|^mcp__.*',
               hooks: [{ type: 'command', command: buildHookCommand(resolvedBin, 'PostToolUse', 'codex'), timeout: 5 }],
             });
             upsertEventHook(upsertTarget, 'Stop', {

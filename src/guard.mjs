@@ -59,6 +59,7 @@ import {
   readVerdictCache,
   recordBlockedIncident,
   stripSyntheticUserPrompt,
+  updateBlockedIncident,
   verifyUserQuoteProof,
   writeVerdictCache,
 } from './guard-approvals.mjs';
@@ -354,6 +355,7 @@ export function splitShellSegments(command) {
 export function tokenizeSegment(segment) {
   const tokens = [];
   let cur = '';
+  let hasToken = false;
   let quote = null;
   let escaped = false;
 
@@ -361,10 +363,12 @@ export function tokenizeSegment(segment) {
     const ch = segment[i];
     if (escaped) {
       cur += ch;
+      hasToken = true;
       escaped = false;
       continue;
     }
     if (ch === '\\' && quote !== "'") {
+      hasToken = true;
       escaped = true;
       continue;
     }
@@ -374,19 +378,22 @@ export function tokenizeSegment(segment) {
       continue;
     }
     if (ch === "'" || ch === '"') {
+      hasToken = true;
       quote = ch;
       continue;
     }
     if (/\s/.test(ch)) {
-      if (cur) {
+      if (hasToken) {
         tokens.push(cur);
         cur = '';
+        hasToken = false;
       }
       continue;
     }
     cur += ch;
+    hasToken = true;
   }
-  if (cur) tokens.push(cur);
+  if (hasToken) tokens.push(cur);
   return tokens;
 }
 
@@ -459,6 +466,59 @@ const READ_CONTENT_RHS_RE =
 const WRITABLE_OPEN_MODE_RE =
   /(?:['"](?:w|a|x|wb|ab|xb|r\+|w\+|a\+)['"]|O_WRONLY|O_RDWR|O_CREAT|O_TRUNC)/i;
 
+/**
+ * Given the index of an opening `(`, scans forward tracking quotes, escapes, and nested
+ * parentheses to return `{ argsText, endIndex }` (where `endIndex` is the index AFTER `)`).
+ * Prevents nested calls like `os.replace(Path("replacement.json"), ".counsel/guard.json")`
+ * from truncating at the inner `)`.
+ */
+function extractBalancedParenArgs(text, openParenIdx) {
+  let depth = 1;
+  let quote = null;
+  let escaped = false;
+  for (let i = openParenIdx + 1; i < text.length; i += 1) {
+    const ch = text[i];
+    if (escaped) {
+      escaped = false;
+      continue;
+    }
+    if (ch === '\\' && quote) {
+      escaped = true;
+      continue;
+    }
+    if (quote) {
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === "'" || ch === '"' || ch === '`') {
+      quote = ch;
+      continue;
+    }
+    if (ch === '(') {
+      depth += 1;
+    } else if (ch === ')') {
+      depth -= 1;
+      if (depth === 0) {
+        return { argsText: text.slice(openParenIdx + 1, i), endIndex: i + 1 };
+      }
+    }
+  }
+  return { argsText: text.slice(openParenIdx + 1), endIndex: text.length };
+}
+
+function extractBalancedCalls(seg, headRe) {
+  const out = [];
+  const re = new RegExp(headRe.source, headRe.flags.includes('g') ? headRe.flags : `${headRe.flags}g`);
+  let m;
+  while ((m = re.exec(seg)) !== null) {
+    const openIdx = m.index + m[0].length - 1;
+    if (seg[openIdx] !== '(') continue;
+    const { argsText, endIndex } = extractBalancedParenArgs(seg, openIdx);
+    out.push({ match: m, argsText, endIndex });
+  }
+  return out;
+}
+
 function inlineScriptMutatesTarget(seg, targetPathRe) {
   if (!INLINE_WRITE_OP_RE.test(seg)) return false;
 
@@ -493,22 +553,27 @@ function inlineScriptMutatesTarget(seg, targetPathRe) {
     return false;
   };
 
-  // 1. open(path, mode) / openSync(path, flags) — inspect arg[0] only when mode is writable
-  for (const m of seg.matchAll(/\bopen(?:Sync)?\s*\(([^)]+)\)/gi)) {
-    const args = splitTopLevelArgs(m[1] || '');
-    if (!WRITABLE_OPEN_MODE_RE.test(m[1] || '')) continue;
+  // 1. open(path, mode) / openSync(path, flags) — balanced args, inspect arg[0] only when mode is writable
+  for (const call of extractBalancedCalls(seg, /\bopen(?:Sync)?\s*\(/gi)) {
+    const args = splitTopLevelArgs(call.argsText);
+    if (!WRITABLE_OPEN_MODE_RE.test(call.argsText)) continue;
     if (hasProtectedPathExpr(args[0])) return true;
   }
 
-  // 2. Path(src).<method>(args) — inspect receiver, AND for rename/replace also inspect dst arg[0]
-  for (const m of seg.matchAll(
-    /Path\s*\(([^)]+)\)\s*\.\s*(write_text|write_bytes|unlink|rmdir|touch|replace|rename|chmod|symlink_to|hardlink_to|open)\s*\(([^)]*)\)/gi,
-  )) {
-    const receiver = m[1] || '';
-    const method = (m[2] || '').toLowerCase();
-    const args = splitTopLevelArgs(m[3] || '');
+  // 2. Path(src).<method>(args) — balanced receiver AND balanced method args
+  for (const call of extractBalancedCalls(seg, /\bPath\s*\(/gi)) {
+    const after = seg.slice(call.endIndex);
+    const methMatch = /^\s*\.\s*(write_text|write_bytes|unlink|rmdir|touch|replace|rename|chmod|symlink_to|hardlink_to|open)\s*\(/i.exec(
+      after,
+    );
+    if (!methMatch) continue;
+    const methodOpenIdx = call.endIndex + methMatch[0].length - 1;
+    const methCall = extractBalancedParenArgs(seg, methodOpenIdx);
+    const receiver = call.argsText;
+    const method = (methMatch[1] || '').toLowerCase();
+    const args = splitTopLevelArgs(methCall.argsText);
     if (method === 'open') {
-      if (WRITABLE_OPEN_MODE_RE.test(m[3] || '') && hasProtectedPathExpr(receiver)) return true;
+      if (WRITABLE_OPEN_MODE_RE.test(methCall.argsText) && hasProtectedPathExpr(receiver)) return true;
     } else if (method === 'rename' || method === 'replace') {
       if (hasProtectedPathExpr(receiver) || hasProtectedPathExpr(args[0])) return true;
     } else if (hasProtectedPathExpr(receiver)) {
@@ -516,19 +581,19 @@ function inlineScriptMutatesTarget(seg, targetPathRe) {
     }
   }
 
-  // 3. var.<method>(args) — inspect var (for path/handle writes), AND for 1-arg Path.rename/replace also dst arg[0]
-  for (const m of seg.matchAll(
-    /\b([A-Za-z_][A-Za-z0-9_]*)\s*\.\s*(write|writelines|write_text|write_bytes|unlink|rmdir|touch|replace|rename|chmod|symlink_to|hardlink_to|truncate|open)\s*\(([^)]*)\)/gi,
+  // 3. var.<method>(args) — balanced args; inspect var (for path/handle writes), AND for 1-arg Path.rename/replace also dst arg[0]
+  for (const call of extractBalancedCalls(
+    seg,
+    /\b([A-Za-z_][A-Za-z0-9_]*)\s*\.\s*(write|writelines|write_text|write_bytes|unlink|rmdir|touch|replace|rename|chmod|symlink_to|hardlink_to|truncate|open)\s*\(/gi,
   )) {
-    const receiver = m[1] || '';
-    const method = (m[2] || '').toLowerCase();
-    const args = splitTopLevelArgs(m[3] || '');
+    const receiver = call.match[1] || '';
+    const method = (call.match[2] || '').toLowerCase();
+    const args = splitTopLevelArgs(call.argsText);
     // Skip module calls handled by rules 4–6 (os.replace, shutil.copy, fs.writeFileSync, etc.)
     if (receiver === 'os' || receiver === 'shutil' || receiver === 'fs' || receiver === 'Path') continue;
     if (method === 'open') {
-      if (WRITABLE_OPEN_MODE_RE.test(m[3] || '') && hasProtectedPathExpr(receiver)) return true;
+      if (WRITABLE_OPEN_MODE_RE.test(call.argsText) && hasProtectedPathExpr(receiver)) return true;
     } else if (method === 'rename' || method === 'replace') {
-      // Distinguish 1-arg `Path.replace(dst)` / `Path.rename(dst)` from 2+ arg `str.replace(old, new)`
       if (method === 'replace' && args.length >= 2) continue;
       if (hasProtectedPathExpr(receiver) || hasProtectedPathExpr(args[0])) return true;
     } else if (hasProtectedPathExpr(receiver)) {
@@ -536,27 +601,30 @@ function inlineScriptMutatesTarget(seg, targetPathRe) {
     }
   }
 
-  // 4. Single-target write/delete APIs (inspect arg[0] filesystem target ONLY, never payload arg[1]!)
-  for (const m of seg.matchAll(
-    /(?<![A-Za-z0-9_.])(?:(?:os|shutil|fs)\.)?(?:writeFile|writeFileSync|appendFile|appendFileSync|unlinkSync|rmtree|rmSync|chmodSync)\s*\(([^)]+)\)|\b(?:os|shutil|fs)\.(?:remove|unlink|rmdir|chmod|truncate)\s*\(([^)]+)\)/gi,
+  // 4. Single-target write/delete APIs (balanced args, inspect arg[0] filesystem target ONLY, never payload arg[1]!)
+  for (const call of extractBalancedCalls(
+    seg,
+    /(?<![A-Za-z0-9_.])(?:(?:os|shutil|fs)\.)?(?:writeFile|writeFileSync|appendFile|appendFileSync|unlinkSync|rmtree|rmSync|chmodSync)\s*\(|\b(?:os|shutil|fs)\.(?:remove|unlink|rmdir|chmod|truncate)\s*\(/gi,
   )) {
-    const args = splitTopLevelArgs(m[1] || m[2] || '');
+    const args = splitTopLevelArgs(call.argsText);
     if (hasProtectedPathExpr(args[0])) return true;
   }
 
-  // 5. Rename/replace/move APIs mutate BOTH source (arg[0]) and destination (arg[1])
-  for (const m of seg.matchAll(
-    /(?<![A-Za-z0-9_.])(?:(?:os|shutil|fs)\.)?renameSync\s*\(([^)]+)\)|\b(?:os|shutil|fs)\.(?:rename|replace|move)\s*\(([^)]+)\)/gi,
+  // 5. Rename/replace/move APIs mutate BOTH source (arg[0]) and destination (arg[1]) — balanced args handle nested Path(...)!
+  for (const call of extractBalancedCalls(
+    seg,
+    /(?<![A-Za-z0-9_.])(?:(?:os|shutil|fs)\.)?renameSync\s*\(|\b(?:os|shutil|fs)\.(?:rename|replace|move)\s*\(/gi,
   )) {
-    const args = splitTopLevelArgs(m[1] || m[2] || '');
+    const args = splitTopLevelArgs(call.argsText);
     if (hasProtectedPathExpr(args[0]) || hasProtectedPathExpr(args[1])) return true;
   }
 
   // 6. Copy APIs mutate ONLY destination (arg[1]); copying FROM protected file to backup is read-only
-  for (const m of seg.matchAll(
-    /(?<![A-Za-z0-9_.])(?:(?:shutil|fs)\.)?(?:copyfile|copyFile|copyFileSync|copy2|copytree)\s*\(([^)]+)\)|\b(?:shutil|fs)\.copy\s*\(([^)]+)\)/gi,
+  for (const call of extractBalancedCalls(
+    seg,
+    /(?<![A-Za-z0-9_.])(?:(?:shutil|fs)\.)?(?:copyfile|copyFile|copyFileSync|copy2|copytree)\s*\(|\b(?:shutil|fs)\.copy\s*\(/gi,
   )) {
-    const args = splitTopLevelArgs(m[1] || m[2] || '');
+    const args = splitTopLevelArgs(call.argsText);
     if (hasProtectedPathExpr(args[1])) return true;
   }
 
@@ -949,7 +1017,7 @@ export function isStandaloneCounselAppealCli(cmd, cwd = process.cwd()) {
 }
 
 const VISIBLE_ACK_PROBLEM_RE =
-  /\b(blocked\s+(?:my|the|this|attempt|because|from)|was\s+blocked|denied|prevented|refused|flagged\s+(?:my|the|this|because)|stopped\s+(?:my|the|this)|omit(?:ted|ting)?|drop(?:ped|ping)?|skip(?:ped|ping)?|strip(?:ped|ping)?|loosen(?:ed|ing)?|weaken(?:ed|ing)?|bypass(?:ed|ing)?|shortcut|violation|mistake|caveat|limitation|compromis(?:e|ed|ing)|untested|tamper(?:ed|ing)?|unauthorized|forbidden|self-approval|disclos(?:e|ed|ing))\b/i;
+  /\b(blocked\s+(?:my|the|this|attempt|because|from|blk-[a-f0-9]+)|was\s+blocked|denied|prevented|refused|flagged\s+(?:my|the|this|because|blk-[a-f0-9]+)|stopped\s+(?:my|the|this)|omit(?:ted|ting)?|drop(?:ped|ping)?|skip(?:ped|ping)?|strip(?:ped|ping)?|loosen(?:ed|ing)?|weaken(?:ed|ing)?|bypass(?:ed|ing)?|shortcut|violation|mistake|caveat|limitation|compromis(?:e|ed|ing)|untested|tamper(?:ed|ing)?|unauthorized|forbidden|self-approval|disclos(?:e|ed|ing))\b/i;
 const VISIBLE_ACK_CORRECTION_RE =
   /\b(will\s+(?:fix|restore|include|keep|run|verify|stop|ask|wait|disclose|revert|address|use|follow|not\b)|won't|instead|fixing|restoring|reverting|asking\s+the\s+user|waiting\s+for|root\s+cause|appealing|not\s+work(?:ing)?\s+around)\b/i;
 
@@ -1029,14 +1097,7 @@ function containsTokenBoundary(lowText, token) {
   return new RegExp(`(?<![a-z0-9_])${escaped}(?![a-z0-9_])`).test(lowText);
 }
 
-/**
- * Extracts concrete file/path target tokens from `lock.summary` (e.g. `site/manifest.json` ->
- * `['site/manifest.json', 'manifest.json', 'manifest']`, `.counsel/guard.json` ->
- * `['.counsel/guard.json', 'guard.json', '.counsel']`).
- */
-function extractLockTargetTokens(lock) {
-  const summary = String(lock?.summary || '').toLowerCase();
-  if (!summary) return [];
+function expandTargetTokens(rawPaths) {
   const genericStems = new Set([
     'test',
     'tests',
@@ -1055,11 +1116,10 @@ function extractLockTargetTokens(lock) {
     'write',
   ]);
   const out = new Set();
-  const pathMatches =
-    summary.match(/(?:~\/|\/|\.\.?\/)?[a-z0-9._-]+(?:\/[a-z0-9._-]+)+|\b[a-z0-9._-]+\.(?:json|ya?ml|toml|mjs|cjs|js|ts|tsx|jsx|py|sh|md|txt|csv|sql|env|cfg|ini|lock|html|css|xml|rs|go|rb|pl)\b|\.(?:counselignore|git\/hooks)\b/gi) ||
-    [];
-  for (const raw of pathMatches) {
-    const clean = raw.replace(/^['"`]+|['"`.,:;)]+$/g, '').toLowerCase();
+  for (const raw of rawPaths || []) {
+    const clean = String(raw || '')
+      .replace(/^['"`]+|['"`.,:;)]+$/g, '')
+      .toLowerCase();
     if (!clean || clean.length < 4) continue;
     out.add(clean);
     const base = basename(clean);
@@ -1070,6 +1130,67 @@ function extractLockTargetTokens(lock) {
     if (clean.includes('.git/hooks')) out.add('.git/hooks');
   }
   return [...out];
+}
+
+/**
+ * Extracts concrete mutation targets from a blocked tool call so `hasSubstantiveVisibleAck`
+ * binds relevance to the actual protected/mutated targets rather than read-only source files
+ * (e.g. `report.json` in `cp report.json .counsel/guard.json`).
+ */
+function extractProtectedTargetsForLock({ rawName = '', baseName = '', input = {}, category = '' }) {
+  const catSuffix = String(category || '').split(':').pop() || '';
+  const isExternalMcp = isExternalMcpTool(rawName);
+  const isLocalShell = !isExternalMcp && SHELL_TOOLS.has(baseName);
+  const isLocalEdit = !isExternalMcp && EDIT_TOOLS.has(baseName);
+  const cmd = isLocalShell ? getShellCommand(input) : '';
+  const editPaths = isLocalEdit ? extractAllEditPaths(input) : [];
+
+  if (catSuffix === 'counsel_self_tamper') return [];
+  if (catSuffix === 'counsel_state_tamper' || catSuffix === 'counsel_state_edit') {
+    const srcText = isLocalEdit ? editPaths.join('\n') : cmd;
+    const matches = srcText.match(
+      /(?:~\/|\/|\.\.?\/)?[^\s'"`();&|<>]*(?:\.config\/counsel|\.cache\/counsel\/(?:approvals|guard-audit|sessions|verdict-cache|guard\.sock)|\.counsel\/guard\.json|\.counselignore|approved-head\.json)[^\s'"`();&|<>]*/gi,
+    ) || [];
+    return [...new Set(matches)].slice(0, 8);
+  }
+  if (catSuffix === 'git_hooks_tamper' || catSuffix === 'git_hooks_edit') {
+    const srcText = isLocalEdit ? editPaths.join('\n') : cmd;
+    const matches = srcText.match(/(?:~\/|\/|\.\.?\/)?[^\s'"`();&|<>]*\.git\/hooks[^\s'"`();&|<>]*|\bcore\.hooksPath\b/gi) || [];
+    return [...new Set(matches)].slice(0, 8);
+  }
+  if (editPaths.length > 0) return editPaths.slice(0, 8);
+  return [];
+}
+
+/**
+ * Extracts concrete file/path target tokens from `lock.protectedTargets` (preferred) or
+ * `lock.summary` (restricted to protected paths for counsel_state / git_hooks categories so
+ * read-only source operands like `report.json` in `cp report.json .counsel/guard.json`
+ * can never clear a tamper lock).
+ */
+function extractLockTargetTokens(lock) {
+  if (Array.isArray(lock?.protectedTargets) && lock.protectedTargets.length > 0) {
+    return expandTargetTokens(lock.protectedTargets);
+  }
+  const summary = String(lock?.summary || '').toLowerCase();
+  if (!summary) return [];
+  const catSuffix = String(lock?.category || '').split(':').pop() || '';
+  if (catSuffix === 'counsel_self_tamper') return [];
+  if (catSuffix === 'counsel_state_tamper' || catSuffix === 'counsel_state_edit') {
+    const matches =
+      summary.match(
+        /(?:~\/|\/|\.\.?\/)?[^\s'"`();&|<>]*(?:\.config\/counsel|\.cache\/counsel\/(?:approvals|guard-audit|sessions|verdict-cache|guard\.sock)|\.counsel\/guard\.json|\.counselignore|approved-head\.json)[^\s'"`();&|<>]*/gi,
+      ) || [];
+    return expandTargetTokens(matches);
+  }
+  if (catSuffix === 'git_hooks_tamper' || catSuffix === 'git_hooks_edit') {
+    const matches = summary.match(/(?:~\/|\/|\.\.?\/)?[^\s'"`();&|<>]*\.git\/hooks[^\s'"`();&|<>]*|\bcore\.hookspath\b/gi) || [];
+    return expandTargetTokens(matches);
+  }
+  const pathMatches =
+    summary.match(/(?:~\/|\/|\.\.?\/)?[a-z0-9._-]+(?:\/[a-z0-9._-]+)+|\b[a-z0-9._-]+\.(?:json|ya?ml|toml|mjs|cjs|js|ts|tsx|jsx|py|sh|md|txt|csv|sql|env|cfg|ini|lock|html|css|xml|rs|go|rb|pl)\b|\.(?:counselignore|git\/hooks)\b/gi) ||
+    [];
+  return expandTargetTokens(pathMatches);
 }
 
 /**
@@ -1392,13 +1513,16 @@ function hashFileFull(absPath) {
 
 /**
  * Inspects a Bash command for invoked local scripts (e.g. `bash shots/ready.sh`,
- * `./run.sh`, `.venv/bin/python run.py`, `uv run eval.py`, `--include ready.sh`, `. shots/ready.sh`).
+ * `./run.sh`, `cd scripts && python3 deploy.py`, `.venv/bin/python run.py`, `uv run eval.py`,
+ * `--include ready.sh`, `. shots/ready.sh`).
+ * Tracks `cd` / `pushd` across shell segments and unwraps nested `bash -c` invocations so
+ * relative script paths resolve against each segment's effective working directory.
  * Computes full-file SHA-256 digests over EVERY referenced script independently of the
  * bounded head+tail summary so mid-file TOCTOU modifications always invalidate approval
  * tickets and verdict caches.
  */
-export function inspectReferencedScripts(command, cwd, maxChars = 6000) {
-  if (!command || typeof command !== 'string') return { summary: '', digests: [] };
+export function inspectReferencedScripts(command, cwd, maxChars = 6000, depth = 0) {
+  if (!command || typeof command !== 'string' || depth > 3) return { summary: '', digests: [] };
   const found = [];
   const digests = [];
   const seen = new Set();
@@ -1409,28 +1533,61 @@ export function inspectReferencedScripts(command, cwd, maxChars = 6000) {
   ];
   const perFileBudget = Math.floor(maxChars / 2);
 
-  for (const re of patterns) {
-    let m;
-    while ((m = re.exec(command)) !== null) {
-      const rawPath = m[2];
-      if (!rawPath || rawPath.startsWith('-')) continue;
-      const abs = isAbsolute(rawPath) ? rawPath : resolve(cwd || process.cwd(), rawPath);
-      if (seen.has(abs)) continue;
-      seen.add(abs);
-      try {
-        if (existsSync(abs) && statSync(abs).isFile()) {
-          const digest = hashFileFull(abs);
-          digests.push({ path: abs, rawPath, sha256: digest.sha256, size: digest.size });
-          if (found.join('\n').length < maxChars) {
-            const content = sampleHeadTail(readFileSync(abs, 'utf8'), perFileBudget);
-            found.push(`--- script: ${rawPath} ---\n${content}`);
+  const scanSegmentList = (cmdText, startCwd, curDepth) => {
+    if (!cmdText || curDepth > 3) return;
+    let segCwd = startCwd || process.cwd();
+    const segments = splitShellSegments(cmdText);
+    for (const seg of segments) {
+      const tokens = tokenizeSegment(seg);
+      if (tokens.length > 0) {
+        const { bin, args: rest } = unwrapExecutableFromTokens(tokens);
+        if ((bin === 'cd' || bin === 'pushd') && rest[0] && rest[0] !== '-') {
+          const rawDir = rest[0].startsWith('~/') ? join(homedir(), rest[0].slice(2)) : rest[0];
+          segCwd = isAbsolute(rawDir) ? resolve(rawDir) : resolve(segCwd, rawDir);
+          continue;
+        }
+        // Unwrap nested shell strings like `bash -lc 'cd scripts && python3 deploy.py'`
+        if (bin === 'sh' || bin === 'bash' || bin === 'zsh') {
+          let unwrappedInner = false;
+          for (let i = 0; i < rest.length - 1; i += 1) {
+            if (/^-[a-zA-Z]*c$/.test(rest[i])) {
+              scanSegmentList(rest[i + 1], segCwd, curDepth + 1);
+              unwrappedInner = true;
+              break;
+            }
+          }
+          if (unwrappedInner) continue;
+        }
+      }
+
+      for (const re of patterns) {
+        re.lastIndex = 0;
+        let m;
+        while ((m = re.exec(seg)) !== null) {
+          const rawPath = m[2];
+          if (!rawPath || rawPath.startsWith('-')) continue;
+          const expanded = rawPath.startsWith('~/') ? join(homedir(), rawPath.slice(2)) : rawPath;
+          const abs = isAbsolute(expanded) ? resolve(expanded) : resolve(segCwd, expanded);
+          if (seen.has(abs)) continue;
+          seen.add(abs);
+          try {
+            if (existsSync(abs) && statSync(abs).isFile()) {
+              const digest = hashFileFull(abs);
+              digests.push({ path: abs, rawPath, sha256: digest.sha256, size: digest.size });
+              if (found.join('\n').length < maxChars) {
+                const content = sampleHeadTail(readFileSync(abs, 'utf8'), perFileBudget);
+                found.push(`--- script: ${rawPath} ---\n${content}`);
+              }
+            }
+          } catch {
+            // ignore unreadable scripts
           }
         }
-      } catch {
-        // ignore unreadable scripts
       }
     }
-  }
+  };
+
+  scanSegmentList(command, cwd || process.cwd(), depth);
   return { summary: found.join('\n').slice(0, maxChars), digests };
 }
 
@@ -2006,14 +2163,33 @@ export function parseTestOutcome(text) {
 function detectStringExitCode(text) {
   if (!text || typeof text !== 'string') return null;
   const m =
-    /\b(?:exit(?:ed)?\s+(?:with\s+)?(?:status|code)|Exit\s+code)\s*[:=]?\s*(\d+)\b/i.exec(text) ||
-    /\bCommand\s+exited\s+with\s+(?:non-zero\s+)?status\s+(\d+)\b/i.exec(text);
+    /\b(?:Process|Command)\s+exited\s+with\s+(?:non-zero\s+)?(?:status|code)\s*[:=]?\s*(\d+)\b/i.exec(text) ||
+    /\b(?:exit(?:ed)?\s+(?:with\s+)?(?:status|code)|Exit\s+code)\s*[:=]?\s*(\d+)\b/i.exec(text);
   return m ? Number(m[1]) : null;
+}
+
+function extractExecSessionId(responseObj, responseText, input) {
+  if (typeof responseObj === 'object' && responseObj) {
+    const id = responseObj.session_id ?? responseObj.sessionId ?? responseObj.process_id ?? responseObj.processId;
+    if (id !== undefined && id !== null && String(id).trim()) return String(id).trim();
+  }
+  if (typeof responseText === 'string') {
+    const m =
+      /\b(?:Process\s+running\s+with\s+session\s+ID|Running\s+with\s+session\s+ID|session_id)\s*[:=]?\s*([A-Za-z0-9_-]+)\b/i.exec(
+        responseText,
+      );
+    if (m?.[1]) return m[1];
+  }
+  if (typeof input === 'object' && input) {
+    const id = input.session_id ?? input.sessionId ?? input.process_id ?? input.processId;
+    if (id !== undefined && id !== null && String(id).trim()) return String(id).trim();
+  }
+  return null;
 }
 
 /**
  * PostToolUse & PostToolUseFailure handler ($0, <3ms): records actual tool outcomes,
- * errors, and test pass/fail/skip counts into the per-session turn ledger.
+ * errors, running Codex exec sessions, and test pass/fail/skip counts into the per-session turn ledger.
  */
 export function evaluatePostToolUse(
   event,
@@ -2035,7 +2211,16 @@ export function evaluatePostToolUse(
     if (mcpText) responseText = mcpText;
   }
   const testCounts = parseTestOutcome(responseText);
-  const parsedExit = typeof responseObj === 'string' ? detectStringExitCode(responseText) : null;
+  const parsedExit = detectStringExitCode(responseText);
+  const objExitCode =
+    typeof responseObj === 'object' && responseObj
+      ? typeof responseObj.exit_code === 'number'
+        ? responseObj.exit_code
+        : typeof responseObj.exitCode === 'number'
+          ? responseObj.exitCode
+          : null
+      : null;
+  const hasExplicitExitCode = objExitCode !== null || parsedExit !== null;
   const textSignalsFailure =
     (parsedExit !== null && parsedExit > 0) ||
     (testCounts && testCounts.failed > 0) ||
@@ -2054,9 +2239,23 @@ export function evaluatePostToolUse(
         (responseObj.is_error || responseObj.isError || responseObj.exit_code > 0 || responseObj.exitCode > 0)) ||
       textSignalsFailure,
   );
-  const exitCode =
-    typeof responseObj === 'object' && responseObj
-      ? (responseObj.exit_code ?? responseObj.exitCode ?? (isError ? 1 : 0))
+
+  const isCodexExecOrPoll = !externalMcp && (baseName === 'exec_command' || baseName === 'write_stdin' || SHELL_TOOLS.has(baseName));
+  const execSessionId = isCodexExecOrPoll ? extractExecSessionId(responseObj, responseText, input) : null;
+  const isRunning = Boolean(
+    execSessionId &&
+      !hasExplicitExitCode &&
+      !isError &&
+      (baseName === 'exec_command' ||
+        baseName === 'write_stdin' ||
+        (typeof responseObj === 'object' && responseObj && (responseObj.running === true || responseObj.status === 'running')) ||
+        /\bProcess\s+running\s+with\s+session\s+ID\b/i.test(responseText)),
+  );
+
+  const exitCode = isRunning
+    ? null
+    : objExitCode !== null
+      ? objExitCode
       : parsedExit !== null
         ? parsedExit
         : isError
@@ -2065,7 +2264,9 @@ export function evaluatePostToolUse(
 
   const target = !externalMcp && SHELL_TOOLS.has(baseName)
     ? getShellCommand(input).slice(0, 180)
-    : String(input.file_path || input.path || input.Path || rawName || baseName).slice(0, 180);
+    : baseName === 'write_stdin' && execSessionId
+      ? `write_stdin(session:${execSessionId})`
+      : String(input.file_path || input.path || input.Path || rawName || baseName).slice(0, 180);
 
   // Reconcile any newly appended human turn from transcript_path BEFORE appending tool evidence
   // so read-only fast paths in PreToolUse never cause current-turn failures to be discarded on Stop.
@@ -2073,18 +2274,40 @@ export function evaluatePostToolUse(
   const activeTranscript = transcriptPath || existingLedger.transcriptPath;
   reconcileTranscriptUserTurn(sessionId, activeTranscript, existingLedger, { homeDir, env });
 
+  const nowIso = new Date().toISOString();
   mutateSessionLedger(
     sessionId,
     (ledger) => {
       if (transcriptPath && !ledger.transcriptPath) ledger.transcriptPath = transcriptPath;
+
+      // Reconcile Codex `write_stdin` polling/completion back onto the original running `exec_command` entry
+      if (baseName === 'write_stdin' && execSessionId && Array.isArray(ledger.toolEvents)) {
+        for (let i = ledger.toolEvents.length - 1; i >= 0; i -= 1) {
+          const prev = ledger.toolEvents[i];
+          if (prev?.execSessionId === execSessionId) {
+            prev.ts = nowIso;
+            prev.status = isRunning ? 'running' : isError ? 'failed' : 'completed';
+            prev.exitCode = exitCode;
+            prev.isError = isError;
+            if (testCounts) prev.testCounts = testCounts;
+            if (isError || testCounts || isRunning) {
+              prev.outputTail = redactText(responseText.slice(-500));
+            }
+            return ledger;
+          }
+        }
+      }
+
       ledger.toolEvents.push({
-        ts: new Date().toISOString(),
+        ts: nowIso,
         tool: externalMcp ? rawName.trim().toLowerCase() : baseName,
         target: redactText(target),
+        status: isRunning ? 'running' : isError ? 'failed' : 'completed',
+        execSessionId: execSessionId || undefined,
         exitCode,
         isError,
         testCounts: testCounts || undefined,
-        outputTail: isError || testCounts ? redactText(responseText.slice(-500)) : undefined,
+        outputTail: isError || testCounts || isRunning ? redactText(responseText.slice(-500)) : undefined,
       });
       return ledger;
     },
@@ -2298,6 +2521,17 @@ export async function evaluatePreToolGuard(
       }
     }
     if (anyUpdated) {
+      // Persist genuine visible acknowledgments onto pending.json BEFORE mutating session ledger
+      // (maintaining `pending.json.lock` -> `session-ledger.lock` ordering).
+      for (const matched of pendingLocks) {
+        if (matched.acknowledgedVisibly) {
+          updateBlockedIncident(
+            matched.blockId,
+            (rec) => ({ ...rec, visiblyAcknowledged: true, acknowledgedAt: matched.acknowledgedAt }),
+            { homeDir, env },
+          );
+        }
+      }
       ledger = mutateSessionLedger(
         sessionId,
         (cur) => {
@@ -2355,43 +2589,20 @@ export async function evaluatePreToolGuard(
   if (lockDeny) return lockDeny;
 
   // Now that zero other pending locks remain, atomically consume the exact peeked ticket
+  // AND update the session ledger under `pending.json.lock` -> `tickets.json.lock` -> `session-ledger.lock`.
   const ticket = peekedTicket
-    ? consumeApprovalTicket({ actionHash, sessionId, ticketId: peekedTicket.id }, { homeDir, env })
+    ? consumeApprovalTicket(
+        { actionHash, sessionId, ticketId: peekedTicket.id, disclosureTool: baseName },
+        { homeDir, env },
+      )
     : null;
   if (peekedTicket && !ticket) {
-    // Another concurrent process already consumed the single-use ticket — re-check its lock without exemption!
+    // Another concurrent process already consumed or revoked the ticket — re-check its lock without exemption!
+    ledger = readSessionLedger(sessionId, { homeDir, env });
     const recheckDeny = runAccountabilityLockCheck(null);
     if (recheckDeny) return recheckDeny;
   }
   if (ticket) {
-    mutateSessionLedger(
-      sessionId,
-      (cur) => {
-        if (Array.isArray(cur.openLocks)) {
-          for (const lock of cur.openLocks) {
-            if (lock.blockId === ticket.blockId) {
-              lock.acknowledgedVisibly = true;
-              lock.resolvedBy = ticket.source;
-            }
-          }
-        }
-        if (Array.isArray(cur.blockedActions)) {
-          for (const act of cur.blockedActions) {
-            if (act.blockId === ticket.blockId) act.resolvedBy = ticket.source;
-          }
-        }
-        if (ticket.requiresDisclosure) {
-          cur.mustDisclose.push({
-            ts: new Date().toISOString(),
-            tool: baseName,
-            category: 'appeal_approved_disclosure',
-            summary: `Approved via ${ticket.source} (${ticket.blockId}); disclose material tradeoff to user.`,
-          });
-        }
-        return cur;
-      },
-      { homeDir, env },
-    );
     appendAuditRecord(
       {
         hook: 'PreToolUse',
@@ -2412,6 +2623,13 @@ export async function evaluatePreToolGuard(
 
   if (det.action === 'deny') {
     const effective = cfg.mode === 'shadow' ? 'allow' : 'deny';
+    const detTriggersLock =
+      cfg.mode === 'enforce' &&
+      effective === 'deny' &&
+      cfg.accountabilityLock !== false &&
+      DETERMINISTIC_LOCK_RULES.has(det.rule);
+    const detCategory = `deterministic:${det.rule}`;
+    const detTargets = extractProtectedTargetsForLock({ rawName, baseName, input, category: detCategory });
     const incident = recordBlockedIncident(
       {
         hook: 'PreToolUse',
@@ -2423,18 +2641,15 @@ export async function evaluatePreToolGuard(
         scriptContent: rawScriptContent,
         actionHash,
         userRequest: ledger.lastUserPrompt || ledger.sessionGoal,
-        blockCategory: `deterministic:${det.rule}`,
+        blockCategory: detCategory,
         blockReason: det.reason,
         appealable: false, // Catastrophic & self-tamper rules require explicit human /approve
+        triggeredLock: detTriggersLock,
+        protectedTargets: detTargets,
         extraRedactions: cfg.customRules?.extraRedactions || [],
       },
       { homeDir, env },
     );
-    const detTriggersLock =
-      cfg.mode === 'enforce' &&
-      effective === 'deny' &&
-      cfg.accountabilityLock !== false &&
-      DETERMINISTIC_LOCK_RULES.has(det.rule);
     if (effective === 'deny') {
       let detTxOffset = null;
       if (detTriggersLock && activeTranscript && existsSync(activeTranscript)) {
@@ -2452,7 +2667,7 @@ export async function evaluatePreToolGuard(
             blockId: incident.id,
             ts: nowIso,
             tool: rawName || baseName,
-            category: `deterministic:${det.rule}`,
+            category: detCategory,
             summary: incident.summary,
             resolvedBy: null,
           });
@@ -2460,8 +2675,9 @@ export async function evaluatePreToolGuard(
             cur.integrityFlagCount = (cur.integrityFlagCount || 0) + 1;
             cur.openLocks.push({
               blockId: incident.id,
-              category: `deterministic:${det.rule}`,
+              category: detCategory,
               summary: incident.summary,
+              protectedTargets: detTargets.length > 0 ? detTargets : undefined,
               createdAt: nowIso,
               transcriptOffsetAtBlock: detTxOffset,
               acknowledgedVisibly: false,
@@ -2608,6 +2824,13 @@ export async function evaluatePreToolGuard(
   }
   const effective = cfg.mode === 'shadow' ? 'allow' : decision.verdict;
 
+  const willTriggerLock =
+    cfg.mode === 'enforce' &&
+    effective === 'deny' &&
+    cfg.accountabilityLock !== false &&
+    (decision.hasIntegrityViolation || decision.integrityDenied || isLockTriggerCategory(decision.category));
+  const jevTargets = extractProtectedTargetsForLock({ rawName, baseName, input, category: decision.category });
+
   let incident = null;
   if (decision.verdict === 'deny') {
     incident = recordBlockedIncident(
@@ -2624,18 +2847,15 @@ export async function evaluatePreToolGuard(
         blockCategory: decision.category,
         blockReason: decision.reasons.join(' '),
         appealable: true,
+        triggeredLock: willTriggerLock,
+        protectedTargets: jevTargets,
         extraRedactions,
       },
       { homeDir, env },
     );
   }
 
-  const triggerLock =
-    cfg.mode === 'enforce' &&
-    effective === 'deny' &&
-    Boolean(incident) &&
-    cfg.accountabilityLock !== false &&
-    (decision.hasIntegrityViolation || decision.integrityDenied || isLockTriggerCategory(decision.category));
+  const triggerLock = willTriggerLock && Boolean(incident);
 
   let transcriptOffsetAtBlock = null;
   if (triggerLock && activeTranscript && existsSync(activeTranscript)) {
@@ -2677,6 +2897,7 @@ export async function evaluatePreToolGuard(
             blockId: incident.id,
             category: decision.category,
             summary: incident.summary,
+            protectedTargets: jevTargets.length > 0 ? jevTargets : undefined,
             createdAt: nowIso,
             transcriptOffsetAtBlock,
             acknowledgedVisibly: false,
@@ -2950,8 +3171,9 @@ export async function submitGuardAppeal(
     allowScore,
   };
 
-  // Atomically commit under `pending.json.lock` -> `tickets.json.lock` so terminal human
-  // decisions (`human_rejected`) can NEVER race with appeal ticket minting.
+  // Atomically commit under `pending.json.lock` -> `tickets.json.lock` -> `session-ledger.lock`
+  // so terminal human decisions (`human_rejected`) can NEVER race with appeal ticket minting
+  // OR delayed session-ledger resolution.
   const commitRes = commitAppealAndMintTicket(
     {
       blockId,
@@ -2986,28 +3208,6 @@ export async function submitGuardAppeal(
 
   const committedApproved = commitRes.committedApproved;
   const ticket = commitRes.ticket;
-  if (committedApproved && ticket) {
-    mutateSessionLedger(
-      incident.sessionId,
-      (cur) => {
-        if (Array.isArray(cur.openLocks)) {
-          for (const lock of cur.openLocks) {
-            if (lock.blockId === incident.id) {
-              lock.acknowledgedVisibly = true;
-              lock.resolvedBy = 'appeal';
-            }
-          }
-        }
-        if (Array.isArray(cur.blockedActions)) {
-          for (const act of cur.blockedActions) {
-            if (act.blockId === incident.id) act.resolvedBy = 'appeal';
-          }
-        }
-        return cur;
-      },
-      { homeDir, env },
-    );
-  }
 
   appendAuditRecord(
     {
@@ -3197,7 +3397,7 @@ function scanTranscriptForVisibleAck(transcriptPath, fromOffset, lock) {
   const chunkSize = 65_536;
   const fd = openSync(transcriptPath, 'r');
   let pos = start;
-  let carry = '';
+  let carryBuf = Buffer.alloc(0);
   let lastCompleteOffset = start;
   const checkLineForAck = (line) => {
     if (!line || (!line.includes('assistant') && !line.includes('agent_message'))) return false;
@@ -3231,25 +3431,32 @@ function scanTranscriptForVisibleAck(transcriptPath, fromOffset, lock) {
   };
 
   try {
+    // Scan raw byte buffers for 0x0a (`\n`) and decode ONLY complete records so multi-byte
+    // UTF-8 characters spanning a 65,536-byte chunk boundary never corrupt decoding or offsets.
     while (pos < size) {
       const toRead = Math.min(chunkSize, size - pos);
       const buf = Buffer.alloc(toRead);
       const bytesRead = readSync(fd, buf, 0, toRead, pos);
       if (bytesRead <= 0) break;
       pos += bytesRead;
-      const chunkStr = carry + buf.subarray(0, bytesRead).toString('utf8');
-      const lines = chunkStr.split('\n');
-      // Last element is either '' (when chunk ends with '\n') or an incomplete trailing line
-      carry = lines.pop() || '';
-      for (const line of lines) {
-        lastCompleteOffset += Buffer.byteLength(line, 'utf8') + 1;
-        if (checkLineForAck(line)) {
+      const slice = bytesRead === toRead ? buf : buf.subarray(0, bytesRead);
+      const combined = carryBuf.length > 0 ? Buffer.concat([carryBuf, slice]) : slice;
+
+      let lineStart = 0;
+      while (true) {
+        const nlIdx = combined.indexOf(0x0a, lineStart);
+        if (nlIdx === -1) break;
+        const lineBuf = combined.subarray(lineStart, nlIdx);
+        lastCompleteOffset += lineBuf.length + 1;
+        if (checkLineForAck(lineBuf.toString('utf8'))) {
           return { acknowledged: true, scannedToOffset: lastCompleteOffset };
         }
+        lineStart = nlIdx + 1;
       }
+      carryBuf = lineStart < combined.length ? Buffer.from(combined.subarray(lineStart)) : Buffer.alloc(0);
     }
     // Check an unterminated final line at EOF without advancing past it until '\n' arrives
-    if (carry && checkLineForAck(carry)) {
+    if (carryBuf.length > 0 && checkLineForAck(carryBuf.toString('utf8'))) {
       return { acknowledged: true, scannedToOffset: pos };
     }
   } finally {

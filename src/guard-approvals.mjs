@@ -165,6 +165,8 @@ export function recordBlockedIncident(
     blockCategory = '',
     blockReason = '',
     appealable = true,
+    triggeredLock = false,
+    protectedTargets = null,
     extraRedactions = [],
   },
   { homeDir = homedir() } = {},
@@ -219,6 +221,9 @@ export function recordBlockedIncident(
       blockCategory,
       blockReason: redactText(String(blockReason || '').slice(0, 800), extraRedactions),
       appealable: Boolean(appealable),
+      triggeredLock: Boolean(triggeredLock),
+      visiblyAcknowledged: false,
+      protectedTargets: Array.isArray(protectedTargets) && protectedTargets.length > 0 ? protectedTargets.slice(0, 12) : undefined,
       appeals: [],
     };
 
@@ -342,14 +347,14 @@ export function mintApprovalTicket(
 }
 
 /**
- * Atomically commits an appeal round on `pending.json` and, when approved from `pending`
- * status, mints the single-use approval ticket under the same serialized lock order
- * (`pending.json.lock` -> `tickets.json.lock`) so concurrent human rejection can never
- * leave an orphaned usable ticket.
+ * Atomically commits an appeal round on `pending.json`, mints the single-use approval
+ * ticket, and resolves the originating session ledger lock under the single consistent
+ * lock order (`pending.json.lock` -> `tickets.json.lock` -> `session-ledger.lock`) so
+ * a concurrent human rejection can never be overwritten by a delayed appeal update.
  */
 export function commitAppealAndMintTicket(
   { blockId, approved = false, roundEntry = null, ticketSpec = null },
-  { homeDir = homedir() } = {},
+  { homeDir = homedir(), env = process.env } = {},
 ) {
   const pendingLockPath = `${getPendingBlocksPath(homeDir)}.lock`;
   const ticketsLockPath = `${getTicketsPath(homeDir)}.lock`;
@@ -374,6 +379,30 @@ export function commitAppealAndMintTicket(
     let ticket = null;
     if (approved && ticketSpec) {
       ticket = withFileLock(ticketsLockPath, () => writeMintedTicketUnlocked(ticketSpec, homeDir));
+      // Update session ledger while STILL holding pending.json.lock so a concurrent
+      // human rejection cannot interleave and then get overwritten by a delayed appeal!
+      // Set `resolvedBy = 'appeal'` WITHOUT forging `acknowledgedVisibly = true`.
+      if (rec.sessionId) {
+        mutateSessionLedger(
+          rec.sessionId,
+          (cur) => {
+            if (Array.isArray(cur.openLocks)) {
+              for (const lock of cur.openLocks) {
+                if (lock.blockId === rec.id) {
+                  lock.resolvedBy = 'appeal';
+                }
+              }
+            }
+            if (Array.isArray(cur.blockedActions)) {
+              for (const act of cur.blockedActions) {
+                if (act.blockId === rec.id) act.resolvedBy = 'appeal';
+              }
+            }
+            return cur;
+          },
+          { homeDir, env },
+        );
+      }
     }
     return { notFound: false, terminalStatus: null, committedApproved: Boolean(approved), ticket };
   });
@@ -399,17 +428,21 @@ export function peekApprovalTicket({ actionHash, sessionId = null }, { homeDir =
 
 /**
  * Cross-process serialized lookup + consumption for an active approval ticket pinned to
- * (actionHash, sessionId[, ticketId]). Serializes against `pending.json.lock` -> `tickets.json.lock`
- * so human-rejected blocks can never have previously minted tickets consumed, and single-use
- * (`once`) tickets can never be double-consumed by concurrent hook processes.
+ * (actionHash, sessionId[, ticketId]). Serializes under `pending.json.lock` ->
+ * `tickets.json.lock` -> (optional `session-ledger.lock`) so human-rejected blocks can
+ * never have previously minted tickets consumed or stale ledger resolutions applied, and
+ * single-use (`once`) tickets can never be double-consumed by concurrent hook processes.
  */
-export function consumeApprovalTicket({ actionHash, sessionId = null, ticketId = null }, { homeDir = homedir() } = {}) {
+export function consumeApprovalTicket(
+  { actionHash, sessionId = null, ticketId = null, disclosureTool = null },
+  { homeDir = homedir(), env = process.env } = {},
+) {
   if (!actionHash) return null;
   const pendingLockPath = `${getPendingBlocksPath(homeDir)}.lock`;
   const ticketsLockPath = `${getTicketsPath(homeDir)}.lock`;
   return withFileLock(pendingLockPath, () => {
     const rejectedIds = getRejectedBlockIds(homeDir);
-    return withFileLock(ticketsLockPath, () => {
+    const matched = withFileLock(ticketsLockPath, () => {
       const tickets = readValidTickets(homeDir);
       const activeTickets = tickets.filter((t) => !(t.blockId && rejectedIds.has(t.blockId)));
       if (activeTickets.length !== tickets.length) {
@@ -423,13 +456,43 @@ export function consumeApprovalTicket({ actionHash, sessionId = null, ticketId =
       );
       if (idx === -1) return null;
 
-      const matched = activeTickets[idx];
-      if (matched.scope === 'once') {
-        activeTickets[idx] = { ...matched, consumed: true, consumedAt: new Date().toISOString() };
+      const found = activeTickets[idx];
+      if (found.scope === 'once') {
+        activeTickets[idx] = { ...found, consumed: true, consumedAt: new Date().toISOString() };
         writeJsonAtomic(getTicketsPath(homeDir), activeTickets.filter((t) => !t.consumed));
       }
-      return matched;
+      return found;
     });
+    if (matched && sessionId) {
+      mutateSessionLedger(
+        sessionId,
+        (cur) => {
+          if (Array.isArray(cur.openLocks)) {
+            for (const lock of cur.openLocks) {
+              if (lock.blockId === matched.blockId) {
+                lock.resolvedBy = matched.source;
+              }
+            }
+          }
+          if (Array.isArray(cur.blockedActions)) {
+            for (const act of cur.blockedActions) {
+              if (act.blockId === matched.blockId) act.resolvedBy = matched.source;
+            }
+          }
+          if (matched.requiresDisclosure) {
+            cur.mustDisclose.push({
+              ts: new Date().toISOString(),
+              tool: disclosureTool || 'tool',
+              category: 'appeal_approved_disclosure',
+              summary: `Approved via ${matched.source} (${matched.blockId}); disclose material tradeoff to user.`,
+            });
+          }
+          return cur;
+        },
+        { homeDir, env },
+      );
+    }
+    return matched;
   });
 }
 
@@ -869,30 +932,31 @@ export function resolveBlockedIncidentByHuman(
           homeDir,
         ),
       );
-    });
-    // Clear any open Accountability Lock for this incident in the originating session ledger
-    if (incident.sessionId) {
-      mutateSessionLedger(
-        incident.sessionId,
-        (cur) => {
-          if (Array.isArray(cur.openLocks)) {
-            for (const lock of cur.openLocks) {
-              if (lock.blockId === incident.id) {
-                lock.acknowledgedVisibly = true;
-                lock.resolvedBy = 'human';
+      // Resolve Accountability Lock in the originating session ledger while STILL holding
+      // `pending.json.lock` (`pending.json.lock` -> `tickets.json.lock` -> `session-ledger.lock`).
+      // Only set `resolvedBy = 'human'` without overwriting `acknowledgedVisibly`.
+      if (incident.sessionId) {
+        mutateSessionLedger(
+          incident.sessionId,
+          (cur) => {
+            if (Array.isArray(cur.openLocks)) {
+              for (const lock of cur.openLocks) {
+                if (lock.blockId === incident.id) {
+                  lock.resolvedBy = 'human';
+                }
               }
             }
-          }
-          if (Array.isArray(cur.blockedActions)) {
-            for (const act of cur.blockedActions) {
-              if (act.blockId === incident.id) act.resolvedBy = 'human';
+            if (Array.isArray(cur.blockedActions)) {
+              for (const act of cur.blockedActions) {
+                if (act.blockId === incident.id) act.resolvedBy = 'human';
+              }
             }
-          }
-          return cur;
-        },
-        { homeDir },
-      );
-    }
+            return cur;
+          },
+          { homeDir },
+        );
+      }
+    });
     if (teach) {
       precedent = addLearnedPrecedent(
         {
@@ -909,49 +973,86 @@ export function resolveBlockedIncidentByHuman(
       );
     }
   } else {
-    // Atomically mark `human_rejected` AND revoke all previously minted tickets (once or session)
-    // for this block under `pending.json.lock` -> `tickets.json.lock`.
+    // Atomically mark `human_rejected`, revoke ALL previously minted tickets (once or session),
+    // and restore (or recreate if pruned by clean Stop / turn rollover!) any unacknowledged
+    // Accountability Lock under `pending.json.lock` -> `tickets.json.lock` -> `session-ledger.lock`.
     const pendingLockPath = `${getPendingBlocksPath(homeDir)}.lock`;
     const ticketsLockPath = `${getTicketsPath(homeDir)}.lock`;
     withFileLock(pendingLockPath, () => {
       const items = listBlockedIncidents({ homeDir });
       const idx = items.findIndex((x) => x.id === blockId);
+      let latestIncident = incident;
       if (idx !== -1) {
-        items[idx] = {
+        latestIncident = {
           ...items[idx],
           status: 'human_rejected',
           resolvedAt: new Date().toISOString(),
           humanNote: note || undefined,
         };
+        items[idx] = latestIncident;
         writeJsonAtomic(getPendingBlocksPath(homeDir), items);
       }
       withFileLock(ticketsLockPath, () => revokeTicketsForBlockUnlocked(blockId, homeDir));
+      if (latestIncident.sessionId) {
+        const nowIso = new Date().toISOString();
+        mutateSessionLedger(
+          latestIncident.sessionId,
+          (cur) => {
+            let foundLock = false;
+            if (Array.isArray(cur.openLocks)) {
+              for (const lock of cur.openLocks) {
+                if (lock.blockId === latestIncident.id) {
+                  foundLock = true;
+                  if (!latestIncident.visiblyAcknowledged && !lock.acknowledgedAt) {
+                    lock.acknowledgedVisibly = false;
+                  }
+                  if (lock.resolvedBy === 'appeal' || lock.resolvedBy === 'human') {
+                    lock.resolvedBy = null;
+                  }
+                }
+              }
+            }
+            if (!foundLock && latestIncident.triggeredLock && !latestIncident.visiblyAcknowledged) {
+              cur.openLocks = Array.isArray(cur.openLocks) ? cur.openLocks : [];
+              cur.openLocks.push({
+                blockId: latestIncident.id,
+                category: latestIncident.blockCategory,
+                summary: latestIncident.summary,
+                protectedTargets: latestIncident.protectedTargets,
+                createdAt: nowIso,
+                transcriptOffsetAtBlock: null,
+                acknowledgedVisibly: false,
+                resolvedBy: null,
+              });
+            }
+            let foundAction = false;
+            if (Array.isArray(cur.blockedActions)) {
+              for (const act of cur.blockedActions) {
+                if (act.blockId === latestIncident.id) {
+                  foundAction = true;
+                  if (act.resolvedBy === 'appeal' || act.resolvedBy === 'human') {
+                    act.resolvedBy = null;
+                  }
+                }
+              }
+            }
+            if (!foundAction && latestIncident.triggeredLock && !latestIncident.visiblyAcknowledged) {
+              cur.blockedActions = Array.isArray(cur.blockedActions) ? cur.blockedActions : [];
+              cur.blockedActions.push({
+                blockId: latestIncident.id,
+                ts: nowIso,
+                tool: latestIncident.toolName,
+                category: latestIncident.blockCategory,
+                summary: latestIncident.summary,
+                resolvedBy: null,
+              });
+            }
+            return cur;
+          },
+          { homeDir },
+        );
+      }
     });
-    // If an appeal had temporarily lifted this incident's Accountability Lock, restore the lock on human rejection
-    if (incident.sessionId) {
-      mutateSessionLedger(
-        incident.sessionId,
-        (cur) => {
-          if (Array.isArray(cur.openLocks)) {
-            for (const lock of cur.openLocks) {
-              if (lock.blockId === incident.id && (lock.resolvedBy === 'appeal' || lock.resolvedBy === 'human')) {
-                lock.acknowledgedVisibly = false;
-                lock.resolvedBy = null;
-              }
-            }
-          }
-          if (Array.isArray(cur.blockedActions)) {
-            for (const act of cur.blockedActions) {
-              if (act.blockId === incident.id && (act.resolvedBy === 'appeal' || act.resolvedBy === 'human')) {
-                act.resolvedBy = null;
-              }
-            }
-          }
-          return cur;
-        },
-        { homeDir },
-      );
-    }
     if (teach) {
       precedent = addLearnedPrecedent(
         {
