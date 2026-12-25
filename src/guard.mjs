@@ -24,6 +24,7 @@
 
 import { createHash } from 'node:crypto';
 import { closeSync, existsSync, openSync, readSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -893,11 +894,22 @@ function commandMutatesProtectedTarget(cmd, targetPathRe, { initialCwd = null, d
       dirTracker.popSubshell();
       continue;
     }
+    if (ev.type === 'op') {
+      dirTracker.onOperator(ev.op);
+      continue;
+    }
     const seg = ev.text;
-    // ALWAYS inspect mutations & redirections against incoming `dirTracker.cwd` BEFORE applying `cd`/`pushd`/`popd`
-    // (the shell opens `cd . > .counsel/guard.json` redirections before executing `cd`!).
-    const incomingCwd = dirTracker.uncertain ? null : dirTracker.cwd;
-    if (segmentMutatesTarget(seg, targetPathRe, depth, incomingCwd, homeDir)) return true;
+    // ALWAYS inspect mutations & redirections against EVERY possible incoming cwd (including
+    // merged conditional branches like `true && cd ~/.config/counsel; rm guard.json`) BEFORE
+    // applying `cd`/`pushd`/`popd`.
+    const candidateCwds = dirTracker.getCandidateCwds();
+    if (candidateCwds.length === 0) {
+      if (segmentMutatesTarget(seg, targetPathRe, depth, null, homeDir)) return true;
+    } else {
+      for (const candidateCwd of candidateCwds) {
+        if (segmentMutatesTarget(seg, targetPathRe, depth, candidateCwd, homeDir)) return true;
+      }
+    }
 
     const { stripped } = parseQuoteAwareRedirections(stripHarmlessRedirects(seg));
     const tokens = tokenizeSegment(stripped);
@@ -1735,29 +1747,108 @@ export function createShellDirTracker({
   initialUncertain = false,
   homeDir = homedir(),
 } = {}) {
+  const cloneStack = (s) => s.map((d) => ({ ...d }));
+  const sameState = (a, b) =>
+    a.cwd === b.cwd &&
+    a.uncertain === b.uncertain &&
+    a.dirStack.length === b.dirStack.length &&
+    a.dirStack.every((d, idx) => d.cwd === b.dirStack[idx].cwd && d.uncertain === b.dirStack[idx].uncertain);
+
   const tracker = {
     cwd: initialCwd,
     hasExplicitAbsoluteCwd: false,
     uncertain: Boolean(initialUncertain),
     dirStack: [],
+    candidateCwds: !initialUncertain && initialCwd ? [initialCwd] : [],
     subshellStack: [],
+    branchBase: null,
+    inConditional: false,
+    possibleExitStates: [],
 
-    pushSubshell() {
-      this.subshellStack.push({
+    snapshot() {
+      return {
         cwd: this.cwd,
         hasExplicitAbsoluteCwd: this.hasExplicitAbsoluteCwd,
         uncertain: this.uncertain,
-        dirStack: this.dirStack.map((d) => ({ ...d })),
+        dirStack: cloneStack(this.dirStack),
+        candidateCwds: [...this.candidateCwds],
+      };
+    },
+
+    restoreState(st) {
+      this.cwd = st.cwd;
+      this.hasExplicitAbsoluteCwd = st.hasExplicitAbsoluteCwd;
+      this.uncertain = st.uncertain;
+      this.dirStack = cloneStack(st.dirStack);
+      this.candidateCwds = [...(st.candidateCwds || (!st.uncertain && st.cwd ? [st.cwd] : []))];
+    },
+
+    getCandidateCwds() {
+      if (!this.uncertain) return this.cwd ? [this.cwd] : [];
+      return this.candidateCwds.slice(0, 8);
+    },
+
+    pushSubshell() {
+      this.subshellStack.push({
+        state: this.snapshot(),
+        branchBase: this.branchBase ? { ...this.branchBase, dirStack: cloneStack(this.branchBase.dirStack) } : null,
+        inConditional: this.inConditional,
+        possibleExitStates: this.possibleExitStates.map((s) => ({ ...s, dirStack: cloneStack(s.dirStack) })),
       });
+      this.branchBase = this.snapshot();
+      this.inConditional = false;
+      this.possibleExitStates = [];
     },
 
     popSubshell() {
       if (this.subshellStack.length === 0) return;
       const prev = this.subshellStack.pop();
-      this.cwd = prev.cwd;
-      this.hasExplicitAbsoluteCwd = prev.hasExplicitAbsoluteCwd;
-      this.uncertain = prev.uncertain;
-      this.dirStack = prev.dirStack;
+      this.restoreState(prev.state);
+      this.branchBase = prev.branchBase;
+      this.inConditional = prev.inConditional;
+      this.possibleExitStates = prev.possibleExitStates;
+    },
+
+    onOperator(op) {
+      if (!this.branchBase) this.branchBase = this.snapshot();
+      if (op === '&&') {
+        // Right side of `&&` executes ONLY if left succeeded; if left failed, the list exits at current state
+        // (or earlier short-circuit states). Track current state as a possible exit at `;` while continuing in current state!
+        this.possibleExitStates.push(this.snapshot());
+        this.inConditional = true;
+        return;
+      }
+      if (op === '||') {
+        // Right side of `||` executes ONLY if left failed; record current state as possible exit if left succeeded,
+        // and evaluate right side from the pre-branch state (`branchBase`).
+        this.possibleExitStates.push(this.snapshot());
+        this.restoreState(this.branchBase);
+        this.inConditional = true;
+        return;
+      }
+      if (op === ';') {
+        if (this.inConditional) {
+          const outcomes = [...this.possibleExitStates, this.snapshot()];
+          const first = outcomes[0];
+          const allMatch = outcomes.every((s) => !s.uncertain && sameState(s, first));
+          if (allMatch) {
+            this.restoreState(first);
+          } else {
+            const mergedCwds = [];
+            for (const o of outcomes) {
+              for (const c of o.candidateCwds || (o.cwd ? [o.cwd] : [])) {
+                if (c && !mergedCwds.includes(c)) mergedCwds.push(c);
+              }
+            }
+            this.uncertain = true;
+            this.hasExplicitAbsoluteCwd = false;
+            this.candidateCwds = mergedCwds.slice(0, 8);
+          }
+        }
+        this.branchBase = this.snapshot();
+        this.inConditional = false;
+        this.possibleExitStates = [];
+      }
     },
 
     resolveChdirs(chdirs, chdirUncertain = false) {
@@ -1788,6 +1879,7 @@ export function createShellDirTracker({
     applyBuiltin(bin, restArgs = [], { inPipeline = false } = {}) {
       if (bin !== 'cd' && bin !== 'pushd' && bin !== 'popd') return false;
       if (inPipeline) return true;
+      if (!this.branchBase) this.branchBase = this.snapshot();
 
       if (bin === 'cd') {
         let dirArg = '';
@@ -1805,17 +1897,22 @@ export function createShellDirTracker({
           this.cwd = homeDir;
           this.hasExplicitAbsoluteCwd = true;
           this.uncertain = false;
+          this.candidateCwds = [this.cwd];
         } else if (dirArg === '-' || /[$`]/.test(expandShellDirToken(dirArg, homeDir))) {
           this.hasExplicitAbsoluteCwd = false;
           this.uncertain = true;
+          this.candidateCwds = [];
         } else {
           const exp = expandShellDirToken(dirArg, homeDir);
           if (isAbsolute(exp)) {
             this.cwd = resolve(exp);
             this.hasExplicitAbsoluteCwd = true;
             this.uncertain = false;
+            this.candidateCwds = [this.cwd];
           } else {
             this.cwd = resolve(this.cwd || process.cwd(), exp);
+            if (!this.uncertain) this.candidateCwds = [this.cwd];
+            else this.candidateCwds = this.candidateCwds.map((c) => resolve(c, exp)).slice(0, 8);
           }
         }
         return true;
@@ -1838,6 +1935,7 @@ export function createShellDirTracker({
           if (this.dirStack.length === 0) {
             this.hasExplicitAbsoluteCwd = false;
             this.uncertain = true;
+            this.candidateCwds = [];
           } else if (!noSwitch) {
             const top = this.dirStack.pop();
             this.dirStack.push({
@@ -1848,10 +1946,12 @@ export function createShellDirTracker({
             this.cwd = top.cwd;
             this.hasExplicitAbsoluteCwd = top.hasExplicitAbsoluteCwd;
             this.uncertain = top.uncertain;
+            this.candidateCwds = !this.uncertain && this.cwd ? [this.cwd] : [];
           }
         } else if (/^[+-]\d+$/.test(dirArg)) {
           this.hasExplicitAbsoluteCwd = false;
           this.uncertain = true;
+          this.candidateCwds = [];
         } else {
           const exp = expandShellDirToken(dirArg, homeDir);
           const nextState = /[$`]/.test(exp)
@@ -1874,6 +1974,7 @@ export function createShellDirTracker({
             this.cwd = nextState.cwd;
             this.hasExplicitAbsoluteCwd = nextState.hasExplicitAbsoluteCwd;
             this.uncertain = nextState.uncertain;
+            this.candidateCwds = !this.uncertain && this.cwd ? [this.cwd] : [];
           }
         }
         return true;
@@ -1884,6 +1985,7 @@ export function createShellDirTracker({
       if (hasRotation || this.dirStack.length === 0) {
         this.hasExplicitAbsoluteCwd = false;
         this.uncertain = true;
+        this.candidateCwds = [];
       } else if (restArgs.includes('-n')) {
         this.dirStack.pop();
       } else {
@@ -1891,21 +1993,72 @@ export function createShellDirTracker({
         this.cwd = prev.cwd;
         this.hasExplicitAbsoluteCwd = prev.hasExplicitAbsoluteCwd;
         this.uncertain = prev.uncertain;
+        this.candidateCwds = !this.uncertain && this.cwd ? [this.cwd] : [];
       }
       return true;
     },
   };
+  tracker.branchBase = tracker.snapshot();
   return tracker;
 }
 
-export function parseShellSegmentsWithSubshells(command) {
-  if (!command || typeof command !== 'string') return [];
+function findMatchingParenEnd(str, openParenIdx) {
+  let depth = 1;
+  let quote = null;
+  let escaped = false;
+  for (let i = openParenIdx + 1; i < str.length; i += 1) {
+    const c = str[i];
+    if (escaped) {
+      escaped = false;
+      continue;
+    }
+    if (c === '\\' && quote !== "'") {
+      escaped = true;
+      continue;
+    }
+    if (quote) {
+      if (c === quote) quote = null;
+      continue;
+    }
+    if (c === "'" || c === '"') {
+      quote = c;
+      continue;
+    }
+    if (c === '(') depth += 1;
+    else if (c === ')') {
+      depth -= 1;
+      if (depth === 0) return i;
+    }
+  }
+  return -1;
+}
+
+function findMatchingBacktickEnd(str, openTickIdx) {
+  let escaped = false;
+  for (let i = openTickIdx + 1; i < str.length; i += 1) {
+    const c = str[i];
+    if (escaped) {
+      escaped = false;
+      continue;
+    }
+    if (c === '\\') {
+      escaped = true;
+      continue;
+    }
+    if (c === '`') return i;
+  }
+  return -1;
+}
+
+export function parseShellSegmentsWithSubshells(command, depth = 0) {
+  if (!command || typeof command !== 'string' || depth > 4) return [];
   const events = [];
   let cur = '';
   let quote = null;
   let escaped = false;
   let paramExpDepth = 0;
   let prevWasPipe = false;
+  let pendingSubstitutions = [];
   // Track the start index of the current synchronous/asynchronous command list within each subshell
   // so any list terminated by standalone `&` is wrapped in `{ type: 'push' } ... { type: 'pop' }`
   // (isolating background `cd /A & git push` and `echo ok && cd /A & git push` identically to Bash!).
@@ -1918,6 +2071,17 @@ export function parseShellSegmentsWithSubshells(command) {
     if (t) events.push({ type: 'seg', text: t, inPipeline: prevWasPipe || nextIsPipe });
     cur = '';
     prevWasPipe = nextIsPipe;
+    if (pendingSubstitutions.length > 0) {
+      const subs = pendingSubstitutions;
+      pendingSubstitutions = [];
+      for (const subCmd of subs) {
+        events.push({ type: 'push' });
+        for (const subEv of parseShellSegmentsWithSubshells(subCmd, depth + 1)) {
+          events.push(subEv);
+        }
+        events.push({ type: 'pop' });
+      }
+    }
   };
 
   for (let i = 0; i < command.length; i += 1) {
@@ -1944,6 +2108,28 @@ export function parseShellSegmentsWithSubshells(command) {
       continue;
     }
     if (quote) {
+      // Inside DOUBLE quotes (`"`), Bash STILL executes `$(...)` and backtick command substitutions!
+      // Single quotes (`'`) are strictly literal.
+      if (quote === '"' && ch === '$' && next === '(') {
+        const closeIdx = findMatchingParenEnd(command, i + 1);
+        if (closeIdx !== -1) {
+          const inner = command.slice(i + 2, closeIdx);
+          if (inner.trim()) pendingSubstitutions.push(inner);
+          cur += command.slice(i, closeIdx + 1);
+          i = closeIdx;
+          continue;
+        }
+      }
+      if (quote === '"' && ch === '`') {
+        const closeIdx = findMatchingBacktickEnd(command, i);
+        if (closeIdx !== -1) {
+          const inner = command.slice(i + 1, closeIdx);
+          if (inner.trim()) pendingSubstitutions.push(inner);
+          cur += command.slice(i, closeIdx + 1);
+          i = closeIdx;
+          continue;
+        }
+      }
       cur += ch;
       if (ch === quote) quote = null;
       continue;
@@ -1952,6 +2138,17 @@ export function parseShellSegmentsWithSubshells(command) {
       cur += ch;
       quote = ch;
       continue;
+    }
+    // Unquoted backtick command substitution `` `cmd` `` runs in an isolated subshell
+    if (ch === '`') {
+      const closeIdx = findMatchingBacktickEnd(command, i);
+      if (closeIdx !== -1) {
+        const inner = command.slice(i + 1, closeIdx);
+        if (inner.trim()) pendingSubstitutions.push(inner);
+        cur += command.slice(i, closeIdx + 1);
+        i = closeIdx;
+        continue;
+      }
     }
     // Preserve shell parameter expansions (`${HOME}/.config/counsel/guard.json`) inside the current word
     if (ch === '$' && next === '{') {
@@ -1970,6 +2167,7 @@ export function parseShellSegmentsWithSubshells(command) {
     if (ch === '#' && (cur.length === 0 || /[\s;&|(){}\n]/.test(command[i - 1]))) {
       while (i < command.length && command[i] !== '\n') i += 1;
       flush(false);
+      events.push({ type: 'op', op: ';' });
       resetListStart();
       continue;
     }
@@ -1982,6 +2180,7 @@ export function parseShellSegmentsWithSubshells(command) {
     }
     if (ch === ')') {
       flush(false);
+      events.push({ type: 'op', op: ';' });
       events.push({ type: 'pop' });
       if (listStartStack.length > 1) listStartStack.pop();
       continue;
@@ -1993,21 +2192,25 @@ export function parseShellSegmentsWithSubshells(command) {
       (i + 1 >= command.length || /[\s;&|()\n]/.test(command[i + 1]))
     ) {
       flush(false);
+      events.push({ type: 'op', op: ';' });
       resetListStart();
       continue;
     }
     if (ch === ';' || ch === '\n') {
       flush(false);
+      events.push({ type: 'op', op: ';' });
       resetListStart();
       continue;
     }
     if (ch === '&' && next === '&') {
       flush(false);
+      events.push({ type: 'op', op: '&&' });
       i += 1;
       continue;
     }
     if (ch === '|' && next === '|') {
       flush(false);
+      events.push({ type: 'op', op: '||' });
       i += 1;
       continue;
     }
@@ -2031,6 +2234,7 @@ export function parseShellSegmentsWithSubshells(command) {
       const startIdx = listStartStack[listStartStack.length - 1];
       if (events.length > startIdx) {
         events.splice(startIdx, 0, { type: 'push' });
+        events.push({ type: 'op', op: ';' });
         events.push({ type: 'pop' });
       }
       resetListStart();
@@ -2039,6 +2243,7 @@ export function parseShellSegmentsWithSubshells(command) {
     cur += ch;
   }
   flush(false);
+  events.push({ type: 'op', op: ';' });
   return events;
 }
 
@@ -2080,6 +2285,10 @@ export function inspectReferencedScripts(command, cwd, maxChars = 6000, depth = 
         dirTracker.popSubshell();
         continue;
       }
+      if (ev.type === 'op') {
+        dirTracker.onOperator(ev.op);
+        continue;
+      }
       const seg = ev.text;
       const { stripped: segNoRedir } = parseQuoteAwareRedirections(stripHarmlessRedirects(seg));
       const tokens = tokenizeSegment(segNoRedir);
@@ -2118,7 +2327,7 @@ export function inspectReferencedScripts(command, cwd, maxChars = 6000, depth = 
         const isShellRunner = bin === 'bash' || bin === 'sh' || bin === 'zsh' || bin === 'source' || bin === '.';
         const isOtherRunner = bin === 'ruby' || bin === 'perl';
 
-        const collectNodePreload = (rawPreload) => {
+        const collectNodePreload = (rawPreload, isCommonJsRequire = false) => {
           if (!rawPreload || typeof rawPreload !== 'string') {
             cacheable = false;
             return;
@@ -2129,22 +2338,43 @@ export function inspectReferencedScripts(command, cwd, maxChars = 6000, depth = 
           }
           if (/^node:/i.test(rawPreload)) return;
           let candidate = rawPreload;
+          let isFileUrl = false;
           if (/^file:\/\//i.test(candidate)) {
             try {
               candidate = fileURLToPath(candidate);
+              isFileUrl = true;
             } catch {
               cacheable = false;
               return;
             }
           }
-          const looksLocal =
-            candidate.startsWith('.') ||
+          // Distinguish explicit filesystem paths (`./`, `../`, `/`, `~/`, `file://`) from bare
+          // or subpath package specifiers (`dotenv/config`, `@scope/pkg/register`, `tsx`).
+          const isExplicitFsPath =
+            isFileUrl ||
+            candidate === '.' ||
+            candidate === '..' ||
+            candidate.startsWith('./') ||
+            candidate.startsWith('../') ||
             candidate.startsWith('/') ||
-            candidate.startsWith('~/') ||
-            candidate.includes('/') ||
-            scriptExtRe.test(candidate);
-          if (!looksLocal) {
-            // Bare package specifier (e.g. `dotenv/config` or `tsx`) cannot be statically fingerprinted cleanly
+            candidate.startsWith('~/');
+          if (!isExplicitFsPath) {
+            if (effectiveCwdUncertain) {
+              cacheable = false;
+              return;
+            }
+            if (isCommonJsRequire) {
+              try {
+                const reqFromCwd = createRequire(join(effectiveSegCwd, '__counsel_resolve__.cjs'));
+                const resolvedMod = reqFromCwd.resolve(candidate);
+                if (resolvedMod && isAbsolute(resolvedMod) && existsSync(resolvedMod) && statSync(resolvedMod).isFile()) {
+                  candidateScripts.push(resolvedMod);
+                  return;
+                }
+              } catch {
+                // Unresolvable package specifier -> disable ticket & cache reuse
+              }
+            }
             cacheable = false;
             return;
           }
@@ -2188,14 +2418,17 @@ export function inspectReferencedScripts(command, cwd, maxChars = 6000, depth = 
               break;
             }
             if (isNodeBin && nodePreloadFlags.has(tok)) {
-              collectNodePreload(rest[i + 1]);
+              collectNodePreload(rest[i + 1], tok === '-r' || tok === '--require');
               i += 1;
               continue;
             }
             if (isNodeBin) {
               const eqMatch = nodePreloadEqPrefixes.find((p) => tok.startsWith(p));
               if (eqMatch) {
-                collectNodePreload(tok.slice(eqMatch.length));
+                collectNodePreload(
+                  tok.slice(eqMatch.length),
+                  eqMatch === '-r=' || eqMatch === '--require=',
+                );
                 continue;
               }
             }
@@ -3007,8 +3240,37 @@ export function evaluatePostToolUse(
       diagnosticBodyText,
     );
 
+  const structuredStatus =
+    isStructuredObj && typeof responseObj.status === 'string' ? responseObj.status.trim().toLowerCase() : '';
+  const hasExplicitTerminalStatus = Boolean(
+    isStructuredObj &&
+      (responseObj.running === false ||
+        responseObj.done === true ||
+        responseObj.completed === true ||
+        [
+          'completed',
+          'complete',
+          'done',
+          'exited',
+          'finished',
+          'failed',
+          'error',
+          'cancelled',
+          'canceled',
+          'stopped',
+          'terminated',
+          'killed',
+          'timeout',
+          'timed_out',
+        ].includes(structuredStatus)),
+  );
+  const hasStructuredFailureStatus = Boolean(
+    isStructuredObj &&
+      ['failed', 'error', 'cancelled', 'canceled', 'killed', 'timeout', 'timed_out'].includes(structuredStatus),
+  );
   const hasTerminalFailureFlag = Boolean(
     forceError ||
+      hasStructuredFailureStatus ||
       event?.hook_event_name === 'PostToolUseFailure' ||
       event?.is_error ||
       event?.isError ||
@@ -3018,10 +3280,12 @@ export function evaluatePostToolUse(
   const isCodexExecOrPoll = !externalMcp && (baseName === 'exec_command' || baseName === 'write_stdin' || SHELL_TOOLS.has(baseName));
   const execSessionId = isCodexExecOrPoll ? extractExecSessionId(baseName, responseObj, envelopeOnlyText, input) : null;
   // Determine running lifecycle from authoritative running/completion metadata INDEPENDENTLY of
-  // intermediate failure/exit-code text inside command stdout.
+  // intermediate failure/exit-code text inside command stdout. Explicit terminal status (`running: false`,
+  // `status: 'completed'|'failed'|'cancelled'`) ALWAYS overrides the session-ID running fallback!
   const isRunning = Boolean(
     execSessionId &&
       !hasExplicitExitCode &&
+      !hasExplicitTerminalStatus &&
       !hasTerminalFailureFlag &&
       (hasRunningEnvelope || baseName === 'exec_command' || baseName === 'write_stdin'),
   );
@@ -3030,7 +3294,9 @@ export function evaluatePostToolUse(
     hasTerminalFailureFlag ||
       (authoritativeExitCode !== null
         ? authoritativeExitCode > 0
-        : textSignalsFailure),
+        : hasExplicitTerminalStatus
+          ? false
+          : textSignalsFailure),
   );
 
   const exitCode = isRunning
@@ -3099,6 +3365,17 @@ export function evaluatePostToolUse(
         }
         if (ledger.shellDirByExecSession && execSessionId in ledger.shellDirByExecSession) {
           delete ledger.shellDirByExecSession[execSessionId];
+        }
+      }
+
+      if (isRunning && execSessionId) {
+        ledger.shellDirByExecSession = ledger.shellDirByExecSession || {};
+        if (!ledger.shellDirByExecSession[execSessionId]) {
+          ledger.shellDirByExecSession[execSessionId] = {
+            cwd,
+            uncertain: false,
+            dirStack: [],
+          };
         }
       }
 
@@ -3192,6 +3469,10 @@ export function analyzeShellPublications(
     }
     if (ev.type === 'pop') {
       dirTracker.popSubshell();
+      continue;
+    }
+    if (ev.type === 'op') {
+      dirTracker.onOperator(ev.op);
       continue;
     }
 
@@ -3520,15 +3801,21 @@ export function prepareInteractiveStdin({
       ? String(rawExecId).trim()
       : '_default';
   const ledger = readSessionLedger(hookSessionId, { homeDir, env });
-  const prevPending = String(ledger.pendingStdinByExecSession?.[execKey] || '');
+  const rawPrevPending = String(ledger.pendingStdinByExecSession?.[execKey] || '');
+  const hadPriorOverflow = rawPrevPending === '__COUNSEL_STDIN_OVERFLOW__';
+  const prevPending = hadPriorOverflow ? '' : rawPrevPending;
+  const launchedRunningEvent = Array.isArray(ledger.toolEvents)
+    ? [...ledger.toolEvents].reverse().find((e) => e && e.execSessionId === execKey && e.cwd)
+    : null;
   const savedDir = ledger.shellDirByExecSession?.[execKey] || null;
-  const initialShellCwd = savedDir ? savedDir.cwd : baseCwd;
+  const initialShellCwd = savedDir ? savedDir.cwd : launchedRunningEvent?.cwd || baseCwd;
   const initialShellUncertain = Boolean(savedDir?.uncertain);
   const initialDirStack = Array.isArray(savedDir?.dirStack) ? savedDir.dirStack.map((d) => ({ ...d })) : [];
 
   const hasControlEdit =
     /[\x1b\x08\x7f]/.test(stdinChars) &&
     (prevPending.length > 0 ||
+      hadPriorOverflow ||
       /\b(?:git|gh|push|pr|create|cd|pushd|popd|rm|mv|chmod|chown|sed|perl|python|node|counsel)\b/i.test(
         prevPending + stdinChars,
       ));
@@ -3557,14 +3844,21 @@ export function prepareInteractiveStdin({
     return quote !== "'" && escaped;
   };
 
+  const MAX_PENDING_STDIN_CHARS = 4096;
   const normalizedChars = stdinChars.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
   let completedLines = '';
   let trailingPending = prevPending;
+  let overflowed = hadPriorOverflow;
   for (const ch of normalizedChars) {
     if (ch === '\x03' || ch === '\x15') {
       trailingPending = '';
+      overflowed = false;
       completedLines += '\n';
     } else if (ch === '\n') {
+      if (overflowed) {
+        // Cannot execute a previously overflowed line until explicitly cancelled with Ctrl-C / Ctrl-U
+        break;
+      }
       if (isUnquotedContinuationAtEnd(trailingPending)) {
         // Consume the trailing `\` and newline — the command continues on the next line/chunk!
         trailingPending = trailingPending.slice(0, -1);
@@ -3572,8 +3866,11 @@ export function prepareInteractiveStdin({
         completedLines += `${trailingPending}\n`;
         trailingPending = '';
       }
-    } else {
+    } else if (!overflowed) {
       trailingPending += ch;
+      if (trailingPending.length > MAX_PENDING_STDIN_CHARS) {
+        overflowed = true;
+      }
     }
   }
   const assembledCommand = trailingPending ? `${completedLines}${trailingPending}` : completedLines;
@@ -3594,6 +3891,10 @@ export function prepareInteractiveStdin({
       }
       if (ev.type === 'pop') {
         nextDirTracker.popSubshell();
+        continue;
+      }
+      if (ev.type === 'op') {
+        nextDirTracker.onOperator(ev.op);
         continue;
       }
       const { stripped } = parseQuoteAwareRedirections(stripHarmlessRedirects(ev.text));
@@ -3618,7 +3919,8 @@ export function prepareInteractiveStdin({
       hookSessionId,
       (cur) => {
         cur.pendingStdinByExecSession = cur.pendingStdinByExecSession || {};
-        if (trailingPending) cur.pendingStdinByExecSession[execKey] = trailingPending.slice(-4096);
+        if (overflowed) cur.pendingStdinByExecSession[execKey] = '__COUNSEL_STDIN_OVERFLOW__';
+        else if (trailingPending) cur.pendingStdinByExecSession[execKey] = trailingPending;
         else delete cur.pendingStdinByExecSession[execKey];
         cur.shellDirByExecSession = cur.shellDirByExecSession || {};
         cur.shellDirByExecSession[execKey] = nextShellDir;
@@ -3640,6 +3942,7 @@ export function prepareInteractiveStdin({
     initialShellUncertain,
     nextShellDir,
     hasControlEdit,
+    overflowed,
     commit,
   };
 }
@@ -3701,6 +4004,15 @@ export async function evaluatePreToolGuard(
   const cfg = cfgOverride || loadGuardConfig({ repoRoot, homeDir, env });
   if (cfg.mode === 'off') {
     return allowWithCommit('allow', '');
+  }
+
+  // Reject oversized unterminated interactive `write_stdin` lines (>4096 chars) so prefixes are NEVER silently truncated
+  if (isInteractiveStdin && effectiveStdin?.overflowed) {
+    return formatPreToolHookOutput(
+      client,
+      'deny',
+      `Counsel Guardrail blocked oversized unterminated interactive \`write_stdin\` input (>4096 chars without newline): partial shell lines cannot be truncated safely. Run long commands directly via \`exec_command\` or send Ctrl-C (\`\\x03\`) to clear the prompt.`,
+    );
   }
 
   // Layer 0: Deterministic fast-floor & read-only short-circuit (<0.5ms, zero disk I/O on truly read-only/recovery allows)

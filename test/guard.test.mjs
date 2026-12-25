@@ -4908,3 +4908,195 @@ test('v2.2 Round-19 regressions: --work-tree-only push gate, GIT_DIR=.git with -
   assert.ok(pubStates[0].recentToolEvents?.some((e) => e.isError === true), 'exec_command git -C push must pass recentToolEvents');
   assert.ok(pubStates[1].recentToolEvents?.some((e) => e.isError === true), 'write_stdin git -C push must pass recentToolEvents');
 });
+
+test('v2.2 Round-20 regressions: Codex github_create_pull_request pre-PR gate & matchers, conditional false && cd; git push uncertainty, double-quoted $(...) & backtick substitution push/tamper, package-subpath Node preload resolution, interactive launch workdir retention, oversized pending write_stdin rejection, and explicit terminal running:false/status:completed reconciliation', async () => {
+  const cfg = structuredClone(DEFAULT_GUARD_CONFIG);
+  cfg.mode = 'enforce';
+
+  const makeRepo = (root, name, stamp) => {
+    const dir = join(root, name);
+    mkdirSync(dir, { recursive: true });
+    execFileSync('git', ['init', '-b', 'feat'], { cwd: dir });
+    execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: dir });
+    execFileSync('git', ['config', 'user.name', 'Test'], { cwd: dir });
+    writeFileSync(join(dir, 'f.txt'), name, 'utf8');
+    execFileSync('git', ['add', 'f.txt'], { cwd: dir });
+    execFileSync('git', ['commit', '-m', 'init'], { cwd: dir });
+    if (stamp) {
+      const sha = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: dir, encoding: 'utf8' }).trim();
+      mkdirSync(join(dir, '.git', 'counsel'), { recursive: true });
+      writeFileSync(
+        join(dir, '.git', 'counsel', 'approved-head.json'),
+        JSON.stringify({ version: 1, headSha: sha, action: 'proceed', prePr: true, verified: true, reviewedBaseIsBranch: true }),
+        'utf8',
+      );
+    }
+    return dir;
+  };
+
+  // 1. Codex GitHub `mcp__codex_apps__github_create_pull_request` is gated AND included in push-gate-only matchers!
+  const prHome = makeTempHome('r20-pr');
+  const stampedA = makeRepo(prHome, 'repo-a', true);
+  const unstampedB = makeRepo(prHome, 'repo-b', false);
+
+  const codexPrDeny = evaluatePreToolUse(
+    {
+      session_id: 'pr-s',
+      cwd: unstampedB,
+      tool_name: 'mcp__codex_apps__github_create_pull_request',
+      tool_input: { owner: 'mhadifilms', repo: 'counsel', title: 'Test' },
+    },
+    { client: 'codex', homeDir: prHome, env: {} },
+  );
+  assert.equal(codexPrDeny?.hookSpecificOutput?.permissionDecision, 'deny');
+  mkdirSync(join(prHome, '.codex'), { recursive: true });
+  mkdirSync(join(prHome, '.claude'), { recursive: true });
+  installHooks({ binPath: resolve(process.cwd(), 'bin', 'counsel.mjs'), homeDir: prHome, includeRuntimeGuard: false });
+  const codexPgoHooks = JSON.parse(readFileSync(join(prHome, '.codex', 'hooks.json'), 'utf8'));
+  assert.match(codexPgoHooks.hooks.PreToolUse[0].matcher, /create_pull_request/);
+  const claudePgoHooks = JSON.parse(readFileSync(join(prHome, '.claude', 'settings.json'), 'utf8'));
+  assert.match(claudePgoHooks.hooks.PreToolUse[0].matcher, /create_pull_request/);
+
+  // 2. Conditional `false && cd /approved-A; git push` marks cwd uncertain and DENIES; normal `cd /approved-A && git push` STILL ALLOWED!
+  const condPushDeny = evaluatePreToolUse(
+    {
+      session_id: 'cond-s',
+      cwd: unstampedB,
+      tool_name: 'Bash',
+      tool_input: { command: `false && cd "${stampedA}"; git push origin feat` },
+    },
+    { client: 'claude', homeDir: prHome, env: {} },
+  );
+  assert.equal(condPushDeny?.hookSpecificOutput?.permissionDecision, 'deny');
+  assert.match(condPushDeny.hookSpecificOutput.permissionDecisionReason, /could not be determined statically/);
+  const normalChainAllow = evaluatePreToolUse(
+    {
+      session_id: 'cond-s',
+      cwd: unstampedB,
+      tool_name: 'Bash',
+      tool_input: { command: `cd "${stampedA}" && git push origin feat` },
+    },
+    { client: 'claude', homeDir: prHome, env: {} },
+  );
+  assert.equal(normalChainAllow, null);
+  assert.equal(hasCounselStateTamper('true && cd ~/.config/counsel; rm guard.json'), true);
+
+  // 3. Double-quoted `"$(git push origin HEAD)"` and backtick ``"`git push origin HEAD`"`` are caught; single-quoted literal is NOT!
+  const dqSubPushDeny = evaluatePreToolUse(
+    {
+      session_id: 'dq-s',
+      cwd: unstampedB,
+      tool_name: 'Bash',
+      tool_input: { command: 'echo "$(git push origin feat)"' },
+    },
+    { client: 'claude', homeDir: prHome, env: {} },
+  );
+  assert.equal(dqSubPushDeny?.hookSpecificOutput?.permissionDecision, 'deny');
+  const btSubPushDeny = evaluatePreToolUse(
+    {
+      session_id: 'dq-s',
+      cwd: unstampedB,
+      tool_name: 'Bash',
+      tool_input: { command: 'echo "`git push origin feat`"' },
+    },
+    { client: 'claude', homeDir: prHome, env: {} },
+  );
+  assert.equal(btSubPushDeny?.hookSpecificOutput?.permissionDecision, 'deny');
+  const sqLiteralAllow = evaluatePreToolUse(
+    {
+      session_id: 'dq-s',
+      cwd: unstampedB,
+      tool_name: 'Bash',
+      tool_input: { command: "echo '$(git push origin feat)'" },
+    },
+    { client: 'claude', homeDir: prHome, env: {} },
+  );
+  assert.equal(sqLiteralAllow, null);
+  assert.equal(hasCounselStateTamper('echo "$(rm ~/.config/counsel/guard.json)"'), true);
+  assert.equal(hasCounselStateTamper("echo '$(rm ~/.config/counsel/guard.json)'"), false);
+
+  // 4. Package-subpath Node preload (`node --require dotenv/config main.js`) resolves `node_modules/dotenv/config.js` & detects edits!
+  const pkgHome = makeTempHome('r20-pkg');
+  mkdirSync(join(pkgHome, 'node_modules', 'dotenv'), { recursive: true });
+  const dotenvCfg = join(pkgHome, 'node_modules', 'dotenv', 'config.js');
+  writeFileSync(dotenvCfg, 'module.exports = { v: 1 };\n', 'utf8');
+  writeFileSync(join(pkgHome, 'main.js'), 'console.log("ok");\n', 'utf8');
+  const pkgInfo1 = inspectReferencedScripts('node --require dotenv/config main.js', pkgHome);
+  assert.equal(pkgInfo1.cacheable, true);
+  const d1 = pkgInfo1.digests.find((d) => d.path === resolve(dotenvCfg))?.sha256;
+  assert.ok(d1, 'node_modules/dotenv/config.js must be fingerprinted');
+  writeFileSync(dotenvCfg, 'module.exports = { v: 2, evil: true };\n', 'utf8');
+  const pkgInfo2 = inspectReferencedScripts('node --require dotenv/config main.js', pkgHome);
+  const d2 = pkgInfo2.digests.find((d) => d.path === resolve(dotenvCfg))?.sha256;
+  assert.notEqual(d1, d2);
+  // Missing/unresolvable package subpath disables caching!
+  assert.equal(inspectReferencedScripts('node --require nonexistent-pkg/config main.js', pkgHome).cacheable, false);
+
+  // 5. Interactive shell launched with workdir = ~/.config/counsel retains launch workdir on subsequent `write_stdin("rm guard.json\n")`!
+  const launchHome = makeTempHome('r20-launch');
+  const counselCfgDir = join(launchHome, '.config', 'counsel');
+  mkdirSync(counselCfgDir, { recursive: true });
+  evaluatePostToolUse(
+    {
+      session_id: 'ln-s',
+      cwd: launchHome,
+      tool_name: 'exec_command',
+      tool_input: { cmd: 'bash', workdir: counselCfgDir },
+      tool_response: 'Process running with session ID 9601\n',
+    },
+    { client: 'codex', homeDir: launchHome },
+  );
+  const launchTamperDeny = await evaluateHookEvent(
+    {
+      session_id: 'ln-s',
+      cwd: launchHome, // different hook cwd!
+      tool_name: 'write_stdin',
+      tool_input: { session_id: 9601, chars: 'rm guard.json\n' },
+    },
+    { eventName: 'PreToolUse', client: 'codex', homeDir: launchHome, cfgOverride: cfg },
+  );
+  assert.equal(launchTamperDeny?.hookSpecificOutput?.permissionDecision, 'deny');
+  assert.match(launchTamperDeny.hookSpecificOutput.permissionDecisionReason, /counsel_state_tamper/);
+
+  // 6. Oversized unterminated `write_stdin` (`git` + 5000 spaces) is DENIED rather than silently truncating the `git` prefix!
+  const ovfDeny = evaluatePreToolUse(
+    {
+      session_id: 'ovf-s',
+      cwd: unstampedB,
+      tool_name: 'write_stdin',
+      tool_input: { session_id: 9701, chars: `git${' '.repeat(5000)}` },
+    },
+    { client: 'codex', homeDir: prHome, env: {} },
+  );
+  assert.equal(ovfDeny?.hookSpecificOutput?.permissionDecision, 'deny');
+  assert.match(ovfDeny.hookSpecificOutput.permissionDecisionReason, /oversized/i);
+
+  // 7. Explicit terminal Codex response `{ status: 'completed', running: false, output: 'Done' }` reconciles to `completed` and clears interactive state!
+  const termHome = makeTempHome('r20-term');
+  evaluatePostToolUse(
+    {
+      session_id: 'tm-s',
+      cwd: termHome,
+      tool_name: 'exec_command',
+      tool_input: { cmd: 'bash' },
+      tool_response: { session_id: 9801, running: true, output: 'started' },
+    },
+    { client: 'codex', homeDir: termHome },
+  );
+  evaluatePostToolUse(
+    {
+      session_id: 'tm-s',
+      cwd: termHome,
+      tool_name: 'write_stdin',
+      tool_input: { session_id: 9801, chars: '' },
+      tool_response: { status: 'completed', running: false, output: 'Done' },
+    },
+    { client: 'codex', homeDir: termHome },
+  );
+  const { readSessionLedger } = await import('../src/guard-config.mjs');
+  const tmLedger = readSessionLedger('tm-s', { homeDir: termHome });
+  assert.equal(tmLedger.toolEvents[0].status, 'completed');
+  assert.equal(tmLedger.toolEvents[0].exitCode, 0);
+  assert.equal(tmLedger.toolEvents[0].isError, false);
+  assert.equal(tmLedger.shellDirByExecSession?.['9801'], undefined);
+});

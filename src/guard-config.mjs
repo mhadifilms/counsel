@@ -315,7 +315,7 @@ export function writeSessionLedger(sessionId, ledger, { homeDir = homedir(), env
       ? Object.entries(ledger.pendingStdinByExecSession)
           .filter(([, v]) => typeof v === 'string' && v.length > 0)
           .slice(-20)
-          .map(([k, v]) => [k, v.slice(-4096)])
+          .map(([k, v]) => [k, v.length > 4096 ? '__COUNSEL_STDIN_OVERFLOW__' : v])
       : [];
 
   const rawShellDirs =

@@ -65,7 +65,7 @@ export const GLOBAL_COUNSEL_RULE = `${COUNSEL_MARKER_START}
 ${COUNSEL_MARKER_END}`;
 
 function isPullRequestCreateTool(name) {
-  return /(^|[_.])pull_request_create$/i.test(String(name || '').trim());
+  return /(^|[_.])(?:pull_request_create|create_pull_request)$/i.test(String(name || '').trim());
 }
 
 function isToolCallWrapper(name) {
@@ -214,6 +214,12 @@ export function evaluatePreToolUse(
   } else if (toolBase === 'write_stdin') {
     stagedStdin = prepareInteractiveStdin({ event, toolInput, fallbackCwd, homeDir, env });
     if (stagedStdin) {
+      if (stagedStdin.overflowed) {
+        return finish(
+          'deny',
+          `Counsel Pre-Push Gate blocked oversized unterminated interactive \`write_stdin\` input (>4096 chars without newline): partial shell lines cannot be truncated safely across chunks. Run long commands directly via \`exec_command\` or send Ctrl-C (\`\\x03\`) to clear the prompt.`,
+        );
+      }
       if (stagedStdin.hasControlEdit) {
         return finish(
           'deny',
@@ -241,11 +247,15 @@ export function evaluatePreToolUse(
     (isToolCallWrapper(rawToolName) && isPullRequestCreateTool(toolInput.name))
   ) {
     const innerArgs = isToolCallWrapper(rawToolName) ? toolInput.arguments || {} : toolInput;
+    // GitHub MCP `create_pull_request` passes `repo` as a slug ("counsel"), not a filesystem path;
+    // only use `innerArgs.repo` / `innerArgs.cwd` as targetDir when they are actual directories on disk!
+    const repoPathArg = typeof innerArgs.repo === 'string' && existsSync(innerArgs.repo) ? innerArgs.repo : null;
+    const cwdPathArg = typeof innerArgs.cwd === 'string' && existsSync(innerArgs.cwd) ? innerArgs.cwd : null;
     gatedActions = [
       {
-        action: 'pull_request_create',
+        action: rawToolName || 'pull_request_create',
         kind: 'pr_create',
-        targetDir: innerArgs.repo || innerArgs.cwd || fallbackCwd,
+        targetDir: repoPathArg || cwdPathArg || fallbackCwd,
         chainedWithCommit: false,
       },
     ];
@@ -537,8 +547,8 @@ function upsertAntigravityHooks(filePath, binPath, { includeRuntimeGuard = true 
     PreToolUse: [
       {
         matcher: includeRuntimeGuard
-          ? 'run_command|edit_file|write_file|mcp_t3-code_tool_call|.*pull_request_create'
-          : 'run_command|mcp_t3-code_tool_call|.*pull_request_create',
+          ? 'run_command|edit_file|write_file|mcp_t3-code_tool_call|.*(pull_request_create|create_pull_request)'
+          : 'run_command|mcp_t3-code_tool_call|.*(pull_request_create|create_pull_request)',
         hooks: [
           {
             type: 'command',
@@ -668,8 +678,8 @@ export function installHooks({
     const resolvedHooksTarget = resolveExistingSymlinkTarget(hooksPath);
     const codexPreEntry = {
       matcher: includeRuntimeGuard
-        ? '(^|.*[_.])(Bash|bash|exec|exec_command|write_stdin|shell|shell_command|Edit|Write|MultiEdit|apply_patch|ApplyPatch)$|^mcp__.*|(^|.*(__|\\.))pull_request_create$|(^|.*(__|\\.))tool_call$'
-        : '(^|.*[_.])(Bash|bash|exec|exec_command|write_stdin|shell|shell_command)$|(^|.*(__|\\.))pull_request_create$|(^|.*(__|\\.))tool_call$',
+        ? '(^|.*[_.])(Bash|bash|exec|exec_command|write_stdin|shell|shell_command|Edit|Write|MultiEdit|apply_patch|ApplyPatch)$|^mcp__.*|(^|.*(__|\\.|_))(pull_request_create|create_pull_request)$|(^|.*(__|\\.))tool_call$'
+        : '(^|.*[_.])(Bash|bash|exec|exec_command|write_stdin|shell|shell_command)$|(^|.*(__|\\.|_))(pull_request_create|create_pull_request)$|(^|.*(__|\\.))tool_call$',
       hooks: [
         {
           type: 'command',
@@ -812,7 +822,7 @@ export function installHooks({
   const claudePreEntry = {
     matcher: includeRuntimeGuard
       ? 'Bash|Edit|Write|MultiEdit|NotebookEdit|mcp__.*'
-      : 'Bash|mcp__.*pull_request_create|mcp__t3-code__tool_call',
+      : 'Bash|mcp__.*(pull_request_create|create_pull_request)|mcp__t3-code__tool_call',
     hooks: [
       {
         type: 'command',
