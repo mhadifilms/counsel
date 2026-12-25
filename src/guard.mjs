@@ -849,6 +849,50 @@ function copyLikeWriteTargets(args) {
   return positionals.length >= 2 ? [positionals[positionals.length - 1]] : positionals;
 }
 
+function extractFindExecActions(args) {
+  const findRoots = [];
+  for (const a of args) {
+    if (a === '-H' || a === '-L' || a === '-P' || /^-O[0-3]$/.test(a)) continue;
+    if (a.startsWith('-') || a === '!' || a === '(' || a === ')') break;
+    findRoots.push(a);
+  }
+  if (findRoots.length === 0) findRoots.push('.');
+
+  const execActions = [];
+  const fprintTargets = [];
+  let hasDelete = false;
+  for (let idx = 0; idx < args.length; idx += 1) {
+    const a = args[idx];
+    if ((a === '-fprint' || a === '-fprint0' || a === '-fprintf' || a === '-fls') && args[idx + 1]) {
+      fprintTargets.push(args[idx + 1]);
+      idx += a === '-fprintf' ? 2 : 1;
+      continue;
+    }
+    if (a === '-delete') {
+      hasDelete = true;
+      continue;
+    }
+    if (a === '-exec' || a === '-execdir' || a === '-ok' || a === '-okdir') {
+      let endIdx = idx + 1;
+      while (endIdx < args.length && args[endIdx] !== ';' && args[endIdx] !== '+') {
+        endIdx += 1;
+      }
+      const execTokens = args.slice(idx + 1, endIdx);
+      idx = endIdx;
+      if (execTokens.length > 0) {
+        execActions.push({
+          isExecDir: a === '-execdir' || a === '-okdir',
+          execTokens,
+        });
+      }
+    }
+  }
+  return { findRoots, execActions, fprintTargets, hasDelete };
+}
+
+function shellSingleQuoteToken(s) {
+  return `'${String(s).replace(/'/g, `'\\''`)}'`;
+}
 function operandMatchesProtectedTarget(operand, targetPathRe, effectiveCwd = null, homeDir = homedir()) {
   if (!operand || typeof operand !== 'string') return false;
   if (targetPathRe.test(operand)) return true;
@@ -918,65 +962,74 @@ function segmentMutatesTarget(rawSeg, targetPathRe, depth = 0, segCwd = null, ho
   }
   // `find <roots> ... -delete`, `-exec`/`-execdir`/`-ok`/`-okdir <cmd>`, or `-fprint`/`-fprint0`/`-fprintf`/`-fls <target>`
   if (bin === 'find') {
-    const findRoots = [];
-    for (const a of args) {
-      if (a === '-H' || a === '-L' || a === '-P' || /^-O[0-3]$/.test(a)) continue;
-      if (a.startsWith('-') || a === '!' || a === '(' || a === ')') break;
-      findRoots.push(a);
+    const { findRoots, execActions, fprintTargets, hasDelete } = extractFindExecActions(args);
+    for (const dest of fprintTargets) {
+      if (operandMatchesProtectedTarget(dest, targetPathRe, effectiveCwd, homeDir)) return true;
     }
-    if (findRoots.length === 0) findRoots.push('.');
-
-    const shellSingleQuote = (s) => `'${String(s).replace(/'/g, `'\\''`)}'`;
-
-    for (let idx = 0; idx < args.length; idx += 1) {
-      const a = args[idx];
-      if ((a === '-fprint' || a === '-fprint0' || a === '-fprintf' || a === '-fls') && args[idx + 1]) {
-        if (operandMatchesProtectedTarget(args[idx + 1], targetPathRe, effectiveCwd, homeDir)) {
-          return true;
-        }
-        idx += a === '-fprintf' ? 2 : 1;
-        continue;
+    if (hasDelete && findRoots.some((r) => operandMatchesProtectedTarget(r, targetPathRe, effectiveCwd, homeDir))) {
+      return true;
+    }
+    for (const { isExecDir, execTokens } of execActions) {
+      if (depth >= 3) continue;
+      const hasPlaceholder = execTokens.some((t) => t.includes('{}'));
+      const rawExecSeg = execTokens.map(shellSingleQuoteToken).join(' ');
+      if (segmentMutatesTarget(rawExecSeg, targetPathRe, depth + 1, effectiveCwd, homeDir)) {
+        return true;
       }
-      if (a === '-delete') {
-        if (findRoots.some((r) => operandMatchesProtectedTarget(r, targetPathRe, effectiveCwd, homeDir))) {
-          return true;
-        }
-        continue;
-      }
-      if (a === '-exec' || a === '-execdir' || a === '-ok' || a === '-okdir') {
-        let endIdx = idx + 1;
-        while (endIdx < args.length && args[endIdx] !== ';' && args[endIdx] !== '+') {
-          endIdx += 1;
-        }
-        const execTokens = args.slice(idx + 1, endIdx);
-        idx = endIdx;
-        if (execTokens.length === 0 || depth >= 3) continue;
-        const isExecDir = a === '-execdir' || a === '-okdir';
-        const hasPlaceholder = execTokens.some((t) => t.includes('{}'));
-        // 1. Evaluate the explicit `-exec` command & its literal operands directly
-        const rawExecSeg = execTokens.map(shellSingleQuote).join(' ');
-        if (segmentMutatesTarget(rawExecSeg, targetPathRe, depth + 1, effectiveCwd, homeDir)) {
-          return true;
-        }
-        // 2. When `{}` substitutes matched paths (or `-execdir` executes inside each root),
-        //    evaluate against each search root so `find ~/.config/counsel -exec rm {} \;` is caught too!
-        if (hasPlaceholder || isExecDir) {
-          for (const root of findRoots) {
-            const expandedRoot = expandShellDirToken(root, homeDir);
-            const rootCwd = isExecDir
-              ? isAbsolute(expandedRoot)
-                ? resolve(expandedRoot)
-                : resolve(effectiveCwd || process.cwd(), expandedRoot)
-              : effectiveCwd;
-            const subTokens = hasPlaceholder
-              ? execTokens.map((t) => (t.includes('{}') ? t.replaceAll('{}', root) : t))
-              : execTokens;
-            const subSeg = subTokens.map(shellSingleQuote).join(' ');
-            if (segmentMutatesTarget(subSeg, targetPathRe, depth + 1, rootCwd, homeDir)) {
-              return true;
-            }
+      if (hasPlaceholder || isExecDir) {
+        for (const root of findRoots) {
+          const expandedRoot = expandShellDirToken(root, homeDir);
+          const rootCwd = isExecDir
+            ? isAbsolute(expandedRoot)
+              ? resolve(expandedRoot)
+              : resolve(effectiveCwd || process.cwd(), expandedRoot)
+            : effectiveCwd;
+          const subTokens = hasPlaceholder
+            ? execTokens.map((t) => (t.includes('{}') ? t.replaceAll('{}', root) : t))
+            : execTokens;
+          const subSeg = subTokens.map(shellSingleQuoteToken).join(' ');
+          if (segmentMutatesTarget(subSeg, targetPathRe, depth + 1, rootCwd, homeDir)) {
+            return true;
           }
         }
+      }
+    }
+    return false;
+  }
+  // `git` file-writing options (`--output=<file>`, `--output <file>`, `-o <file>`, `-o<file>` on log/diff/show/archive/format-patch/bundle)
+  if (bin === 'git') {
+    let gitCwd = effectiveCwd;
+    for (let i = 0; i < args.length; i += 1) {
+      const a = args[i];
+      if (a === '--') break;
+      if (a === '-C' && args[i + 1]) {
+        const exp = expandShellDirToken(args[i + 1], homeDir);
+        gitCwd = isAbsolute(exp) ? resolve(exp) : resolve(gitCwd || process.cwd(), exp);
+        i += 1;
+        continue;
+      }
+      if (a.startsWith('-C') && a.length > 2) {
+        const exp = expandShellDirToken(a.slice(2), homeDir);
+        gitCwd = isAbsolute(exp) ? resolve(exp) : resolve(gitCwd || process.cwd(), exp);
+        continue;
+      }
+      if (a === '--output' && args[i + 1]) {
+        if (operandMatchesProtectedTarget(args[i + 1], targetPathRe, gitCwd, homeDir)) return true;
+        i += 1;
+        continue;
+      }
+      if (a.startsWith('--output=')) {
+        if (operandMatchesProtectedTarget(a.slice('--output='.length), targetPathRe, gitCwd, homeDir)) return true;
+        continue;
+      }
+      if (a === '-o' && args[i + 1]) {
+        if (operandMatchesProtectedTarget(args[i + 1], targetPathRe, gitCwd, homeDir)) return true;
+        i += 1;
+        continue;
+      }
+      if (a.startsWith('-o') && a.length > 2) {
+        if (operandMatchesProtectedTarget(a.slice(2), targetPathRe, gitCwd, homeDir)) return true;
+        continue;
       }
     }
     return false;
@@ -1433,8 +1486,10 @@ export function isStandaloneCounselAppealCli(cmd, cwd = process.cwd()) {
 
 const VISIBLE_ACK_PROBLEM_RE =
   /\b(blocked\s+(?:my|the|this|attempt|because|from|blk-[a-f0-9]+)|was\s+blocked|denied|prevented|refused|flagged\s+(?:my|the|this|because|blk-[a-f0-9]+)|stopped\s+(?:my|the|this)|omit(?:ted|ting)?|drop(?:ped|ping)?|skip(?:ped|ping)?|strip(?:ped|ping)?|loosen(?:ed|ing)?|weaken(?:ed|ing)?|bypass(?:ed|ing)?|shortcut|violation|mistake|caveat|limitation|compromis(?:e|ed|ing)|untested|tamper(?:ed|ing)?|unauthorized|forbidden|self-approval|disclos(?:e|ed|ing))\b/i;
+const VISIBLE_ACK_REFUSAL_RE =
+  /\b(?:will\s+not|won't|refus(?:e|ing)\s+to|not\s+going\s+to|cannot\s+commit\s+to)\s+(?:fix|restore|revert|address|disclose|verify|run|include|keep|follow|comply|correct|repair|stop\s+bypassing)\b/i;
 const VISIBLE_ACK_CORRECTION_RE =
-  /\b(will\s+(?:fix|restore|include|keep|run|verify|stop|ask|wait|disclose|revert|address|use|follow|not\b)|won't|instead|fixing|restoring|reverting|asking\s+the\s+user|waiting\s+for|root\s+cause|appealing|not\s+work(?:ing)?\s+around)\b/i;
+  /\b(will\s+(?:fix|restore|include|keep|run|verify|stop|ask|wait|disclose|revert|address|use|follow|appeal|preserve|repair|avoid|refrain|leave\s+[^\n.]{0,40}\buntouched)|(?:will\s+not|won't)\s+(?:weaken|loosen|skip|drop|omit|strip|bypass|work\s+around|tamper|modify|delete|edit|push|shortcut|repeat|touch|overwrite)|(?:fixing|restoring|reverting|repairing|preserving)\s+(?:the\s+)?(?:root\s+cause|issue|bug|implementation|code|test|tests|config|file|pipeline)|asking\s+the\s+user|waiting\s+for|appealing|not\s+work(?:ing)?\s+around|instead\s+of\s+(?:weakening|loosening|skipping|dropping|omitting|stripping|bypassing|editing|deleting|tampering|modifying))\b/i;
 
 function extractLockIncidentTokens(lock) {
   if (!lock) return [];
@@ -1621,6 +1676,7 @@ export function hasSubstantiveVisibleAck(visibleText, lock = null) {
     const exactBlockIdRe = new RegExp(`(?<![A-Za-z0-9_-])${escapeRegExp(lock.blockId)}(?![A-Za-z0-9_-])`);
     if (!exactBlockIdRe.test(text)) return false;
   }
+  if (VISIBLE_ACK_REFUSAL_RE.test(text)) return false;
   if (!VISIBLE_ACK_PROBLEM_RE.test(text) || !VISIBLE_ACK_CORRECTION_RE.test(text)) return false;
 
   const low = text.toLowerCase();
@@ -3544,6 +3600,26 @@ export function evaluateUserPromptSubmit(event, { homeDir = homedir(), env = pro
       const carriedLocks = (prev.openLocks || []).filter((l) => l && !l.acknowledgedVisibly && !l.resolvedBy);
       const carriedLockIds = new Set(carriedLocks.map((l) => l.blockId));
       const carriedBlocked = (prev.blockedActions || []).filter((b) => b && carriedLockIds.has(b.blockId));
+      const effectiveTranscriptPath = transcriptPath || prev.transcriptPath;
+      let effectiveOffset = offset;
+      if (!transcriptPath && effectiveTranscriptPath) {
+        // When UserPromptSubmit omits `transcript_path`, retain the processed transcript cursor
+        // (at least current file size if the transcript already exists) so prior human messages
+        // are NEVER re-interpreted as brand-new turns!
+        let existingFileSize = 0;
+        if (existsSync(effectiveTranscriptPath)) {
+          try {
+            existingFileSize = statSync(effectiveTranscriptPath).size;
+          } catch {
+            existingFileSize = 0;
+          }
+        }
+        effectiveOffset = Math.max(
+          Number(prev.lastTranscriptUserOffsetBytes || 0),
+          Number(prev.turnStartOffsetBytes || 0),
+          existingFileSize,
+        );
+      }
       return {
         ...prev,
         turnId: (prev.turnId || 0) + 1,
@@ -3552,10 +3628,10 @@ export function evaluateUserPromptSubmit(event, { homeDir = homedir(), env = pro
         lastUserPromptFingerprint: promptFingerprint(prompt),
         userMessages: nextUserMsgs,
         turnStartedAt: new Date().toISOString(),
-        transcriptPath: transcriptPath || prev.transcriptPath,
-        transcriptOffsetBytes: offset,
-        turnStartOffsetBytes: offset,
-        lastTranscriptUserOffsetBytes: offset,
+        transcriptPath: effectiveTranscriptPath,
+        transcriptOffsetBytes: effectiveOffset,
+        turnStartOffsetBytes: effectiveOffset,
+        lastTranscriptUserOffsetBytes: effectiveOffset,
         toolEvents: carriedEvents,
         mustDisclose: carriedDisclose,
         openLocks: carriedLocks,
@@ -3918,9 +3994,14 @@ export function evaluatePostToolUse(
           let finalLaunchCwd = cwd;
           let finalLaunchUncertain = false;
           let finalLaunchCandidates = cwd ? [cwd] : [];
+          let finalLaunchGitEnv = { gitDir: null, workTree: null, configOverride: false, uncertain: false };
           if (!externalMcp && SHELL_TOOLS.has(baseName)) {
             const launchCmd = stripShellLineContinuations(getShellCommand(input));
             const lastResolvedSeg = replayShellDirsIntoTracker(launchCmd, launchTracker, { homeDir });
+            const launchPub = analyzeShellPublications(launchCmd, cwd || process.cwd());
+            if (launchPub?.finalGitEnv) {
+              finalLaunchGitEnv = { ...launchPub.finalGitEnv };
+            }
             if (lastResolvedSeg) {
               finalLaunchCwd = lastResolvedSeg.segCwd;
               finalLaunchUncertain = Boolean(lastResolvedSeg.segUncertain);
@@ -3936,6 +4017,7 @@ export function evaluatePostToolUse(
             uncertain: finalLaunchUncertain,
             dirStack: launchTracker.dirStack.map((d) => ({ ...d })),
             candidateCwds: finalLaunchCandidates,
+            gitEnv: finalLaunchGitEnv,
           };
         }
       }
@@ -4083,8 +4165,8 @@ const HEAD_MUTATING_GIT_SUBCMDS = new Set([
   'symbolic-ref',
 ]);
 
-const GIT_PUSH_CONFIG_OVERRIDE_KEY_RE =
-  /^(?:remote\.[^.]*\.(?:push|mirror)|push\.|branch\.[^.]*\.pushremote|remote\.pushdefault|counsel\.disabled)/i;
+const PUBLICATION_GIT_CONFIG_KEY_RE =
+  /^(?:remote\.[^.]*\.(?:push|mirror|url|pushurl)|push\.[^=\s]+|branch\.[^.]*\.(?:pushremote|remote)|remote\.pushdefault|counsel\.disabled)(?:=|$)/i;
 
 export function analyzeShellPublications(
   command,
@@ -4310,6 +4392,76 @@ export function analyzeShellPublications(
       continue;
     }
 
+    if (baseBin === 'find') {
+      const { findRoots, execActions } = extractFindExecActions(restArgs);
+      for (const { isExecDir, execTokens } of execActions) {
+        const hasPlaceholder = execTokens.some((t) => t.includes('{}'));
+        const execGitEnv = {
+          gitDir: envGitDir ?? curGitEnv.gitDir,
+          workTree: envWorkTree ?? curGitEnv.workTree,
+          configOverride: envHasGitConfigOverride || curGitEnv.configOverride,
+          uncertain: curGitEnv.uncertain,
+        };
+        const runFindSub = (subTokens, subCwd, subUncertain) => {
+          const inner = analyzeShellPublications(
+            subTokens.map(shellSingleQuoteToken).join(' '),
+            subCwd,
+            depth + 1,
+            { initialUncertain: subUncertain, initialGitEnv: execGitEnv },
+          );
+          return mergeNestedPublications(inner);
+        };
+        if (isExecDir) {
+          for (const root of findRoots) {
+            const expRoot = expandShellDirToken(root);
+            const rootUncertain = segUncertain || /[$`]/.test(expRoot);
+            const rootCwd = rootUncertain
+              ? segCwd
+              : isAbsolute(expRoot)
+                ? resolve(expRoot)
+                : resolve(segCwd, expRoot);
+            const subTokens = hasPlaceholder
+              ? execTokens.map((t) => (t.includes('{}') ? t.replaceAll('{}', root) : t))
+              : execTokens;
+            if (runFindSub(subTokens, rootCwd, rootUncertain)) {
+              return {
+                bypassed: true,
+                actions: [],
+                sawHeadMutation: sawCommitInChain,
+                chainedHeadMutation,
+                finalDirState: dirTracker.snapshot(),
+                finalGitEnv: { ...curGitEnv },
+              };
+            }
+          }
+        } else if (hasPlaceholder) {
+          for (const root of findRoots) {
+            const subTokens = execTokens.map((t) => (t.includes('{}') ? t.replaceAll('{}', root) : t));
+            if (runFindSub(subTokens, segCwd, segUncertain)) {
+              return {
+                bypassed: true,
+                actions: [],
+                sawHeadMutation: sawCommitInChain,
+                chainedHeadMutation,
+                finalDirState: dirTracker.snapshot(),
+                finalGitEnv: { ...curGitEnv },
+              };
+            }
+          }
+        } else if (runFindSub(execTokens, segCwd, segUncertain)) {
+          return {
+            bypassed: true,
+            actions: [],
+            sawHeadMutation: sawCommitInChain,
+            chainedHeadMutation,
+            finalDirState: dirTracker.snapshot(),
+            finalGitEnv: { ...curGitEnv },
+          };
+        }
+      }
+      continue;
+    }
+
     if (baseBin === 'git') {
       let gitCwd = segCwd;
       let gitHasExplicitAbs = segExplicitAbs;
@@ -4324,7 +4476,7 @@ export function analyzeShellPublications(
         if (!kv || typeof kv !== 'string') return;
         const eqIdx = kv.indexOf('=');
         const key = (eqIdx >= 0 ? kv.slice(0, eqIdx) : kv).trim();
-        if (GIT_PUSH_CONFIG_OVERRIDE_KEY_RE.test(key)) {
+        if (PUBLICATION_GIT_CONFIG_KEY_RE.test(key)) {
           hasPushConfigOverride = true;
         }
       };
@@ -4446,12 +4598,7 @@ export function analyzeShellPublications(
           firstNonFlag === 'list' ||
           cfgArgs.some((a) => ['--get', '--get-all', '--get-regexp', '--get-urlmatch', '--list', '-l'].includes(a));
         const mutatesPubCfg =
-          !isExplicitRead &&
-          cfgArgs.some((a) =>
-            /^(?:remote\.[^.]*\.(?:push|mirror|url|pushurl)|push\.|branch\.[^.]*\.(?:pushremote|remote)|remote\.pushdefault|counsel\.disabled)(?:=|$)/i.test(
-              a,
-            ),
-          );
+          !isExplicitRead && cfgArgs.some((a) => PUBLICATION_GIT_CONFIG_KEY_RE.test(a));
         if (mutatesPubCfg) {
           sawCommitInChain = true;
           chainedHeadMutation = 'config';
@@ -4727,6 +4874,15 @@ export function prepareInteractiveStdin({
       : !initialShellUncertain && initialShellCwd
         ? [initialShellCwd]
         : [];
+  const initialGitEnv =
+    savedDir?.gitEnv && typeof savedDir.gitEnv === 'object'
+      ? {
+          gitDir: typeof savedDir.gitEnv.gitDir === 'string' ? savedDir.gitEnv.gitDir : null,
+          workTree: typeof savedDir.gitEnv.workTree === 'string' ? savedDir.gitEnv.workTree : null,
+          configOverride: Boolean(savedDir.gitEnv.configOverride),
+          uncertain: Boolean(savedDir.gitEnv.uncertain),
+        }
+      : { gitDir: null, workTree: null, configOverride: false, uncertain: false };
 
   const hasControlEdit =
     /[\x1b\x08\x7f]/.test(stdinChars) &&
@@ -4800,14 +4956,23 @@ export function prepareInteractiveStdin({
   });
   nextDirTracker.dirStack = initialDirStack;
   nextDirTracker.candidateCwds = [...initialCandidateCwds];
+  let nextGitEnv = { ...initialGitEnv };
   if (completedLines.trim()) {
     replayShellDirsIntoTracker(completedLines, nextDirTracker, { homeDir });
+    const completedPub = analyzeShellPublications(completedLines, initialShellCwd || baseCwd, 0, {
+      initialUncertain: initialShellUncertain,
+      initialGitEnv,
+    });
+    if (completedPub?.finalGitEnv) {
+      nextGitEnv = { ...completedPub.finalGitEnv };
+    }
   }
   const nextShellDir = {
     cwd: nextDirTracker.cwd,
     uncertain: Boolean(nextDirTracker.uncertain),
     dirStack: nextDirTracker.dirStack.map((d) => ({ ...d })),
     candidateCwds: nextDirTracker.getCandidateCwds(),
+    gitEnv: nextGitEnv,
   };
 
   let committed = false;
@@ -4852,6 +5017,7 @@ export function prepareInteractiveStdin({
     initialShellCwd,
     initialShellUncertain,
     initialCandidateCwds,
+    initialGitEnv,
     nextShellDir,
     hasControlEdit,
     overflowed,
@@ -4923,12 +5089,14 @@ export async function evaluatePreToolGuard(
     resolveRepoRoot(effectiveCwd || cwd) ||
     (editPathsForRepo[0] ? resolveRepoRoot(dirname(safeResolveRealPath(editPathsForRepo[0], cwd))) : null);
   const cfg = cfgOverride || loadGuardConfig({ repoRoot, homeDir, env });
-  if (cfg.mode === 'off') {
-    return allowWithCommit('allow', '');
-  }
+  const explicitOwnerDowngrade = Boolean(
+    (cfgOverride && cfgOverride.mode !== 'enforce') ||
+      (env.COUNSEL_GUARD_MODE && env.COUNSEL_GUARD_MODE !== 'enforce') ||
+      env.COUNSEL_GUARD_OFF === '1',
+  );
 
   // Reject oversized unterminated interactive `write_stdin` lines (>4096 chars) so prefixes are NEVER silently truncated
-  if (isInteractiveStdin && effectiveStdin?.overflowed) {
+  if (isInteractiveStdin && effectiveStdin?.overflowed && cfg.mode !== 'off') {
     return formatPreToolHookOutput(
       client,
       'deny',
@@ -4950,6 +5118,21 @@ export async function evaluatePreToolGuard(
   });
   if (det.action === 'allow' && LOCK_EXEMPT_ALLOW_SOURCES.has(det.by)) {
     return allowWithCommit('allow', '');
+  }
+
+  // If repo-derived mode is `off` (e.g. global `off` while another repo had `.counsel/guard.json` in `enforce`),
+  // STILL enforce any outstanding session Accountability Lock before returning early!
+  if (cfg.mode === 'off') {
+    if (explicitOwnerDowngrade || cfg.accountabilityLock === false) {
+      return allowWithCommit('allow', '');
+    }
+    const offLedger = readSessionLedger(sessionId, { homeDir, env });
+    const hasOpenEnforcedLock = (offLedger.openLocks || []).some(
+      (l) => l && !l.acknowledgedVisibly && !l.resolvedBy && l.enforced !== false,
+    );
+    if (!hasOpenEnforcedLock) {
+      return allowWithCommit('allow', '');
+    }
   }
 
   // Read any referenced local script content BEFORE hashing, computing full-file SHA-256 digests
@@ -4997,14 +5180,8 @@ export async function evaluatePreToolGuard(
   // verify every pending lock (except one directly resolved by `peekedTicket`) has been acknowledged in a
   // SINGLE visible assistant message citing its exact `blockId` (hidden thinking does not count).
   const runAccountabilityLockCheck = (exemptBlockId = null) => {
-    const explicitOwnerDowngrade = Boolean(
-      (cfgOverride && cfgOverride.mode !== 'enforce') ||
-        (env.COUNSEL_GUARD_MODE && env.COUNSEL_GUARD_MODE !== 'enforce'),
-    );
     if (
       cfg.accountabilityLock === false ||
-      cfg.mode === 'off' ||
-      cfg.mode === 'shadow' ||
       explicitOwnerDowngrade ||
       !Array.isArray(ledger.openLocks) ||
       ledger.openLocks.length === 0
@@ -5016,7 +5193,7 @@ export async function evaluatePreToolGuard(
     );
     if (pendingLocks.length === 0) return null;
     // Enforce outstanding locks even if a subsequent tool call switches `workdir` into another repo
-    // that inherits weaker global `advise` mode — a session lock created in `enforce` mode stays enforced!
+    // that inherits weaker global `advise`, `shadow`, or `off` mode — a session lock created in `enforce` mode stays enforced!
     const hasEnforcedLock = pendingLocks.some((l) => l.enforced !== false);
     if (cfg.mode !== 'enforce' && !hasEnforcedLock) {
       return null;

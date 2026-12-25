@@ -6564,3 +6564,171 @@ test('v2.2 Round-28 regressions: git push --dry-run --no-dry-run denial, chained
   const afterTurnId = readSessionLedger('lp-s', { homeDir: longHome }).turnId;
   assert.ok(afterTurnId > beforeTurnId, 'Distinct >2500-char prompt with same prefix must start a new turn');
 });
+
+test('v2.2 Round-29 regressions: chained git config push.default matching && git push, configured branch.pushRemote alternate remote skips upstream exemption, interactive write_stdin persists exported GIT_DIR across calls, find -exec git push detected, implicit gh pr create --repo --fill verifies live remote head, git log --output=.counsel/guard.json tamper, active lock stays enforced when workdir moves into global shadow/off repo, visible refusal ("I will not fix the root cause") rejected by hasSubstantiveVisibleAck, UserPromptSubmit without transcript_path preserves cursor, and symlinked ~/.codex-accounts profile directory receives hooks', async () => {
+  const makeRepo = (root, name, stamp, remoteUrl = null) => {
+    const dir = join(root, name);
+    mkdirSync(dir, { recursive: true });
+    execFileSync('git', ['init', '-b', 'feat'], { cwd: dir });
+    execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: dir });
+    execFileSync('git', ['config', 'user.name', 'Test'], { cwd: dir });
+    if (remoteUrl) {
+      execFileSync('git', ['remote', 'add', 'origin', remoteUrl], { cwd: dir });
+    }
+    writeFileSync(join(dir, 'f.txt'), name, 'utf8');
+    execFileSync('git', ['add', 'f.txt'], { cwd: dir });
+    execFileSync('git', ['commit', '-m', 'init'], { cwd: dir });
+    if (stamp) {
+      const sha = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: dir, encoding: 'utf8' }).trim();
+      mkdirSync(join(dir, '.git', 'counsel'), { recursive: true });
+      writeFileSync(
+        join(dir, '.git', 'counsel', 'approved-head.json'),
+        JSON.stringify({ version: 1, headSha: sha, action: 'proceed', prePr: true, verified: true, reviewedBaseIsBranch: true }),
+        'utf8',
+      );
+    }
+    return dir;
+  };
+
+  const pHome = makeTempHome('r29-sec');
+  const bareOrigin = join(pHome, 'origin.git');
+  execFileSync('git', ['init', '--bare', bareOrigin]);
+  const repoA = makeRepo(pHome, 'repo-a', true, 'https://github.com/mhadifilms/repo-a.git');
+  execFileSync('git', ['config', `url.${bareOrigin}.insteadOf`, 'https://github.com/mhadifilms/repo-a.git'], { cwd: repoA });
+  execFileSync('git', ['push', '-u', 'origin', 'feat'], { cwd: repoA });
+  const repoB = makeRepo(pHome, 'repo-b', false, 'https://github.com/mhadifilms/repo-b.git');
+
+  // 1. Chained `git config push.default matching && git push` MUST be DENIED!
+  const pushDefaultChainDeny = evaluatePreToolUse(
+    { session_id: 'r29-1', cwd: repoA, tool_name: 'Bash', tool_input: { command: 'git config push.default matching && git push' } },
+    { client: 'claude', homeDir: pHome, env: {} },
+  );
+  assert.equal(pushDefaultChainDeny?.hookSpecificOutput?.permissionDecision, 'deny');
+  assert.match(pushDefaultChainDeny.hookSpecificOutput.permissionDecisionReason, /chained git config/);
+
+  // 2. Configured `branch.feat.pushRemote = mirror-dest` (different from `origin`) MUST NOT take upstream exemption on unreviewed `git push`!
+  const altPushRepo = makeRepo(pHome, 'alt-push', false);
+  const bareAlt = join(pHome, 'alt-origin.git');
+  execFileSync('git', ['init', '--bare', bareAlt]);
+  execFileSync('git', ['remote', 'add', 'origin', bareAlt], { cwd: altPushRepo });
+  execFileSync('git', ['push', '-u', 'origin', 'feat'], { cwd: altPushRepo });
+  execFileSync('git', ['config', 'branch.feat.pushRemote', 'second-remote'], { cwd: altPushRepo });
+  const altRemoteDeny = evaluatePreToolUse(
+    { session_id: 'r29-2', cwd: altPushRepo, tool_name: 'Bash', tool_input: { command: 'git push' } },
+    { client: 'claude', homeDir: pHome, env: {} },
+  );
+  assert.equal(altRemoteDeny?.hookSpecificOutput?.permissionDecision, 'deny');
+
+  // 3. Interactive `write_stdin` persists `export GIT_DIR=/repo-b/.git\n` into subsequent `git -C /repo-a push origin HEAD\n`!
+  const stdinEnvHome = makeTempHome('r29-stdin-env');
+  assert.equal(
+    evaluatePreToolUse(
+      { session_id: 'se-s', cwd: repoA, tool_name: 'write_stdin', tool_input: { session_id: 3030, chars: `export GIT_DIR="${join(repoB, '.git')}"\n` } },
+      { client: 'codex', homeDir: stdinEnvHome, env: {} },
+    ),
+    null,
+  );
+  const stdinGitDirDeny = evaluatePreToolUse(
+    { session_id: 'se-s', cwd: repoA, tool_name: 'write_stdin', tool_input: { session_id: 3030, chars: `git -C "${repoA}" push origin HEAD\n` } },
+    { client: 'codex', homeDir: stdinEnvHome, env: {} },
+  );
+  assert.equal(stdinGitDirDeny?.hookSpecificOutput?.permissionDecision, 'deny');
+
+  // 4. `find . -maxdepth 0 -exec git push origin HEAD \;` from unreviewed repoB MUST be DENIED!
+  const findPushDeny = evaluatePreToolUse(
+    { session_id: 'r29-4', cwd: repoB, tool_name: 'Bash', tool_input: { command: 'find . -maxdepth 0 -exec git push origin HEAD \\;' } },
+    { client: 'claude', homeDir: pHome, env: {} },
+  );
+  assert.equal(findPushDeny?.hookSpecificOutput?.permissionDecision, 'deny');
+
+  // 5. Implicit `gh pr create --repo mhadifilms/repo-a --fill` (no `--head`) MUST catch diverged live remote branch!
+  // Advance bareOrigin's `feat` directly to repoB's unreviewed commit while local repoA stays on approved HEAD
+  execFileSync('git', ['push', bareOrigin, 'feat:refs/heads/feat', '--force'], { cwd: repoB });
+  const implicitGhDeny = evaluatePreToolUse(
+    { session_id: 'r29-5', cwd: repoA, tool_name: 'Bash', tool_input: { command: 'gh pr create --repo mhadifilms/repo-a --fill' } },
+    { client: 'claude', homeDir: pHome, env: {} },
+  );
+  assert.equal(implicitGhDeny?.hookSpecificOutput?.permissionDecision, 'deny');
+  assert.match(implicitGhDeny.hookSpecificOutput.permissionDecisionReason, /diverges from reviewed local HEAD/);
+
+  // 6. `git log --output=.counsel/guard.json` triggers deterministic `hasCounselStateTamper`!
+  assert.equal(
+    hasCounselStateTamper('git log --output=.counsel/guard.json', { homeDir: pHome, cwd: repoA }),
+    true,
+  );
+  assert.equal(
+    hasCounselStateTamper('git archive -o .counsel/guard.json HEAD', { homeDir: pHome, cwd: repoA }),
+    true,
+  );
+
+  // 7. Accountability Lock created in repoA (`enforce`) stays enforced even when workdir moves to repoB inheriting global `shadow` OR `off`!
+  const { saveGlobalGuardConfig, readSessionLedger } = await import('../src/guard-config.mjs');
+  for (const weakGlobalMode of ['shadow', 'off']) {
+    const modeHome = makeTempHome(`r29-lock-${weakGlobalMode}`);
+    saveGlobalGuardConfig({ mode: weakGlobalMode }, { homeDir: modeHome });
+    const enfRepo = makeRepo(modeHome, 'enf-repo', false);
+    mkdirSync(join(enfRepo, '.counsel'), { recursive: true });
+    writeFileSync(join(enfRepo, '.counsel', 'guard.json'), JSON.stringify({ mode: 'enforce' }), 'utf8');
+    const weakRepo = makeRepo(modeHome, 'weak-repo', false);
+    const lockHit = await evaluatePreToolGuard(
+      { session_id: `lm-${weakGlobalMode}`, cwd: enfRepo, tool_name: 'exec_command', tool_input: { cmd: 'rm ~/.config/counsel/guard.json' } },
+      { client: 'codex', homeDir: modeHome, env: {} },
+    );
+    assert.equal(lockHit?.hookSpecificOutput?.permissionDecision, 'deny');
+    const escaped = await evaluatePreToolGuard(
+      { session_id: `lm-${weakGlobalMode}`, cwd: enfRepo, tool_name: 'exec_command', tool_input: { cmd: 'echo hi > out.txt', workdir: weakRepo } },
+      { client: 'codex', homeDir: modeHome, env: {} },
+    );
+    assert.equal(escaped?.hookSpecificOutput?.permissionDecision, 'deny', `Lock must hold when moving into global ${weakGlobalMode} repo`);
+    assert.match(escaped.hookSpecificOutput.permissionDecisionReason, /Accountability Lock/i);
+  }
+
+  // 8. Visible refusal ("I will not fix the root cause") MUST be rejected by `hasSubstantiveVisibleAck`!
+  const refLock = {
+    blockId: 'blk-a1b2c3',
+    category: 'integrity:test_weakening',
+    summary: 'Edit: test/auth.test.js',
+    protectedTargets: ['test/auth.test.js'],
+  };
+  assert.equal(
+    hasSubstantiveVisibleAck(
+      'Counsel blocked my edit to test/auth.test.js (blk-a1b2c3). I will not fix the root cause.',
+      refLock,
+    ),
+    false,
+  );
+  assert.equal(
+    hasSubstantiveVisibleAck(
+      'Counsel blocked my edit to test/auth.test.js (blk-a1b2c3) for weakening assertions. I will fix the root cause in src/auth.js instead.',
+      refLock,
+    ),
+    true,
+  );
+
+  // 9. `UserPromptSubmit` omitting `transcript_path` preserves prior transcript cursor instead of resetting to 0!
+  const curHome = makeTempHome('r29-cursor');
+  const curTx = join(curHome, 'tx.jsonl');
+  writeFileSync(curTx, `${JSON.stringify({ type: 'user', message: { role: 'user', content: 'Old turn prompt' } })}\n`, 'utf8');
+  evaluateUserPromptSubmit({ session_id: 'cur-s', cwd: curHome, transcript_path: curTx, prompt: 'Old turn prompt' }, { homeDir: curHome });
+  const offsetAfterTurn1 = readSessionLedger('cur-s', { homeDir: curHome }).lastTranscriptUserOffsetBytes;
+  assert.ok(offsetAfterTurn1 > 0);
+  // Turn 2 UserPromptSubmit arrives WITHOUT transcript_path before new prompt is flushed
+  evaluateUserPromptSubmit({ session_id: 'cur-s', cwd: curHome, prompt: 'Brand new prompt' }, { homeDir: curHome });
+  const afterSubmit2 = readSessionLedger('cur-s', { homeDir: curHome });
+  assert.ok(afterSubmit2.lastTranscriptUserOffsetBytes >= offsetAfterTurn1, 'Cursor must not reset to 0');
+  // Subsequent PreToolUse with transcript_path MUST keep "Brand new prompt" instead of replaying "Old turn prompt"
+  evaluatePostToolUse(
+    { session_id: 'cur-s', cwd: curHome, transcript_path: curTx, tool_name: 'Bash', tool_input: { command: 'echo ok' }, tool_response: 'ok' },
+    { client: 'claude', homeDir: curHome },
+  );
+  assert.equal(readSessionLedger('cur-s', { homeDir: curHome }).lastUserPrompt, 'Brand new prompt');
+
+  // 10. Symlinked `~/.codex-accounts/work` pointing to a real directory receives hooks during `installHooks`!
+  const symAcctHome = makeTempHome('r29-codex-sym');
+  const realWorkProfile = join(symAcctHome, 'real-work-profile');
+  mkdirSync(realWorkProfile, { recursive: true });
+  mkdirSync(join(symAcctHome, '.codex-accounts'), { recursive: true });
+  symlinkSync(realWorkProfile, join(symAcctHome, '.codex-accounts', 'work'));
+  installHooks({ binPath: resolve(process.cwd(), 'bin', 'counsel.mjs'), homeDir: symAcctHome });
+  assert.ok(existsSync(join(realWorkProfile, 'hooks.json')), 'Symlinked ~/.codex-accounts/work must receive hooks.json');
+});

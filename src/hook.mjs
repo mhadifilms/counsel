@@ -23,6 +23,7 @@ import {
   readFileSync,
   realpathSync,
   renameSync,
+  statSync,
   symlinkSync,
   unlinkSync,
   writeFileSync,
@@ -345,10 +346,12 @@ export function evaluatePreToolUse(
         );
       }
 
-      // An interactive shell may have changed working directories via earlier `write_stdin`
-      // calls (e.g. `cd /other-repo`), so EVERY publication in `write_stdin` MUST carry an
-      // explicit absolute target directory (`git -C /abs/repo push` or `cd /abs/repo && git push`).
-      const analyzed = analyzeShellPublications(stagedStdin.assembledCommand, fallbackCwd);
+      // An interactive shell may have changed working directories or exported `GIT_DIR` via earlier `write_stdin`
+      // calls (e.g. `cd /other-repo` or `export GIT_DIR=/repo-b/.git`), so pass `initialGitEnv` AND require
+      // an explicit absolute target directory when no overriding git-dir resolved cleanly.
+      const analyzed = analyzeShellPublications(stagedStdin.assembledCommand, fallbackCwd, 0, {
+        initialGitEnv: stagedStdin.initialGitEnv,
+      });
       if (analyzed.bypassed) return finish('allow');
       for (const act of analyzed.actions) {
         if (!act.explicitAbsoluteDir || act.cwdUncertain) {
@@ -551,9 +554,20 @@ export function evaluatePreToolUse(
         );
       }
     }
-    if (gated.requestedHead) {
+    // Verify live remote source branch matches reviewed local HEAD for BOTH explicit `--head` / MCP heads
+    // AND implicit heads when an explicit remote target repository (`--repo owner/project` or MCP repo) is given!
+    const needsImplicitHeadVerify = Boolean(
+      !gated.requestedHead && gated.kind === 'pr_create' && (gated.requestedRepoSlug || gated.requestedHeadRepo),
+    );
+    if (gated.requestedHead || needsImplicitHeadVerify) {
       let headOwner = null;
-      let wantBranch = gated.requestedHead.trim();
+      let wantBranch = gated.requestedHead ? gated.requestedHead.trim() : branch;
+      if (needsImplicitHeadVerify && (!wantBranch || wantBranch === 'HEAD')) {
+        return finish(
+          'deny',
+          `Counsel Pre-Push Gate blocked \`${gated.action}\` for \`${gated.requestedRepoSlug || gated.requestedHeadRepo}\`: cannot verify the implicit PR source branch from detached HEAD (${shortSha}). Check out a named branch or pass \`--head\` explicitly.`,
+        );
+      }
       if (wantBranch.includes(':')) {
         const colonIdx = wantBranch.indexOf(':');
         headOwner = wantBranch.slice(0, colonIdx).trim().toLowerCase();
@@ -588,11 +602,11 @@ export function evaluatePreToolUse(
       if (!wantBranch || (wantBranch !== branch && (!wantSha || wantSha !== headSha))) {
         return finish(
           'deny',
-          `Counsel Pre-Push Gate blocked \`${gated.action}\` for head \`${gated.requestedHead}\`: the current checkout "${repoRoot}" is on \`${branch}\` (${shortSha}), which does not match the requested PR head. Check out and stamp \`${wantBranch || gated.requestedHead}\` with \`counsel_diff(prePr=true)\` first.`,
+          `Counsel Pre-Push Gate blocked \`${gated.action}\` for head \`${gated.requestedHead || wantBranch}\`: the current checkout "${repoRoot}" is on \`${branch}\` (${shortSha}), which does not match the requested PR head. Check out and stamp \`${wantBranch || gated.requestedHead}\` with \`counsel_diff(prePr=true)\` first.`,
         );
       }
       // Verify the source remote branch commit matches reviewed local HEAD!
-      // For explicit PR heads (both MCP and `gh pr create --head`), query the EXACT source host+repository
+      // For explicit AND implicit PR heads against a target repo, query the EXACT source host+repository
       // (fork slug when owner-qualified, else target repo slug) via live `git ls-remote` or host-bound GitHub API.
       const sourceRemotes = expectedForkId
         ? localRemotes.filter((r) => r.host === expectedForkId.host && r.slug === expectedForkId.slug)
@@ -603,6 +617,7 @@ export function evaluatePreToolUse(
             : localRemotes.filter((r) => r.host === targetHost);
       let verifiedLiveRemoteMatch = false;
       const verifyDeadline = Date.now() + 6500; // Aggregate budget well below the 12s daemon/hook timeout
+      const headLabel = gated.requestedHead || wantBranch;
       for (const rem of sourceRemotes) {
         const remainingMs = verifyDeadline - Date.now();
         if (remainingMs < 300) break;
@@ -611,7 +626,7 @@ export function evaluatePreToolUse(
           if (live.sha !== headSha.toLowerCase()) {
             return finish(
               'deny',
-              `Counsel Pre-Push Gate blocked \`${gated.action}\` for head \`${gated.requestedHead}\`: live remote \`${rem.name}/${wantBranch}\` (${live.sha.slice(0, 8)}) diverges from reviewed local HEAD (${shortSha}). Fetch/rebase or push your reviewed commit before creating the PR.`,
+              `Counsel Pre-Push Gate blocked \`${gated.action}\` for head \`${headLabel}\`: live remote \`${rem.name}/${wantBranch}\` (${live.sha.slice(0, 8)}) diverges from reviewed local HEAD (${shortSha}). Fetch/rebase or push your reviewed commit before creating the PR.`,
             );
           }
           verifiedLiveRemoteMatch = true;
@@ -623,14 +638,14 @@ export function evaluatePreToolUse(
         if (remSha && remSha.toLowerCase() !== headSha.toLowerCase()) {
           return finish(
             'deny',
-            `Counsel Pre-Push Gate blocked \`${gated.action}\` for head \`${gated.requestedHead}\`: remote \`${rem.name}/${wantBranch}\` (${remSha.slice(0, 8)}) diverges from reviewed local HEAD (${shortSha}). Push your reviewed commit before creating the PR.`,
+            `Counsel Pre-Push Gate blocked \`${gated.action}\` for head \`${headLabel}\`: remote \`${rem.name}/${wantBranch}\` (${remSha.slice(0, 8)}) diverges from reviewed local HEAD (${shortSha}). Push your reviewed commit before creating the PR.`,
           );
         }
       }
       if (!verifiedLiveRemoteMatch) {
         return finish(
           'deny',
-          `Counsel Pre-Push Gate blocked \`${gated.action}\` for head \`${gated.requestedHead}\`: could not verify live remote branch \`${wantBranch}\` matches reviewed local HEAD (${shortSha}) via \`git ls-remote\` or GitHub API. Ensure the remote is reachable and your reviewed commit is pushed before creating the PR.`,
+          `Counsel Pre-Push Gate blocked \`${gated.action}\` for head \`${headLabel}\`: could not verify live remote branch \`${wantBranch}\` matches reviewed local HEAD (${shortSha}) via \`git ls-remote\` or GitHub API. Ensure the remote is reachable and your reviewed commit is pushed before creating the PR.`,
         );
       }
     }
@@ -661,7 +676,7 @@ export function evaluatePreToolUse(
         git(repoRoot, ['config', '--get', 'remote.pushDefault'], { allowFail: true }).trim() ||
         branchRemote ||
         'origin';
-      if (gated.pushRemote && branchRemote && gated.pushRemote !== branchRemote) {
+      if (targetRemote && branchRemote && targetRemote !== branchRemote) {
         pushesToDifferentRemote = true;
       }
       const configuredMirror = targetRemote
@@ -1249,7 +1264,7 @@ export function installHooks({
         if (entry.startsWith('.')) continue;
         const acctDir = join(codexAccountsDir, entry);
         try {
-          if (!lstatSync(acctDir).isDirectory()) continue;
+          if (!statSync(acctDir).isDirectory()) continue;
         } catch {
           continue;
         }

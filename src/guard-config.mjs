@@ -343,6 +343,15 @@ export function writeSessionLedger(sessionId, ledger, { homeDir = homedir(), env
         candidateCwds: Array.isArray(v.candidateCwds)
           ? v.candidateCwds.filter((c) => typeof c === 'string' && c.length > 0).slice(0, 8)
           : [],
+        gitEnv:
+          v.gitEnv && typeof v.gitEnv === 'object'
+            ? {
+                gitDir: typeof v.gitEnv.gitDir === 'string' ? v.gitEnv.gitDir : null,
+                workTree: typeof v.gitEnv.workTree === 'string' ? v.gitEnv.workTree : null,
+                configOverride: Boolean(v.gitEnv.configOverride),
+                uncertain: Boolean(v.gitEnv.uncertain),
+              }
+            : undefined,
       },
     ]);
 
