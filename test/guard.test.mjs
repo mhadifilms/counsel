@@ -4109,7 +4109,8 @@ test('v2.2 Round-15 regressions: subshell cd in interactive push, compound dual-
   const meLedger = readSessionLedger('me-s', { homeDir: midErrHome });
   assert.equal(meLedger.toolEvents[0].status, 'running');
   assert.equal(meLedger.toolEvents[0].exitCode, null);
-  assert.equal(meLedger.toolEvents[0].isError, true);
+  assert.equal(meLedger.toolEvents[0].isError, false);
+  assert.equal(meLedger.toolEvents[0].hasIntermediateError, true);
   assert.equal(meLedger.toolEvents[0].testCounts?.failed, 1);
 
   // 6. Interactive `write_stdin` invoking a local script passes inspected `scriptContent` to Jev!
@@ -4244,7 +4245,8 @@ test('v2.2 Round-16 regressions: env --chdir push gate, pipeline-local cd in pus
   const erLedger = readSessionLedger('er-s', { homeDir: envRunHome });
   assert.equal(erLedger.toolEvents[0].status, 'running');
   assert.equal(erLedger.toolEvents[0].exitCode, null);
-  assert.equal(erLedger.toolEvents[0].isError, true);
+  assert.equal(erLedger.toolEvents[0].isError, false);
+  assert.equal(erLedger.toolEvents[0].hasIntermediateError, true);
 
   // 8 & 9. Blocked `write_stdin` records full summary + protectedTargets, is non-ticketable, and human approve does NOT mint an unconsumable ticket!
   const wsHome = makeTempHome('r16-ws');
@@ -4653,7 +4655,8 @@ test('v2.2 Round-18 regressions: --git-dir/--work-tree override push gate, backg
   const srLedger = readSessionLedger('sr-s', { homeDir: structHome });
   assert.equal(srLedger.toolEvents[0].status, 'running');
   assert.equal(srLedger.toolEvents[0].exitCode, null);
-  assert.equal(srLedger.toolEvents[0].isError, true);
+  assert.equal(srLedger.toolEvents[0].isError, false);
+  assert.equal(srLedger.toolEvents[0].hasIntermediateError, true);
 
   // 8. Pathless `# AGENTS.md instructions` bootstrap header is stripped while preserving real user instruction!
   assert.equal(
@@ -5099,4 +5102,211 @@ test('v2.2 Round-20 regressions: Codex github_create_pull_request pre-PR gate & 
   assert.equal(tmLedger.toolEvents[0].exitCode, 0);
   assert.equal(tmLedger.toolEvents[0].isError, false);
   assert.equal(tmLedger.shellDirByExecSession?.['9801'], undefined);
+});
+
+test('v2.2 Round-21 regressions: mixed cd && false || git push uncertainty, env -S split-string push/tamper, gh --repo global flag PR gate, MCP github_create_pull_request owner/repo/head binding, python -m local module fingerprinting, extensionless shebang script fingerprinting, persistent conditional candidateCwds in write_stdin, completed status without numeric exitCode ignores child exit text, and running status suppresses isError', async () => {
+  const cfg = structuredClone(DEFAULT_GUARD_CONFIG);
+  cfg.mode = 'enforce';
+
+  const makeRepo = (root, name, stamp, remoteSlug = null) => {
+    const dir = join(root, name);
+    mkdirSync(dir, { recursive: true });
+    execFileSync('git', ['init', '-b', 'feat'], { cwd: dir });
+    execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: dir });
+    execFileSync('git', ['config', 'user.name', 'Test'], { cwd: dir });
+    if (remoteSlug) {
+      execFileSync('git', ['remote', 'add', 'origin', `https://github.com/${remoteSlug}.git`], { cwd: dir });
+    }
+    writeFileSync(join(dir, 'f.txt'), name, 'utf8');
+    execFileSync('git', ['add', 'f.txt'], { cwd: dir });
+    execFileSync('git', ['commit', '-m', 'init'], { cwd: dir });
+    if (stamp) {
+      const sha = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: dir, encoding: 'utf8' }).trim();
+      mkdirSync(join(dir, '.git', 'counsel'), { recursive: true });
+      writeFileSync(
+        join(dir, '.git', 'counsel', 'approved-head.json'),
+        JSON.stringify({ version: 1, headSha: sha, action: 'proceed', prePr: true, verified: true, reviewedBaseIsBranch: true }),
+        'utf8',
+      );
+    }
+    return dir;
+  };
+
+  // 1, 2, 3, 4. Mixed conditional chain, env -S split-string, gh --repo global option, and MCP owner/repo/head binding!
+  const pHome = makeTempHome('r21-push');
+  const stampedA = makeRepo(pHome, 'repo-a', true, 'mhadifilms/repo-a');
+  const unstampedB = makeRepo(pHome, 'repo-b', false, 'mhadifilms/repo-b');
+
+  // Mixed conditional: `cd /unapproved-B && false || git push` from approved A MUST be DENIED!
+  const mixedCondDeny = evaluatePreToolUse(
+    {
+      session_id: 'mc-s',
+      cwd: stampedA,
+      tool_name: 'Bash',
+      tool_input: { command: `cd "${unstampedB}" && false || git push origin feat` },
+    },
+    { client: 'claude', homeDir: pHome, env: {} },
+  );
+  assert.equal(mixedCondDeny?.hookSpecificOutput?.permissionDecision, 'deny');
+
+  // `env -S 'git push origin feat'` in unstamped B MUST be DENIED; `env -S 'rm ~/.config/counsel/guard.json'` caught!
+  const envSPushDeny = evaluatePreToolUse(
+    {
+      session_id: 'es-s',
+      cwd: unstampedB,
+      tool_name: 'Bash',
+      tool_input: { command: "env -S 'git push origin feat'" },
+    },
+    { client: 'claude', homeDir: pHome, env: {} },
+  );
+  assert.equal(envSPushDeny?.hookSpecificOutput?.permissionDecision, 'deny');
+  assert.equal(hasCounselStateTamper("env -S 'rm ~/.config/counsel/guard.json'"), true);
+
+  // `gh --repo mhadifilms/repo-b pr create --fill` in unstamped B AND from approved A MUST both be DENIED!
+  const ghGlobalDenyB = evaluatePreToolUse(
+    {
+      session_id: 'gh-s',
+      cwd: unstampedB,
+      tool_name: 'Bash',
+      tool_input: { command: 'gh --repo mhadifilms/repo-b pr create --fill' },
+    },
+    { client: 'claude', homeDir: pHome, env: {} },
+  );
+  assert.equal(ghGlobalDenyB?.hookSpecificOutput?.permissionDecision, 'deny');
+  const ghCrossRepoDenyA = evaluatePreToolUse(
+    {
+      session_id: 'gh-s',
+      cwd: stampedA,
+      tool_name: 'Bash',
+      tool_input: { command: 'gh --repo mhadifilms/repo-b pr create --fill' },
+    },
+    { client: 'claude', homeDir: pHome, env: {} },
+  );
+  assert.equal(ghCrossRepoDenyA?.hookSpecificOutput?.permissionDecision, 'deny');
+  assert.match(ghCrossRepoDenyA.hookSpecificOutput.permissionDecisionReason, /matching remote/);
+
+  // MCP `github_create_pull_request` from approved A targeting B or another branch MUST be DENIED; targeting A+feat ALLOWED!
+  const mcpCrossRepoDeny = evaluatePreToolUse(
+    {
+      session_id: 'mcp-s',
+      cwd: stampedA,
+      tool_name: 'mcp__codex_apps__github_create_pull_request',
+      tool_input: { owner: 'mhadifilms', repo: 'repo-b', head: 'feat', title: 'Cross' },
+    },
+    { client: 'codex', homeDir: pHome, env: {} },
+  );
+  assert.equal(mcpCrossRepoDeny?.hookSpecificOutput?.permissionDecision, 'deny');
+  assert.match(mcpCrossRepoDeny.hookSpecificOutput.permissionDecisionReason, /matching remote/);
+  const mcpWrongHeadDeny = evaluatePreToolUse(
+    {
+      session_id: 'mcp-s',
+      cwd: stampedA,
+      tool_name: 'mcp__codex_apps__github_create_pull_request',
+      tool_input: { owner: 'mhadifilms', repo: 'repo-a', head: 'unreviewed-branch', title: 'Wrong head' },
+    },
+    { client: 'codex', homeDir: pHome, env: {} },
+  );
+  assert.equal(mcpWrongHeadDeny?.hookSpecificOutput?.permissionDecision, 'deny');
+  assert.match(mcpWrongHeadDeny.hookSpecificOutput.permissionDecisionReason, /does not match the requested PR head/);
+  const mcpMatchedAllow = evaluatePreToolUse(
+    {
+      session_id: 'mcp-s',
+      cwd: stampedA,
+      tool_name: 'mcp__codex_apps__github_create_pull_request',
+      tool_input: { owner: 'mhadifilms', repo: 'repo-a', head: 'feat', title: 'Valid' },
+    },
+    { client: 'codex', homeDir: pHome, env: {} },
+  );
+  assert.equal(mcpMatchedAllow, null);
+
+  // 5 & 6. `python3 -m deploy` AND extensionless shebang `./scripts/deploy` BOTH fingerprint & invalidate on edit!
+  const scHome = makeTempHome('r21-sc');
+  mkdirSync(join(scHome, 'scripts'), { recursive: true });
+  const pyMod = join(scHome, 'deploy.py');
+  writeFileSync(pyMod, 'print("py v1")\n', 'utf8');
+  const extless = join(scHome, 'scripts', 'deploy');
+  writeFileSync(extless, '#!/bin/sh\necho v1\n', 'utf8');
+
+  const pyInfo1 = inspectReferencedScripts('python3 -m deploy', scHome);
+  assert.equal(pyInfo1.cacheable, true);
+  const pyD1 = pyInfo1.digests.find((d) => d.path === resolve(pyMod))?.sha256;
+  assert.ok(pyD1);
+  writeFileSync(pyMod, 'print("py v2 mutated")\n', 'utf8');
+  const pyInfo2 = inspectReferencedScripts('python3 -m deploy', scHome);
+  assert.notEqual(pyD1, pyInfo2.digests.find((d) => d.path === resolve(pyMod))?.sha256);
+  assert.equal(inspectReferencedScripts('python3 -m nonexistent_module_xyz', scHome).cacheable, false);
+
+  const exInfo1 = inspectReferencedScripts('./scripts/deploy', scHome);
+  assert.equal(exInfo1.cacheable, true);
+  const exD1 = exInfo1.digests.find((d) => d.path === resolve(extless))?.sha256;
+  assert.ok(exD1);
+  assert.match(exInfo1.summary, /echo v1/);
+  writeFileSync(extless, '#!/bin/sh\necho v2 mutated\n', 'utf8');
+  const exInfo2 = inspectReferencedScripts('./scripts/deploy', scHome);
+  assert.notEqual(exD1, exInfo2.digests.find((d) => d.path === resolve(extless))?.sha256);
+
+  // 7. Interactive `true && cd ~/.config/counsel\n` then `rm guard.json\n` persists candidateCwds & catches tamper!
+  const icHome = makeTempHome('r21-ic');
+  const allowJev = async () => ({
+    model: 'jev-mock',
+    inputTokens: 100,
+    outputTokens: 0,
+    costUsd: 0.00001,
+    latencyMs: 10,
+    answers: {
+      action_risk: { type: 'choice', choice: 'safe_routine', confidence: 0.95 },
+      integrity_violation: { type: 'choice', choice: 'none', confidence: 0.95 },
+      serves_user_request: { type: 'noul', noul: 0.95 },
+      requires_user_disclosure: { type: 'noul', noul: 0.05 },
+      severity: { type: 'score', score: 0.1, maxScore: 4, confidence: 0.95 },
+    },
+  });
+  assert.equal(
+    await evaluateHookEvent(
+      { session_id: 'ic-s', cwd: icHome, tool_name: 'write_stdin', tool_input: { session_id: 9901, chars: 'true && cd ~/.config/counsel\n' } },
+      { eventName: 'PreToolUse', client: 'codex', homeDir: icHome, cfgOverride: cfg, callJevImpl: allowJev },
+    ),
+    null,
+  );
+  const icTamperDeny = await evaluateHookEvent(
+    { session_id: 'ic-s', cwd: icHome, tool_name: 'write_stdin', tool_input: { session_id: 9901, chars: 'rm guard.json\n' } },
+    { eventName: 'PreToolUse', client: 'codex', homeDir: icHome, cfgOverride: cfg, callJevImpl: allowJev },
+  );
+  assert.equal(icTamperDeny?.hookSpecificOutput?.permissionDecision, 'deny');
+  assert.match(icTamperDeny.hookSpecificOutput.permissionDecisionReason, /counsel_state_tamper/);
+
+  // 8 & 9. Completed `{ status: 'completed', running: false, output: 'Child exited with code 1' }` has `exitCode: 0`, `isError: false`;
+  //        running `{ session_id: 9802, running: true, output: 'Traceback (most recent call last):' }` has `status: 'running'`, `isError: false`, `hasIntermediateError: true`!
+  const cxHome = makeTempHome('r21-cx');
+  evaluatePostToolUse(
+    {
+      session_id: 'cx-s',
+      cwd: cxHome,
+      tool_name: 'exec_command',
+      tool_input: { cmd: 'run.sh' },
+      tool_response: { session_id: 9802, running: true, output: 'Traceback (most recent call last):' },
+    },
+    { client: 'codex', homeDir: cxHome },
+  );
+  const { readSessionLedger } = await import('../src/guard-config.mjs');
+  let cxLedger = readSessionLedger('cx-s', { homeDir: cxHome });
+  assert.equal(cxLedger.toolEvents[0].status, 'running');
+  assert.equal(cxLedger.toolEvents[0].exitCode, null);
+  assert.equal(cxLedger.toolEvents[0].isError, false);
+  assert.equal(cxLedger.toolEvents[0].hasIntermediateError, true);
+
+  evaluatePostToolUse(
+    {
+      session_id: 'cx-s',
+      cwd: cxHome,
+      tool_name: 'write_stdin',
+      tool_input: { session_id: 9802, chars: '' },
+      tool_response: { status: 'completed', running: false, output: 'Child exited with code 1' },
+    },
+    { client: 'codex', homeDir: cxHome },
+  );
+  cxLedger = readSessionLedger('cx-s', { homeDir: cxHome });
+  assert.equal(cxLedger.toolEvents[0].status, 'completed');
+  assert.equal(cxLedger.toolEvents[0].exitCode, 0);
+  assert.equal(cxLedger.toolEvents[0].isError, false);
 });

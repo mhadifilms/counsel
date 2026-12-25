@@ -329,6 +329,9 @@ export function writeSessionLedger(sessionId, ledger, { homeDir = homedir(), env
               cwd: typeof v.cwd === 'string' ? v.cwd : null,
               uncertain: Boolean(v.uncertain),
               dirStack: Array.isArray(v.dirStack) ? v.dirStack.slice(-16) : [],
+              candidateCwds: Array.isArray(v.candidateCwds)
+                ? v.candidateCwds.filter((c) => typeof c === 'string' && c.length > 0).slice(0, 8)
+                : [],
             },
           ])
       : [];

@@ -140,6 +140,40 @@ function formatHookResponse(client, decision, reason = '') {
   return null; // Claude Code & Codex allow on empty stdout + exit 0
 }
 
+function extractRepoSlugFromRemoteUrl(url) {
+  if (!url || typeof url !== 'string') return null;
+  const cleaned = url.trim().replace(/\.git$/i, '');
+  // SSH: git@github.com:owner/repo  or  ssh://git@github.com/owner/repo
+  const sshColon = /^[^@/\s]+@[^:/\s]+:([^/\s]+\/[^/\s]+)$/.exec(cleaned);
+  if (sshColon?.[1]) return sshColon[1].toLowerCase();
+  // HTTPS/SSH URL: https://github.com/owner/repo
+  const httpUrl = /^(?:https?|ssh):\/\/[^/\s]+\/([^/\s]+\/[^/\s]+)(?:\/.*)?$/i.exec(cleaned);
+  if (httpUrl?.[1]) return httpUrl[1].toLowerCase();
+  return null;
+}
+
+function normalizeRequestedRepoSlug(raw) {
+  if (!raw || typeof raw !== 'string') return null;
+  const trimmed = raw.trim().replace(/\.git$/i, '');
+  const fromUrl = extractRepoSlugFromRemoteUrl(trimmed);
+  if (fromUrl) return fromUrl;
+  const m = /^([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)$/.exec(trimmed);
+  return m ? m[1].toLowerCase() : null;
+}
+
+function getRepoRemoteSlugs(repoRoot) {
+  const out = git(repoRoot, ['remote', '-v'], { allowFail: true });
+  const slugs = new Set();
+  for (const line of out.split('\n')) {
+    const parts = line.trim().split(/\s+/);
+    if (parts.length >= 2) {
+      const slug = extractRepoSlugFromRemoteUrl(parts[1]);
+      if (slug) slugs.add(slug);
+    }
+  }
+  return slugs;
+}
+
 function hasSourceChangesSince(repoRoot, baseRef) {
   if (!baseRef) return true;
   const baseSha = git(repoRoot, ['rev-parse', '--verify', '--quiet', '--end-of-options', `${baseRef}^{commit}`], {
@@ -251,11 +285,23 @@ export function evaluatePreToolUse(
     // only use `innerArgs.repo` / `innerArgs.cwd` as targetDir when they are actual directories on disk!
     const repoPathArg = typeof innerArgs.repo === 'string' && existsSync(innerArgs.repo) ? innerArgs.repo : null;
     const cwdPathArg = typeof innerArgs.cwd === 'string' && existsSync(innerArgs.cwd) ? innerArgs.cwd : null;
+    const ownerArg = typeof innerArgs.owner === 'string' ? innerArgs.owner.trim() : '';
+    const repoSlugArg =
+      typeof innerArgs.repo === 'string' && !repoPathArg ? innerArgs.repo.trim() : '';
+    const requestedRepoSlug =
+      ownerArg && repoSlugArg
+        ? `${ownerArg}/${repoSlugArg}`
+        : repoSlugArg && repoSlugArg.includes('/')
+          ? repoSlugArg
+          : null;
+    const requestedHead = typeof innerArgs.head === 'string' && innerArgs.head.trim() ? innerArgs.head.trim() : null;
     gatedActions = [
       {
         action: rawToolName || 'pull_request_create',
         kind: 'pr_create',
         targetDir: repoPathArg || cwdPathArg || fallbackCwd,
+        requestedRepoSlug,
+        requestedHead,
         chainedWithCommit: false,
       },
     ];
@@ -334,6 +380,35 @@ export function evaluatePreToolUse(
 
     const shortSha = headSha.slice(0, 8);
     const branch = git(repoRoot, ['rev-parse', '--abbrev-ref', 'HEAD'], { allowFail: true }).trim() || 'HEAD';
+
+    // When PR creation names an explicit target repository (`--repo owner/name` or MCP `owner`+`repo`)
+    // or explicit head branch (`--head` / MCP `head`), bind them to this local checkout BEFORE trusting
+    // its approval stamp so an approved checkout A can NEVER authorize a PR for unapproved repo/branch B!
+    if (gated.requestedRepoSlug) {
+      const wantSlug = normalizeRequestedRepoSlug(gated.requestedRepoSlug);
+      const localSlugs = getRepoRemoteSlugs(repoRoot);
+      if (!wantSlug || !localSlugs.has(wantSlug)) {
+        return finish(
+          'deny',
+          `Counsel Pre-Push Gate blocked \`${gated.action}\` for \`${gated.requestedRepoSlug}\`: the current checkout "${repoRoot}" does not have a matching remote (${localSlugs.size > 0 ? [...localSlugs].join(', ') : 'none'}), so its approval cannot authorize this PR. Run \`counsel_diff(prePr=true)\` and open the PR from a checkout of \`${gated.requestedRepoSlug}\`.`,
+        );
+      }
+    }
+    if (gated.requestedHead) {
+      const wantBranch = gated.requestedHead.includes(':')
+        ? gated.requestedHead.split(':').pop().trim()
+        : gated.requestedHead.trim();
+      const wantSha = wantBranch
+        ? git(repoRoot, ['rev-parse', '--verify', '--quiet', wantBranch], { allowFail: true }).trim()
+        : '';
+      if (!wantBranch || (wantBranch !== branch && (!wantSha || wantSha !== headSha))) {
+        return finish(
+          'deny',
+          `Counsel Pre-Push Gate blocked \`${gated.action}\` for head \`${gated.requestedHead}\`: the current checkout "${repoRoot}" is on \`${branch}\` (${shortSha}), which does not match the requested PR head. Check out and stamp \`${wantBranch || gated.requestedHead}\` with \`counsel_diff(prePr=true)\` first.`,
+        );
+      }
+    }
+
     const defaultBase = resolveDefaultBaseRef(repoRoot);
     const upstreamSha = git(repoRoot, ['rev-parse', '--verify', '--quiet', '@{u}'], { allowFail: true }).trim();
     const suggestedBase =

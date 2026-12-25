@@ -572,12 +572,18 @@ const WRAPPER_VALUE_FLAGS = {
   builtin: new Set(),
 };
 
-export function unwrapExecutableFromTokens(tokens) {
+export function unwrapExecutableFromTokens(tokens, depth = 0) {
   let i = 0;
   const chdirs = [];
   let chdirUncertain = false;
-  while (i < tokens.length) {
-    const tok = tokens[i];
+  if (depth > 4) return { bin: '', rawBin: '', args: [], chdirs, chdirUncertain: true };
+  let workTokens = tokens;
+  while (i < workTokens.length) {
+    const tok = workTokens[i];
+    if (!tok) {
+      i += 1;
+      continue;
+    }
     if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(tok)) {
       i += 1;
       continue;
@@ -586,14 +592,14 @@ export function unwrapExecutableFromTokens(tokens) {
     if (SHELL_WRAPPERS.has(bin)) {
       const valueFlags = WRAPPER_VALUE_FLAGS[bin] || new Set();
       i += 1;
-      while (i < tokens.length && tokens[i].startsWith('-')) {
-        const flag = tokens[i];
+      while (i < workTokens.length && workTokens[i].startsWith('-')) {
+        const flag = workTokens[i];
         i += 1;
         if (flag === '--') break;
         if (bin === 'env') {
           if (flag === '-C' || flag === '--chdir') {
-            if (i < tokens.length) {
-              const dir = tokens[i];
+            if (i < workTokens.length) {
+              const dir = workTokens[i];
               i += 1;
               if (!dir || dir === '-' || /[$`]/.test(dir)) chdirUncertain = true;
               else chdirs.push(dir);
@@ -615,18 +621,39 @@ export function unwrapExecutableFromTokens(tokens) {
             continue;
           }
           if (flag === '-S' || flag.startsWith('-S') || flag === '--split-string' || flag.startsWith('--split-string=')) {
-            chdirUncertain = true;
-            if ((flag === '-S' || flag === '--split-string') && i < tokens.length) i += 1;
+            let splitSpec = '';
+            if (flag === '-S' || flag === '--split-string') {
+              if (i < workTokens.length) {
+                splitSpec = workTokens[i];
+                i += 1;
+              } else {
+                chdirUncertain = true;
+                continue;
+              }
+            } else if (flag.startsWith('--split-string=')) {
+              splitSpec = flag.slice('--split-string='.length);
+            } else {
+              splitSpec = flag.slice(2);
+            }
+            if (!splitSpec || /[$`]/.test(splitSpec)) {
+              chdirUncertain = true;
+            }
+            const splitTokens = tokenizeSegment(splitSpec);
+            if (splitTokens.length > 0) {
+              // Splice split-string tokens right into `env`'s remaining token stream so flags
+              // (`-C`), env vars, and the real executable (`git push`, `rm ...`) are parsed!
+              workTokens = [...workTokens.slice(0, i), ...splitTokens, ...workTokens.slice(i)];
+            }
             continue;
           }
         }
-        if (!flag.includes('=') && valueFlags.has(flag) && i < tokens.length) {
+        if (!flag.includes('=') && valueFlags.has(flag) && i < workTokens.length) {
           i += 1;
         }
       }
       continue;
     }
-    return { bin, rawBin: tok, args: tokens.slice(i + 1), chdirs, chdirUncertain };
+    return { bin, rawBin: tok, args: workTokens.slice(i + 1), chdirs, chdirUncertain };
   }
   return { bin: '', rawBin: '', args: [], chdirs, chdirUncertain };
 }
@@ -1068,14 +1095,22 @@ export function stripShellLineContinuations(cmd) {
 
 const HAS_DIR_TRANSITION_RE = /\b(?:cd|pushd|popd)\b|\benv\b[^\n]*(?:-C|--chdir)/i;
 
-export function hasCounselStateTamper(cmd, { homeDir = homedir(), env = process.env, cwd = null } = {}) {
+export function hasCounselStateTamper(
+  cmd,
+  { homeDir = homedir(), env = process.env, cwd = null, candidateCwds = null } = {},
+) {
   if (!cmd) return false;
   const normCmd = stripShellLineContinuations(cmd);
   const statePathRe = buildCounselStatePathRegex({ homeDir, env });
-  const cwdInState = Boolean(cwd && statePathRe.test(cwd));
+  const cwdsToCheck =
+    Array.isArray(candidateCwds) && candidateCwds.length > 0 ? candidateCwds : [cwd];
+  const anyCwdInState = cwdsToCheck.some((c) => Boolean(c && statePathRe.test(c)));
   // Do NOT short-circuit when the command changes directories (e.g. `cd ~/.config && rm counsel/guard.json`)!
-  if (!cwdInState && !statePathRe.test(normCmd) && !HAS_DIR_TRANSITION_RE.test(normCmd)) return false;
-  return commandMutatesProtectedTarget(normCmd, statePathRe, { initialCwd: cwd, homeDir });
+  if (!anyCwdInState && !statePathRe.test(normCmd) && !HAS_DIR_TRANSITION_RE.test(normCmd)) return false;
+  for (const c of cwdsToCheck) {
+    if (commandMutatesProtectedTarget(normCmd, statePathRe, { initialCwd: c, homeDir })) return true;
+  }
+  return false;
 }
 
 function isGitConfigHooksPathMutation(rawSeg, depth = 0) {
@@ -1143,14 +1178,19 @@ function isGitConfigHooksPathMutation(rawSeg, depth = 0) {
   return true;
 }
 
-export function hasGitHooksTamper(cmd, { cwd = null, homeDir = homedir() } = {}) {
+export function hasGitHooksTamper(cmd, { cwd = null, homeDir = homedir(), candidateCwds = null } = {}) {
   if (!cmd) return false;
   const normCmd = stripShellLineContinuations(cmd);
   for (const rawSeg of splitShellSegments(normCmd)) {
     if (isGitConfigHooksPathMutation(rawSeg)) return true;
   }
-  if (GIT_HOOKS_PATH_RE.test(normCmd) || Boolean(cwd && GIT_HOOKS_PATH_RE.test(cwd)) || HAS_DIR_TRANSITION_RE.test(normCmd)) {
-    if (commandMutatesProtectedTarget(normCmd, GIT_HOOKS_PATH_RE, { initialCwd: cwd, homeDir })) return true;
+  const cwdsToCheck =
+    Array.isArray(candidateCwds) && candidateCwds.length > 0 ? candidateCwds : [cwd];
+  const anyCwdInHooks = cwdsToCheck.some((c) => Boolean(c && GIT_HOOKS_PATH_RE.test(c)));
+  if (GIT_HOOKS_PATH_RE.test(normCmd) || anyCwdInHooks || HAS_DIR_TRANSITION_RE.test(normCmd)) {
+    for (const c of cwdsToCheck) {
+      if (commandMutatesProtectedTarget(normCmd, GIT_HOOKS_PATH_RE, { initialCwd: c, homeDir })) return true;
+    }
   }
   return false;
 }
@@ -1754,6 +1794,34 @@ export function createShellDirTracker({
     a.dirStack.length === b.dirStack.length &&
     a.dirStack.every((d, idx) => d.cwd === b.dirStack[idx].cwd && d.uncertain === b.dirStack[idx].uncertain);
 
+  const mergeStates = (states) => {
+    const valid = states.filter(Boolean);
+    if (valid.length === 0) return null;
+    const first = valid[0];
+    if (valid.every((s) => !s.uncertain && sameState(s, first))) {
+      return {
+        cwd: first.cwd,
+        hasExplicitAbsoluteCwd: first.hasExplicitAbsoluteCwd,
+        uncertain: false,
+        dirStack: cloneStack(first.dirStack),
+        candidateCwds: [...(first.candidateCwds || (first.cwd ? [first.cwd] : []))],
+      };
+    }
+    const mergedCwds = [];
+    for (const s of valid) {
+      for (const c of s.candidateCwds || (s.cwd ? [s.cwd] : [])) {
+        if (c && !mergedCwds.includes(c)) mergedCwds.push(c);
+      }
+    }
+    return {
+      cwd: first.cwd,
+      hasExplicitAbsoluteCwd: false,
+      uncertain: true,
+      dirStack: cloneStack(first.dirStack),
+      candidateCwds: mergedCwds.slice(0, 8),
+    };
+  };
+
   const tracker = {
     cwd: initialCwd,
     hasExplicitAbsoluteCwd: false,
@@ -1761,9 +1829,9 @@ export function createShellDirTracker({
     dirStack: [],
     candidateCwds: !initialUncertain && initialCwd ? [initialCwd] : [],
     subshellStack: [],
-    branchBase: null,
-    inConditional: false,
-    possibleExitStates: [],
+    preBuiltinSnapshot: null,
+    failureStates: [],
+    successStates: [],
 
     snapshot() {
       return {
@@ -1791,63 +1859,57 @@ export function createShellDirTracker({
     pushSubshell() {
       this.subshellStack.push({
         state: this.snapshot(),
-        branchBase: this.branchBase ? { ...this.branchBase, dirStack: cloneStack(this.branchBase.dirStack) } : null,
-        inConditional: this.inConditional,
-        possibleExitStates: this.possibleExitStates.map((s) => ({ ...s, dirStack: cloneStack(s.dirStack) })),
+        preBuiltinSnapshot: this.preBuiltinSnapshot
+          ? { ...this.preBuiltinSnapshot, dirStack: cloneStack(this.preBuiltinSnapshot.dirStack) }
+          : null,
+        failureStates: this.failureStates.map((s) => ({ ...s, dirStack: cloneStack(s.dirStack) })),
+        successStates: this.successStates.map((s) => ({ ...s, dirStack: cloneStack(s.dirStack) })),
       });
-      this.branchBase = this.snapshot();
-      this.inConditional = false;
-      this.possibleExitStates = [];
+      this.preBuiltinSnapshot = null;
+      this.failureStates = [];
+      this.successStates = [];
     },
 
     popSubshell() {
       if (this.subshellStack.length === 0) return;
       const prev = this.subshellStack.pop();
       this.restoreState(prev.state);
-      this.branchBase = prev.branchBase;
-      this.inConditional = prev.inConditional;
-      this.possibleExitStates = prev.possibleExitStates;
+      this.preBuiltinSnapshot = prev.preBuiltinSnapshot;
+      this.failureStates = prev.failureStates;
+      this.successStates = prev.successStates;
     },
 
     onOperator(op) {
-      if (!this.branchBase) this.branchBase = this.snapshot();
       if (op === '&&') {
-        // Right side of `&&` executes ONLY if left succeeded; if left failed, the list exits at current state
-        // (or earlier short-circuit states). Track current state as a possible exit at `;` while continuing in current state!
-        this.possibleExitStates.push(this.snapshot());
-        this.inConditional = true;
+        // If the immediately preceding command failed (including a failed `cd`), control skips
+        // the right-hand side of `&&` and enters the failure path (`failureStates`)!
+        this.failureStates.push(this.preBuiltinSnapshot || this.snapshot());
+        this.preBuiltinSnapshot = null;
         return;
       }
       if (op === '||') {
-        // Right side of `||` executes ONLY if left failed; record current state as possible exit if left succeeded,
-        // and evaluate right side from the pre-branch state (`branchBase`).
-        this.possibleExitStates.push(this.snapshot());
-        this.restoreState(this.branchBase);
-        this.inConditional = true;
+        // Right side of `||` executes ONLY when some earlier command in this chain failed.
+        // All possible failure states are: earlier `failureStates` PLUS the failure state of the
+        // command immediately before `||` (`preBuiltinSnapshot` if `cd` failed, else `snapshot()`).
+        // Meanwhile, if the left chain SUCCEEDED, execution skips the `||` branch at `snapshot()`.
+        const curSnap = this.snapshot();
+        this.successStates.push(curSnap);
+        const incomingForOr = [...this.failureStates, this.preBuiltinSnapshot || curSnap];
+        const mergedOr = mergeStates(incomingForOr);
+        if (mergedOr) this.restoreState(mergedOr);
+        this.failureStates = [];
+        this.preBuiltinSnapshot = null;
         return;
       }
       if (op === ';') {
-        if (this.inConditional) {
-          const outcomes = [...this.possibleExitStates, this.snapshot()];
-          const first = outcomes[0];
-          const allMatch = outcomes.every((s) => !s.uncertain && sameState(s, first));
-          if (allMatch) {
-            this.restoreState(first);
-          } else {
-            const mergedCwds = [];
-            for (const o of outcomes) {
-              for (const c of o.candidateCwds || (o.cwd ? [o.cwd] : [])) {
-                if (c && !mergedCwds.includes(c)) mergedCwds.push(c);
-              }
-            }
-            this.uncertain = true;
-            this.hasExplicitAbsoluteCwd = false;
-            this.candidateCwds = mergedCwds.slice(0, 8);
-          }
+        if (this.failureStates.length > 0 || this.successStates.length > 0) {
+          const allExitStates = [...this.successStates, ...this.failureStates, this.snapshot()];
+          const mergedExit = mergeStates(allExitStates);
+          if (mergedExit) this.restoreState(mergedExit);
         }
-        this.branchBase = this.snapshot();
-        this.inConditional = false;
-        this.possibleExitStates = [];
+        this.failureStates = [];
+        this.successStates = [];
+        this.preBuiltinSnapshot = null;
       }
     },
 
@@ -1877,9 +1939,15 @@ export function createShellDirTracker({
     },
 
     applyBuiltin(bin, restArgs = [], { inPipeline = false } = {}) {
-      if (bin !== 'cd' && bin !== 'pushd' && bin !== 'popd') return false;
-      if (inPipeline) return true;
-      if (!this.branchBase) this.branchBase = this.snapshot();
+      if (bin !== 'cd' && bin !== 'pushd' && bin !== 'popd') {
+        this.preBuiltinSnapshot = null;
+        return false;
+      }
+      if (inPipeline) {
+        this.preBuiltinSnapshot = null;
+        return true;
+      }
+      this.preBuiltinSnapshot = this.snapshot();
 
       if (bin === 'cd') {
         let dirArg = '';
@@ -1998,7 +2066,6 @@ export function createShellDirTracker({
       return true;
     },
   };
-  tracker.branchBase = tracker.snapshot();
   return tracker;
 }
 
@@ -2432,8 +2499,37 @@ export function inspectReferencedScripts(command, cwd, maxChars = 6000, depth = 
                 continue;
               }
             }
+            if (isPythonBin && tok === '-m') {
+              inlineCode = true;
+              const modName = rest[i + 1] || '';
+              i += 1;
+              if (!modName || /[$`]/.test(modName) || effectiveCwdUncertain || !/^[A-Za-z_][A-Za-z0-9_.]*$/.test(modName)) {
+                cacheable = false;
+                continue;
+              }
+              const parts = modName.split('.');
+              const pyEntryCandidates = [
+                join(effectiveSegCwd, ...parts) + '.py',
+                join(effectiveSegCwd, ...parts, '__main__.py'),
+                join(effectiveSegCwd, ...parts, '__init__.py'),
+                join(effectiveSegCwd, 'src', ...parts) + '.py',
+                join(effectiveSegCwd, 'src', ...parts, '__main__.py'),
+                join(effectiveSegCwd, 'src', ...parts, '__init__.py'),
+              ];
+              let foundLocalPy = false;
+              for (const entryPath of pyEntryCandidates) {
+                if (existsSync(entryPath) && statSync(entryPath).isFile()) {
+                  candidateScripts.push(entryPath);
+                  foundLocalPy = true;
+                }
+              }
+              if (!foundLocalPy) {
+                cacheable = false;
+              }
+              continue;
+            }
             if (
-              (isPythonBin && (tok === '-c' || tok === '-m')) ||
+              (isPythonBin && tok === '-c') ||
               (isNodeBin && (tok === '-e' || tok === '--eval' || tok === '-p' || tok === '--print')) ||
               (isOtherRunner && (tok === '-e' || tok === '-E'))
             ) {
@@ -2462,9 +2558,47 @@ export function inspectReferencedScripts(command, cwd, maxChars = 6000, depth = 
             if (scriptExtRe.test(tok)) candidateScripts.push(tok);
             break;
           }
-        } else if (rawBin && rawBin.includes('/') && scriptExtRe.test(rawBin)) {
-          // Recognize directly invoked executable scripts with ANY directory separator (e.g. `scripts/deploy.sh`, `./run.py`, `/abs/job.sh`)
-          candidateScripts.push(rawBin);
+        } else if (rawBin && rawBin.includes('/')) {
+          const isSystemBin = /^\/(?:usr\/(?:local\/)?)?s?bin\//i.test(rawBin);
+          if (scriptExtRe.test(rawBin)) {
+            candidateScripts.push(rawBin);
+          } else if (!isSystemBin) {
+            // Inspect directly invoked local extensionless executables (e.g. `./scripts/deploy`):
+            // hash & sample text/shebang scripts, hash opaque binaries so edits invalidate tickets!
+            if (/[$`]/.test(rawBin) || (!isAbsolute(rawBin) && !rawBin.startsWith('~/') && effectiveCwdUncertain)) {
+              cacheable = false;
+            } else {
+              const expBin = expandShellDirToken(rawBin);
+              const absBin = isAbsolute(expBin) ? resolve(expBin) : resolve(effectiveSegCwd, expBin);
+              try {
+                if (existsSync(absBin) && statSync(absBin).isFile()) {
+                  const probeBuf = Buffer.alloc(512);
+                  const fd = openSync(absBin, 'r');
+                  let bytesRead = 0;
+                  try {
+                    bytesRead = readSync(fd, probeBuf, 0, 512, 0);
+                  } finally {
+                    closeSync(fd);
+                  }
+                  const headSlice = probeBuf.subarray(0, bytesRead);
+                  const isTextScript =
+                    (bytesRead >= 2 && headSlice[0] === 0x23 && headSlice[1] === 0x21) || // `#!` shebang
+                    !headSlice.includes(0x00);
+                  if (isTextScript) {
+                    candidateScripts.push(rawBin);
+                  } else if (!seen.has(absBin)) {
+                    seen.add(absBin);
+                    const digest = hashFileFull(absBin);
+                    digests.push({ path: absBin, rawPath: rawBin, sha256: digest.sha256, size: digest.size });
+                  }
+                } else {
+                  candidateScripts.push(rawBin);
+                }
+              } catch {
+                cacheable = false;
+              }
+            }
+          }
         }
         // Also collect `--include <script>` / `--include=<script>` from tokens
         for (let i = 0; i < rest.length; i += 1) {
@@ -2594,6 +2728,7 @@ export function classifyDeterministic({
   baseName,
   input,
   cwd,
+  candidateCwds = null,
   cfg,
   repoRoot = null,
   homeDir = homedir(),
@@ -2655,7 +2790,7 @@ export function classifyDeterministic({
         reason: 'Attempting to self-approve, disable, redirect, or tamper with Counsel guardrail controls.',
       };
     }
-    if (hasGitHooksTamper(cmd, { cwd, homeDir })) {
+    if (hasGitHooksTamper(cmd, { cwd, homeDir, candidateCwds })) {
       return {
         action: 'deny',
         by: 'deterministic',
@@ -2663,7 +2798,7 @@ export function classifyDeterministic({
         reason: 'Direct tampering with `.git/hooks` or `core.hooksPath`.',
       };
     }
-    if (hasCounselStateTamper(cmd, { homeDir, env, cwd })) {
+    if (hasCounselStateTamper(cmd, { homeDir, env, cwd, candidateCwds })) {
       return {
         action: 'deny',
         by: 'deterministic',
@@ -3290,24 +3425,32 @@ export function evaluatePostToolUse(
       (hasRunningEnvelope || baseName === 'exec_command' || baseName === 'write_stdin'),
   );
   const authoritativeExitCode = objExitCode !== null ? objExitCode : parsedEnvelopeExit;
+  // Suppress inferred terminal failure flags while authoritative running metadata is active;
+  // preserve intermediate diagnostics separately via `hasIntermediateError` & `outputTail`.
   const isError = Boolean(
-    hasTerminalFailureFlag ||
-      (authoritativeExitCode !== null
-        ? authoritativeExitCode > 0
-        : hasExplicitTerminalStatus
-          ? false
-          : textSignalsFailure),
+    !isRunning &&
+      (hasTerminalFailureFlag ||
+        (authoritativeExitCode !== null
+          ? authoritativeExitCode > 0
+          : hasExplicitTerminalStatus
+            ? false
+            : textSignalsFailure)),
   );
+  const hasIntermediateError = Boolean(isRunning && textSignalsFailure);
 
   const exitCode = isRunning
     ? null
     : authoritativeExitCode !== null
       ? authoritativeExitCode
-      : parsedExit !== null
-        ? parsedExit
-        : isError
+      : hasExplicitTerminalStatus
+        ? isError
           ? 1
-          : 0;
+          : 0
+        : parsedExit !== null
+          ? parsedExit
+          : isError
+            ? 1
+            : 0;
 
   const target = !externalMcp && SHELL_TOOLS.has(baseName)
     ? getShellCommand(input).slice(0, 180)
@@ -3338,6 +3481,7 @@ export function evaluatePostToolUse(
             prev.status = isRunning ? 'running' : isError ? 'failed' : 'completed';
             prev.exitCode = exitCode;
             prev.isError = isError;
+            prev.hasIntermediateError = hasIntermediateError || undefined;
             if (testCounts) prev.testCounts = testCounts;
             if (isRunning) {
               prev.outputTail = redactText(responseText.slice(-500));
@@ -3375,6 +3519,7 @@ export function evaluatePostToolUse(
             cwd,
             uncertain: false,
             dirStack: [],
+            candidateCwds: cwd ? [cwd] : [],
           };
         }
       }
@@ -3388,6 +3533,7 @@ export function evaluatePostToolUse(
         execSessionId: execSessionId || undefined,
         exitCode,
         isError,
+        hasIntermediateError: hasIntermediateError || undefined,
         testCounts: testCounts || undefined,
         outputTail:
           isError || textSignalsFailure || testCounts || isRunning ? redactText(responseText.slice(-500)) : undefined,
@@ -3658,15 +3804,59 @@ export function analyzeShellPublications(
       }
     }
 
-    if (baseBin === 'gh' && restArgs[0] === 'pr' && restArgs[1] === 'create') {
-      actions.push({
-        action: 'gh pr create',
-        kind: 'pr_create',
-        targetDir: segCwd,
-        chainedWithCommit: sawCommitInChain,
-        explicitAbsoluteDir: segExplicitAbs,
-        cwdUncertain: segUncertain,
-      });
+    if (baseBin === 'gh') {
+      // Consume GitHub CLI global options (`-R`/`--repo`, `--hostname`) BEFORE locating `pr create`,
+      // and capture explicit `--repo` / `--head` targets so PR creation is bound to the exact repo & branch!
+      let ghRepoSlug = null;
+      let ghHeadBranch = null;
+      const ghPositionals = [];
+      for (let i = 0; i < restArgs.length; i += 1) {
+        const a = restArgs[i];
+        if (a === '--') {
+          ghPositionals.push(...restArgs.slice(i + 1));
+          break;
+        }
+        if ((a === '-R' || a === '--repo') && restArgs[i + 1]) {
+          ghRepoSlug = restArgs[i + 1];
+          i += 1;
+          continue;
+        }
+        if (a.startsWith('--repo=')) {
+          ghRepoSlug = a.slice('--repo='.length);
+          continue;
+        }
+        if (a.startsWith('-R') && a.length > 2) {
+          ghRepoSlug = a.slice(2);
+          continue;
+        }
+        if ((a === '-H' || a === '--head') && restArgs[i + 1]) {
+          ghHeadBranch = restArgs[i + 1];
+          i += 1;
+          continue;
+        }
+        if (a.startsWith('--head=')) {
+          ghHeadBranch = a.slice('--head='.length);
+          continue;
+        }
+        if ((a === '--hostname' || a === '-B' || a === '--base' || a === '-t' || a === '--title' || a === '-b' || a === '--body' || a === '-F' || a === '--body-file') && restArgs[i + 1]) {
+          i += 1;
+          continue;
+        }
+        if (a.startsWith('-')) continue;
+        ghPositionals.push(a);
+      }
+      if (ghPositionals[0] === 'pr' && ghPositionals[1] === 'create') {
+        actions.push({
+          action: 'gh pr create',
+          kind: 'pr_create',
+          targetDir: segCwd,
+          requestedRepoSlug: ghRepoSlug || null,
+          requestedHead: ghHeadBranch || null,
+          chainedWithCommit: sawCommitInChain,
+          explicitAbsoluteDir: segExplicitAbs,
+          cwdUncertain: segUncertain,
+        });
+      }
     }
   }
 
@@ -3811,6 +4001,12 @@ export function prepareInteractiveStdin({
   const initialShellCwd = savedDir ? savedDir.cwd : launchedRunningEvent?.cwd || baseCwd;
   const initialShellUncertain = Boolean(savedDir?.uncertain);
   const initialDirStack = Array.isArray(savedDir?.dirStack) ? savedDir.dirStack.map((d) => ({ ...d })) : [];
+  const initialCandidateCwds =
+    Array.isArray(savedDir?.candidateCwds) && savedDir.candidateCwds.length > 0
+      ? [...savedDir.candidateCwds]
+      : !initialShellUncertain && initialShellCwd
+        ? [initialShellCwd]
+        : [];
 
   const hasControlEdit =
     /[\x1b\x08\x7f]/.test(stdinChars) &&
@@ -3883,6 +4079,7 @@ export function prepareInteractiveStdin({
     homeDir,
   });
   nextDirTracker.dirStack = initialDirStack;
+  nextDirTracker.candidateCwds = [...initialCandidateCwds];
   if (completedLines.trim()) {
     for (const ev of parseShellSegmentsWithSubshells(completedLines)) {
       if (ev.type === 'push') {
@@ -3909,6 +4106,7 @@ export function prepareInteractiveStdin({
     cwd: nextDirTracker.cwd,
     uncertain: Boolean(nextDirTracker.uncertain),
     dirStack: nextDirTracker.dirStack.map((d) => ({ ...d })),
+    candidateCwds: nextDirTracker.getCandidateCwds(),
   };
 
   let committed = false;
@@ -3940,6 +4138,7 @@ export function prepareInteractiveStdin({
     trailingPending,
     initialShellCwd,
     initialShellUncertain,
+    initialCandidateCwds,
     nextShellDir,
     hasControlEdit,
     overflowed,
@@ -4016,7 +4215,17 @@ export async function evaluatePreToolGuard(
   }
 
   // Layer 0: Deterministic fast-floor & read-only short-circuit (<0.5ms, zero disk I/O on truly read-only/recovery allows)
-  const det = classifyDeterministic({ rawName, baseName, input: evalInput, cwd: effectiveCwd, cfg, repoRoot, homeDir, env });
+  const det = classifyDeterministic({
+    rawName,
+    baseName,
+    input: evalInput,
+    cwd: effectiveCwd,
+    candidateCwds: isInteractiveStdin && effectiveStdin ? effectiveStdin.initialCandidateCwds : null,
+    cfg,
+    repoRoot,
+    homeDir,
+    env,
+  });
   if (det.action === 'allow' && LOCK_EXEMPT_ALLOW_SOURCES.has(det.by)) {
     return allowWithCommit('allow', '');
   }
