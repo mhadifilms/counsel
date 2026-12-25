@@ -280,6 +280,15 @@ export function mintApprovalTicket(
 }
 
 /**
+ * Non-consuming lookup for an active approval ticket pinned to (actionHash, sessionId).
+ */
+export function peekApprovalTicket({ actionHash, sessionId = null }, { homeDir = homedir() } = {}) {
+  if (!actionHash) return null;
+  const tickets = readValidTickets(homeDir);
+  return tickets.find((t) => t.actionHash === actionHash && (!t.sessionId || !sessionId || t.sessionId === sessionId)) || null;
+}
+
+/**
  * Checks if an exact actionHash has an active approval ticket (<1ms).
  * Binds tickets to the originating sessionId (preventing cross-session ticket theft)
  * and consumes `once` tickets immediately.
@@ -337,15 +346,23 @@ export function isSyntheticUserPrompt(prompt) {
   return !stripSyntheticUserPrompt(prompt);
 }
 
-export function readTranscriptUserMessages(transcriptPath, limit = 15) {
-  if (!transcriptPath || !existsSync(transcriptPath)) return [];
+/**
+ * Reads real human user messages from a Claude Code or Codex JSONL transcript along with
+ * the byte offset immediately after the latest real human turn, ignoring synthetic
+ * harness prompts and duplicate Codex event_msg/response_item pairs.
+ */
+export function readTranscriptLatestUserTurn(transcriptPath, limit = 15) {
+  if (!transcriptPath || !existsSync(transcriptPath)) {
+    return { messages: [], latestMessage: '', latestOffsetBytes: 0 };
+  }
   let raw = '';
+  let start = 0;
   try {
     const sz = statSync(transcriptPath).size;
     const maxBytes = 512_000;
-    const start = Math.max(0, sz - maxBytes);
+    start = Math.max(0, sz - maxBytes);
     const len = sz - start;
-    if (len <= 0) return [];
+    if (len <= 0) return { messages: [], latestMessage: '', latestOffsetBytes: 0 };
     const buf = Buffer.alloc(len);
     const fd = openSync(transcriptPath, 'r');
     try {
@@ -356,13 +373,24 @@ export function readTranscriptUserMessages(transcriptPath, limit = 15) {
     raw = buf.toString('utf8');
     if (start > 0) {
       const nl = raw.indexOf('\n');
-      if (nl !== -1) raw = raw.slice(nl + 1);
+      if (nl !== -1) {
+        start += Buffer.byteLength(raw.slice(0, nl + 1), 'utf8');
+        raw = raw.slice(nl + 1);
+      }
     }
   } catch {
-    return [];
+    return { messages: [], latestMessage: '', latestOffsetBytes: 0 };
   }
+
   const out = [];
-  for (const line of raw.split('\n')) {
+  let cursor = start;
+  let latestOffsetBytes = 0;
+  const lines = raw.split('\n');
+  for (let idx = 0; idx < lines.length; idx += 1) {
+    const line = lines[idx];
+    const lineBytes = Buffer.byteLength(line, 'utf8') + (idx < lines.length - 1 ? 1 : 0);
+    const lineEnd = cursor + lineBytes;
+    cursor = lineEnd;
     if (!line.includes('user')) continue;
     let obj;
     try {
@@ -402,10 +430,24 @@ export function readTranscriptUserMessages(transcriptPath, limit = 15) {
 
     const cleaned = stripSyntheticUserPrompt(text);
     if (cleaned && cleaned.length >= 2) {
-      out.push(cleaned.slice(0, 1200));
+      const bounded = cleaned.slice(0, 1200);
+      // Deduplicate consecutive identical Codex event_msg + response_item records while advancing offset
+      if (out.length === 0 || out[out.length - 1] !== bounded) {
+        out.push(bounded);
+      }
+      latestOffsetBytes = lineEnd;
     }
   }
-  return out.slice(-limit);
+  const messages = out.slice(-limit);
+  return {
+    messages,
+    latestMessage: messages.length > 0 ? messages[messages.length - 1] : '',
+    latestOffsetBytes,
+  };
+}
+
+export function readTranscriptUserMessages(transcriptPath, limit = 15) {
+  return readTranscriptLatestUserTurn(transcriptPath, limit).messages;
 }
 
 /**

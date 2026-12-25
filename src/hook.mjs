@@ -510,8 +510,20 @@ function buildHookCommand(binPath, eventName, client) {
   return `node "${fastBin}" hook --event ${eventName} --client ${client}`;
 }
 
+function resolveExistingSymlinkTarget(filePath) {
+  try {
+    if (lstatSync(filePath).isSymbolicLink() && existsSync(filePath)) {
+      return realpathSync(filePath);
+    }
+  } catch {
+    // missing or broken
+  }
+  return filePath;
+}
+
 function upsertEventHook(filePath, eventName, entry) {
-  const config = existsSync(filePath) ? JSON.parse(readFileSync(filePath, 'utf8')) : {};
+  const writeTarget = resolveExistingSymlinkTarget(filePath);
+  const config = existsSync(writeTarget) ? JSON.parse(readFileSync(writeTarget, 'utf8')) : {};
   if (!config.hooks || typeof config.hooks !== 'object') config.hooks = {};
   if (!Array.isArray(config.hooks[eventName])) config.hooks[eventName] = [];
 
@@ -519,8 +531,8 @@ function upsertEventHook(filePath, eventName, entry) {
   if (idx >= 0) config.hooks[eventName][idx] = entry;
   else config.hooks[eventName].push(entry);
 
-  writeJsonAtomic(filePath, config);
-  return filePath;
+  writeJsonAtomic(writeTarget, config);
+  return writeTarget;
 }
 
 function upsertAntigravityHooks(filePath, binPath, { includeRuntimeGuard = true } = {}) {
@@ -626,6 +638,7 @@ export function installHooks({
   const codexDir = join(homeDir, '.codex');
   if (existsSync(codexDir)) {
     const hooksPath = join(codexDir, 'hooks.json');
+    const resolvedHooksTarget = resolveExistingSymlinkTarget(hooksPath);
     const codexPreEntry = {
       matcher: includeRuntimeGuard
         ? '(^|.*[_.])(Bash|bash|exec|exec_command|shell|shell_command|Edit|Write|MultiEdit|apply_patch|ApplyPatch)$|^mcp__.*|(^|.*(__|\\.))pull_request_create$|(^|.*(__|\\.))tool_call$'
@@ -639,10 +652,10 @@ export function installHooks({
         },
       ],
     };
-    installed.hooks.push(upsertEventHook(hooksPath, 'PreToolUse', codexPreEntry));
+    installed.hooks.push(upsertEventHook(resolvedHooksTarget, 'PreToolUse', codexPreEntry));
 
     if (includeRuntimeGuard) {
-      upsertEventHook(hooksPath, 'UserPromptSubmit', {
+      upsertEventHook(resolvedHooksTarget, 'UserPromptSubmit', {
         hooks: [
           {
             type: 'command',
@@ -651,7 +664,7 @@ export function installHooks({
           },
         ],
       });
-      upsertEventHook(hooksPath, 'PostToolUse', {
+      upsertEventHook(resolvedHooksTarget, 'PostToolUse', {
         matcher: '(^|.*[_.])(Bash|bash|exec|exec_command|shell|shell_command|Edit|Write|MultiEdit|apply_patch|ApplyPatch)$|^mcp__.*',
         hooks: [
           {
@@ -661,7 +674,7 @@ export function installHooks({
           },
         ],
       });
-      upsertEventHook(hooksPath, 'Stop', {
+      upsertEventHook(resolvedHooksTarget, 'Stop', {
         hooks: [
           {
             type: 'command',
@@ -680,9 +693,9 @@ export function installHooks({
     if (existsSync(codexAccountsDir)) {
       const canonicalHooksPath = (() => {
         try {
-          return realpathSync(hooksPath);
+          return realpathSync(resolvedHooksTarget);
         } catch {
-          return resolve(hooksPath);
+          return resolve(resolvedHooksTarget);
         }
       })();
       for (const entry of readdirSync(codexAccountsDir)) {

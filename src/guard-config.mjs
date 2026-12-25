@@ -245,6 +245,9 @@ export function readSessionLedger(sessionId, { homeDir = homedir(), env = proces
     if (!Number.isFinite(existing.turnStartOffsetBytes)) {
       existing.turnStartOffsetBytes = existing.transcriptOffsetBytes || 0;
     }
+    if (!Number.isFinite(existing.lastTranscriptUserOffsetBytes)) {
+      existing.lastTranscriptUserOffsetBytes = existing.turnStartOffsetBytes || 0;
+    }
     if (!existing.appealsByHash || typeof existing.appealsByHash !== 'object') existing.appealsByHash = {};
     return existing;
   }
@@ -258,6 +261,7 @@ export function readSessionLedger(sessionId, { homeDir = homedir(), env = proces
     transcriptPath: null,
     transcriptOffsetBytes: 0,
     turnStartOffsetBytes: 0,
+    lastTranscriptUserOffsetBytes: 0,
     toolEvents: [],
     mustDisclose: [],
     openLocks: [],

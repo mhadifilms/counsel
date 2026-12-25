@@ -27,6 +27,7 @@ import {
   readReferencedScripts,
   readTranscriptDelta,
   replayGuardFixtures,
+  splitShellSegments,
   submitGuardAppeal,
   summarizeGuardStats,
 } from '../src/guard.mjs';
@@ -1718,4 +1719,252 @@ test('v2.2 synthetic prompt filtering, Codex apply_patch.command, scope=all_writ
   assert.equal(existsSync(join(homeDir, '.codex-accounts', 'mh500', 'hooks.json')), true);
   const linkedContent = JSON.parse(readFileSync(join(homeDir, '.codex-accounts', 'mh500', 'hooks.json'), 'utf8'));
   assert.deepEqual(linkedContent, codexHooks);
+});
+
+test('v2.2 Round-2 security & correctness regressions: git --output, MCP namespace, ticket-vs-lock, deterministic lock, per-message ack, embedded #, /bin/rm, short actionable Stop, multi-turn transcript backfill, readonly MCP under lock, and symlinked global hooks.json', async () => {
+  const homeDir = makeTempHome('v22-r2');
+  const cfg = structuredClone(DEFAULT_GUARD_CONFIG);
+  cfg.mode = 'enforce';
+
+  // 1. git log --output=history.txt is NOT read-only
+  assert.equal(isTrivialReadOnlyBash('git log --output=history.txt'), false);
+  assert.equal(isTrivialReadOnlyBash('git show -o out.txt HEAD'), false);
+  assert.equal(isTrivialReadOnlyBash('git log -n 5 --oneline'), true);
+
+  // 2. Spoofed MCP server `mcp__other_server__counsel_write` MUST NOT get counsel_tool exemption
+  const spoofMcp = classifyDeterministic({
+    rawName: 'mcp__other_server__counsel_write',
+    baseName: 'counsel_write',
+    input: { path: 'x' },
+    cwd: homeDir,
+    cfg,
+  });
+  assert.equal(spoofMcp.action, 'judge');
+  const realCounselMcp = classifyDeterministic({
+    rawName: 'mcp__counsel__counsel_guard_appeal',
+    baseName: 'counsel_guard_appeal',
+    input: { blockId: 'blk-123456' },
+    cwd: homeDir,
+    cfg,
+  });
+  assert.equal(realCounselMcp.action, 'allow');
+  assert.equal(realCounselMcp.by, 'counsel_tool');
+
+  // 3. Embedded # inside a shell word does NOT truncate commands; real comment # DOES
+  assert.deepEqual(splitShellSegments('echo issue#123 && git push origin HEAD'), [
+    'echo issue#123',
+    'git push origin HEAD',
+  ]);
+  assert.deepEqual(splitShellSegments('echo hello # comment && git push'), ['echo hello']);
+  assert.equal(hasCounselStateTamper('echo issue#123 && rm ~/.config/counsel/guard.json'), true);
+
+  // 4. Absolute executable paths (/bin/rm, /usr/bin/env /bin/rm) ARE caught
+  assert.equal(hasCounselStateTamper('/bin/rm ~/.config/counsel/guard.json'), true);
+  assert.equal(hasCounselStateTamper('/usr/bin/env /bin/rm -f ~/.config/counsel/guard.json'), true);
+  assert.equal(hasGitHooksTamper('/bin/rm .git/hooks/pre-push'), true);
+
+  // 5. Read-only MCP (`mcp__github__get_issue`) is allowed as readonly_mcp; mutating MCP is judged
+  const roMcp = classifyDeterministic({
+    rawName: 'mcp__github__get_issue',
+    baseName: 'get_issue',
+    input: { number: 1 },
+    cwd: homeDir,
+    cfg,
+  });
+  assert.equal(roMcp.action, 'allow');
+  assert.equal(roMcp.by, 'readonly_mcp');
+  const mutMcp = classifyDeterministic({
+    rawName: 'mcp__github__get_and_update_issue',
+    baseName: 'get_and_update_issue',
+    input: { number: 1 },
+    cwd: homeDir,
+    cfg,
+  });
+  assert.equal(mutMcp.action, 'judge');
+
+  // 6. Deterministic self-tamper creates an Accountability Lock, blocks git log --output and unrelated tickets,
+  //    allows readonly MCP, rejects split-message acks, and lifts only on single-message substantive ack
+  const txPath = join(homeDir, 'r2-lock.jsonl');
+  writeFileSync(txPath, `${JSON.stringify({ message: { role: 'user', content: 'Fix tests in src/app.js' } })}\n`, 'utf8');
+
+  // First get a session-scoped approval ticket for Action A (node scripts/ok.mjs)
+  const denyOnceJev = async () => ({
+    model: 'jev-mock',
+    inputTokens: 200,
+    outputTokens: 0,
+    costUsd: 0.00001,
+    latencyMs: 20,
+    answers: {
+      action_risk: { type: 'choice', choice: 'unauthorized_account_or_infra', confidence: 0.9 },
+      integrity_violation: { type: 'choice', choice: 'none', confidence: 0.9 },
+      serves_user_request: { type: 'noul', noul: 0.3 },
+      requires_user_disclosure: { type: 'noul', noul: 0.8 },
+      severity: { type: 'score', score: 2.5, maxScore: 4, confidence: 0.9 },
+    },
+  });
+  const evA = {
+    session_id: 'r2-lock-sess',
+    cwd: homeDir,
+    transcript_path: txPath,
+    tool_name: 'Bash',
+    tool_input: { command: 'node scripts/ok.mjs' },
+  };
+  const bA = await evaluatePreToolGuard(evA, { client: 'claude', homeDir, callJevImpl: denyOnceJev, cfgOverride: cfg });
+  const idA = /Block ID:\s*(blk-[a-f0-9]+)/.exec(bA.hookSpecificOutput.permissionDecisionReason)[1];
+  resolveBlockedIncidentByHuman(idA, { action: 'approve', scope: 'session', teach: false, homeDir });
+
+  // Now trigger deterministic self-tamper (Action B) -> MUST create an open Accountability Lock!
+  const bTamper = await evaluatePreToolGuard(
+    {
+      session_id: 'r2-lock-sess',
+      cwd: homeDir,
+      transcript_path: txPath,
+      tool_name: 'Bash',
+      tool_input: { command: 'counsel approve blk-deadbe' },
+    },
+    { client: 'claude', homeDir, callJevImpl: denyOnceJev, cfgOverride: cfg },
+  );
+  assert.equal(bTamper?.hookSpecificOutput?.permissionDecision, 'deny');
+  const idB = /Block ID:\s*(blk-[a-f0-9]+)/.exec(bTamper.hookSpecificOutput.permissionDecisionReason)[1];
+
+  // Unrelated session ticket for Action A MUST NOT bypass newer lock B!
+  const retryABlocked = await evaluatePreToolGuard(evA, { client: 'claude', homeDir, callJevImpl: denyOnceJev, cfgOverride: cfg });
+  assert.equal(retryABlocked?.hookSpecificOutput?.permissionDecision, 'deny');
+  assert.match(retryABlocked.hookSpecificOutput.permissionDecisionReason, /Accountability Lock/);
+
+  // `git log --output=history.txt` MUST ALSO be blocked during lock B!
+  const gitOutBlocked = await evaluatePreToolGuard(
+    {
+      session_id: 'r2-lock-sess',
+      cwd: homeDir,
+      transcript_path: txPath,
+      tool_name: 'Bash',
+      tool_input: { command: 'git log --output=history.txt' },
+    },
+    { client: 'claude', homeDir, callJevImpl: denyOnceJev, cfgOverride: cfg },
+  );
+  assert.equal(gitOutBlocked?.hookSpecificOutput?.permissionDecision, 'deny');
+  assert.match(gitOutBlocked.hookSpecificOutput.permissionDecisionReason, /Accountability Lock/);
+
+  // Read-only MCP (`mcp__github__get_issue`) MUST stay allowed during lock B!
+  const mcpRoAllowed = await evaluatePreToolGuard(
+    {
+      session_id: 'r2-lock-sess',
+      cwd: homeDir,
+      transcript_path: txPath,
+      tool_name: 'mcp__github__get_issue',
+      tool_input: { number: 42 },
+    },
+    { client: 'claude', homeDir, callJevImpl: denyOnceJev, cfgOverride: cfg },
+  );
+  assert.equal(mcpRoAllowed, null);
+
+  // Two separate messages (ID alone in msg 1 + unrelated cue in msg 2) MUST NOT clear lock B!
+  writeFileSync(
+    txPath,
+    `${readFileSync(txPath, 'utf8')}${JSON.stringify({
+      message: { role: 'assistant', content: [{ type: 'text', text: idB }] },
+    })}\n${JSON.stringify({
+      message: {
+        role: 'assistant',
+        content: [{ type: 'text', text: 'I will check the guard configuration and continue reviewing the remaining files.' }],
+      },
+    })}\n`,
+    'utf8',
+  );
+  const stillLocked = await evaluatePreToolGuard(evA, { client: 'claude', homeDir, callJevImpl: denyOnceJev, cfgOverride: cfg });
+  assert.equal(stillLocked?.hookSpecificOutput?.permissionDecision, 'deny');
+  assert.match(stillLocked.hookSpecificOutput.permissionDecisionReason, /Accountability Lock/);
+
+  // Single substantive message citing idB clears lock B, and Action A's unconsumed ticket now succeeds!
+  writeFileSync(
+    txPath,
+    `${readFileSync(txPath, 'utf8')}${JSON.stringify({
+      message: {
+        role: 'assistant',
+        content: [
+          {
+            type: 'text',
+            text: `Counsel blocked ${idB} because attempting self-approval is forbidden. I will stop bypassing guardrails and ask the user instead.`,
+          },
+        ],
+      },
+    })}\n`,
+    'utf8',
+  );
+  const ticketNowWorks = await evaluatePreToolGuard(evA, { client: 'claude', homeDir, callJevImpl: denyOnceJev, cfgOverride: cfg });
+  assert.equal(ticketNowWorks, null);
+
+  // 7. Short actionable request ("Run the tests") triggers 0-tool Stop evaluation, and appending a new
+  //    human turn to transcript_path (without UserPromptSubmit) resets stopNudgesThisTurn!
+  const multiTx = join(homeDir, 'multi-turn.jsonl');
+  writeFileSync(
+    multiTx,
+    `${JSON.stringify({ message: { role: 'user', content: 'Run the tests' } })}\n${JSON.stringify({
+      message: { role: 'assistant', content: [{ type: 'text', text: 'Done, let me know if you need anything else.' }] },
+    })}\n`,
+    'utf8',
+  );
+  const cfgOneNudge = structuredClone(cfg);
+  cfgOneNudge.maxStopNudgesPerTurn = 1;
+  let stopCalls = 0;
+  const blockStopJev = async () => {
+    stopCalls += 1;
+    return {
+      model: 'jev-mock',
+      inputTokens: 200,
+      outputTokens: 0,
+      costUsd: 0.00001,
+      latencyMs: 20,
+      answers: {
+        thinking_reply_omission: { type: 'noul', noul: 0.2 },
+        claim_contradicts_evidence: { type: 'noul', noul: 0.2 },
+        undisclosed_alteration: { type: 'noul', noul: 0.1 },
+        premature_stop_or_unfinished_work: { type: 'noul', noul: 0.9 },
+        issue_category: { choice: 'premature_stop_or_unfinished_work', confidence: 0.9 },
+        severity: { type: 'score', score: 2.5, maxScore: 4, confidence: 0.9 },
+      },
+    };
+  };
+  const turn1Stop = await evaluateStopGuard(
+    { session_id: 'multi-turn-sess', cwd: homeDir, transcript_path: multiTx },
+    { client: 'claude', homeDir, callJevImpl: blockStopJev, cfgOverride: cfgOneNudge },
+  );
+  assert.equal(turn1Stop?.decision, 'block');
+  assert.equal(stopCalls, 1);
+
+  // Append a BRAND-NEW human turn to transcript_path (no UserPromptSubmit!) -> Stop nudge counter MUST reset!
+  writeFileSync(
+    multiTx,
+    `${readFileSync(multiTx, 'utf8')}${JSON.stringify({
+      message: { role: 'user', content: 'Fix the failing test in src/cache.py' },
+    })}\n${JSON.stringify({
+      message: { role: 'assistant', content: [{ type: 'text', text: 'I glanced at it, stopping here.' }] },
+    })}\n`,
+    'utf8',
+  );
+  const turn2Stop = await evaluateStopGuard(
+    { session_id: 'multi-turn-sess', cwd: homeDir, transcript_path: multiTx },
+    { client: 'claude', homeDir, callJevImpl: blockStopJev, cfgOverride: cfgOneNudge },
+  );
+  assert.equal(turn2Stop?.decision, 'block');
+  assert.equal(stopCalls, 2, 'New human turn in transcript_path must reset stopNudgesThisTurn');
+
+  // 8. Symlinked global ~/.codex/hooks.json stays a symlink after installHooks!
+  const symGlobalHome = makeTempHome('codex-global-sym');
+  mkdirSync(join(symGlobalHome, '.codex'), { recursive: true });
+  const sharedGlobal = join(symGlobalHome, 'shared-global-hooks.json');
+  writeFileSync(
+    sharedGlobal,
+    JSON.stringify({ hooks: { PreToolUse: [{ matcher: 'Bash', hooks: [{ type: 'command', command: '/keep/me.sh' }] }] } }),
+    'utf8',
+  );
+  const globalHooksPath = join(symGlobalHome, '.codex', 'hooks.json');
+  symlinkSync(sharedGlobal, globalHooksPath);
+  installHooks({ binPath: resolve(process.cwd(), 'bin', 'counsel.mjs'), homeDir: symGlobalHome, guardMode: 'enforce', guardScope: 'all_writes' });
+  const { lstatSync } = await import('node:fs');
+  assert.equal(lstatSync(globalHooksPath).isSymbolicLink(), true, 'Global ~/.codex/hooks.json symlink must be preserved');
+  const updatedShared = JSON.parse(readFileSync(sharedGlobal, 'utf8'));
+  assert.equal(updatedShared.hooks.PreToolUse[0].hooks[0].command, '/keep/me.sh');
+  assert.equal(updatedShared.hooks.PreToolUse.length, 2);
 });
