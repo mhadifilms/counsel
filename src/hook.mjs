@@ -13,6 +13,7 @@
  *     `.counselignore`, or `git config counsel.disabled true`.
  */
 
+import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import {
   existsSync,
@@ -186,7 +187,7 @@ function getRepoRemotesWithSlugs(repoRoot) {
   return remotes;
 }
 
-function queryLiveRemoteBranchSha(repoRoot, remoteName, branchName) {
+function queryLiveRemoteBranchSha(repoRoot, remoteName, branchName, remoteSlug = null) {
   if (!remoteName || !branchName) return { ok: false, sha: '' };
   const targetRef = `refs/heads/${branchName}`;
   const out = git(repoRoot, ['ls-remote', '--heads', remoteName, targetRef], {
@@ -199,11 +200,32 @@ function queryLiveRemoteBranchSha(repoRoot, remoteName, branchName) {
       GIT_SSH_COMMAND: process.env.GIT_SSH_COMMAND || 'ssh -o BatchMode=yes -o ConnectTimeout=3',
     },
   }).trim();
-  if (!out) return { ok: false, sha: '' };
-  for (const line of out.split('\n')) {
-    const parts = line.trim().split(/\s+/);
-    if (parts.length >= 2 && parts[1] === targetRef && /^[0-9a-f]{40}$/i.test(parts[0])) {
-      return { ok: true, sha: parts[0].toLowerCase() };
+  if (out) {
+    for (const line of out.split('\n')) {
+      const parts = line.trim().split(/\s+/);
+      if (parts.length >= 2 && parts[1] === targetRef && /^[0-9a-f]{40}$/i.test(parts[0])) {
+        return { ok: true, sha: parts[0].toLowerCase() };
+      }
+    }
+  }
+  // Fallback: authoritative GitHub API lookup via `gh api` when Git transport auth is unavailable
+  if (remoteSlug && /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(remoteSlug)) {
+    try {
+      const apiOut = execFileSync(
+        'gh',
+        ['api', `repos/${remoteSlug}/git/ref/heads/${encodeURIComponent(branchName)}`, '--jq', '.object.sha'],
+        {
+          cwd: repoRoot,
+          encoding: 'utf8',
+          timeout: 3000,
+          stdio: ['ignore', 'pipe', 'ignore'],
+        },
+      ).trim();
+      if (/^[0-9a-f]{40}$/i.test(apiOut)) {
+        return { ok: true, sha: apiOut.toLowerCase() };
+      }
+    } catch {
+      // gh unavailable, unauthenticated, or offline
     }
   }
   return { ok: false, sha: '' };
@@ -442,6 +464,7 @@ export function evaluatePreToolUse(
     if (!headSha) {
       if (
         hasExplicitGitDirOverride ||
+        gated.kind === 'push' ||
         (gated.kind === 'pr_create' &&
           (gated.isMcpPrTool || gated.requestedRepoSlug || gated.requestedHead || gated.requestedHeadRepo))
       ) {
@@ -522,7 +545,7 @@ export function evaluatePreToolUse(
             : localRemotes;
       let verifiedLiveRemoteMatch = false;
       for (const rem of sourceRemotes) {
-        const live = queryLiveRemoteBranchSha(repoRoot, rem.name, wantBranch);
+        const live = queryLiveRemoteBranchSha(repoRoot, rem.name, wantBranch, rem.slug);
         if (live.ok) {
           if (live.sha !== headSha.toLowerCase()) {
             return finish(
@@ -543,15 +566,19 @@ export function evaluatePreToolUse(
           );
         }
       }
-      if (gated.isMcpPrTool && !verifiedLiveRemoteMatch) {
+      if (!verifiedLiveRemoteMatch) {
         return finish(
           'deny',
-          `Counsel Pre-Push Gate blocked \`${gated.action}\` for head \`${gated.requestedHead}\`: could not verify live remote branch \`${wantBranch}\` matches reviewed local HEAD (${shortSha}) via \`git ls-remote\`. Ensure the remote is reachable and your reviewed commit is pushed before creating the PR.`,
+          `Counsel Pre-Push Gate blocked \`${gated.action}\` for head \`${gated.requestedHead}\`: could not verify live remote branch \`${wantBranch}\` matches reviewed local HEAD (${shortSha}) via \`git ls-remote\` or GitHub API. Ensure the remote is reachable and your reviewed commit is pushed before creating the PR.`,
         );
       }
     }
 
-    // For `git push`, reject inline push-config overrides AND verify explicit refspecs / `--all` / `--mirror` / `:` only publish the reviewed HEAD commit!
+    // For `git push`, reject inline push-config overrides, inspect persisted `remote.<name>.push` / `push.default`,
+    // and verify explicit refspecs / `--all` / `--mirror` / `:` only publish the reviewed HEAD commit!
+    let effectivePushesMultipleRefs = Boolean(gated.pushesMultipleRefs);
+    let hasConfiguredPushRefspecs = false;
+    let pushesToDifferentRemote = false;
     if (gated.kind === 'push') {
       if (gated.hasPushConfigOverride) {
         return finish(
@@ -559,7 +586,62 @@ export function evaluatePreToolUse(
           `Counsel Pre-Push Gate blocked \`${gated.action}\` in "${repoRoot}": inline Git push-config overrides (\`-c remote.*.push\`, \`-c push.*\`, \`--config-env\`, or \`GIT_CONFIG_PARAMETERS\`/\`GIT_CONFIG_COUNT\`) can redirect published refs and bypass refspec verification. Push explicitly without inline push-config overrides after running \`counsel_diff(prePr=true)\`.`,
         );
       }
-      if (gated.pushesMultipleRefs) {
+      // Inspect persisted Git push config when no explicit refspecs were passed on the CLI
+      const hasExplicitCliRefspecs = Array.isArray(gated.pushRefspecs) && gated.pushRefspecs.length > 0;
+      const branchRemote =
+        branch && branch !== 'HEAD'
+          ? git(repoRoot, ['config', '--get', `branch.${branch}.remote`], { allowFail: true }).trim()
+          : '';
+      const targetRemote =
+        gated.pushRemote ||
+        (branch && branch !== 'HEAD'
+          ? git(repoRoot, ['config', '--get', `branch.${branch}.pushRemote`], { allowFail: true }).trim()
+          : '') ||
+        git(repoRoot, ['config', '--get', 'remote.pushDefault'], { allowFail: true }).trim() ||
+        branchRemote ||
+        'origin';
+      if (gated.pushRemote && branchRemote && gated.pushRemote !== branchRemote) {
+        pushesToDifferentRemote = true;
+      }
+      if (!hasExplicitCliRefspecs && !effectivePushesMultipleRefs) {
+        const configuredPushSpecs = targetRemote
+          ? git(repoRoot, ['config', '--get-all', `remote.${targetRemote}.push`], { allowFail: true })
+              .trim()
+              .split('\n')
+              .map((s) => s.trim())
+              .filter(Boolean)
+          : [];
+        if (configuredPushSpecs.length > 0) {
+          hasConfiguredPushRefspecs = true;
+          for (const rawSpec of configuredPushSpecs) {
+            const clean = rawSpec.startsWith('+') ? rawSpec.slice(1) : rawSpec;
+            if (clean === ':' || clean.includes('*')) {
+              effectivePushesMultipleRefs = true;
+              continue;
+            }
+            const colonIdx = clean.indexOf(':');
+            const srcRef = colonIdx >= 0 ? clean.slice(0, colonIdx) : clean;
+            if (!srcRef) continue; // deletion refspec `:dst`
+            const srcSha = git(repoRoot, ['rev-parse', '--verify', '--quiet', `${srcRef}^{commit}`], {
+              allowFail: true,
+            }).trim();
+            if (!srcSha || srcSha !== headSha) {
+              return finish(
+                'deny',
+                `Counsel Pre-Push Gate blocked \`git push\` in "${repoRoot}": configured \`remote.${targetRemote}.push\` refspec \`${rawSpec}\` publishes ref \`${srcRef}\` (${srcSha ? srcSha.slice(0, 8) : 'unresolved'}), which differs from reviewed HEAD (${shortSha} on \`${branch}\`). Push an explicit reviewed refspec instead.`,
+              );
+            }
+          }
+        } else {
+          const pushDefault = git(repoRoot, ['config', '--get', 'push.default'], { allowFail: true })
+            .trim()
+            .toLowerCase();
+          if (pushDefault === 'matching') {
+            effectivePushesMultipleRefs = true;
+          }
+        }
+      }
+      if (effectivePushesMultipleRefs) {
         // Use standard Git format `%(refname:short) %(objectname) %(upstream)` (compatible across all Git versions)
         // and resolve each upstream commit separately; fail CLOSED if enumeration returns empty!
         const refsOut = git(
@@ -630,10 +712,13 @@ export function evaluatePreToolUse(
     }
 
     // For `git push`, allow cleanly when nothing new is being pushed (HEAD === upstream)
-    // ONLY when pushing the current branch to its default upstream (not an explicit alternate refspec/dest).
+    // ONLY when pushing the current branch to its default upstream (no explicit alternate refspec/dest,
+    // no persisted `remote.<name>.push` refspecs, no `push.default=matching`, and no alternate remote).
     const isImplicitCurrentBranchPush =
-      !gated.pushesMultipleRefs &&
+      !effectivePushesMultipleRefs &&
       !gated.hasNonDefaultDest &&
+      !hasConfiguredPushRefspecs &&
+      !pushesToDifferentRemote &&
       (!Array.isArray(gated.pushRefspecs) ||
         gated.pushRefspecs.length === 0 ||
         gated.pushRefspecs.every((r) => r === 'HEAD' || r === branch));

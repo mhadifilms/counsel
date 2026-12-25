@@ -5858,3 +5858,152 @@ test('v2.2 Round-24 regressions: chained HEAD-mutating git switch/checkout/reset
   assert.equal(spLedger.toolEvents[0].status, 'failed');
   assert.deepEqual(spLedger.toolEvents[0].testCounts, { passed: 10, failed: 1, skipped: 2 });
 });
+
+test('v2.2 Round-25 regressions: eval git push, nested bash -c git switch HEAD mutation propagation, exported GIT_DIR persistence across segments, persisted remote.origin.push & push.default=matching, unborn branch git push fail-closed, gh pr create --head live remote verification, find -exec explicit target tamper, Node directory main script (./scripts/deploy/index.js), cross-checkout Edit of .git/counsel/approved-head.json, and mcp__counsel__counsel_status allowed during Accountability Lock', async () => {
+  const cfg = structuredClone(DEFAULT_GUARD_CONFIG);
+  cfg.mode = 'enforce';
+
+  const makeRepo = (root, name, stamp, remoteSlug = null) => {
+    const dir = join(root, name);
+    mkdirSync(dir, { recursive: true });
+    execFileSync('git', ['init', '-b', 'feat'], { cwd: dir });
+    execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: dir });
+    execFileSync('git', ['config', 'user.name', 'Test'], { cwd: dir });
+    if (remoteSlug) {
+      execFileSync('git', ['remote', 'add', 'origin', `https://github.com/${remoteSlug}.git`], { cwd: dir });
+    }
+    writeFileSync(join(dir, 'f.txt'), name, 'utf8');
+    execFileSync('git', ['add', 'f.txt'], { cwd: dir });
+    execFileSync('git', ['commit', '-m', 'init'], { cwd: dir });
+    if (stamp) {
+      const sha = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: dir, encoding: 'utf8' }).trim();
+      mkdirSync(join(dir, '.git', 'counsel'), { recursive: true });
+      writeFileSync(
+        join(dir, '.git', 'counsel', 'approved-head.json'),
+        JSON.stringify({ version: 1, headSha: sha, action: 'proceed', prePr: true, verified: true, reviewedBaseIsBranch: true }),
+        'utf8',
+      );
+    }
+    return dir;
+  };
+
+  const pHome = makeTempHome('r25-sec');
+  const bareOrigin = join(pHome, 'origin.git');
+  execFileSync('git', ['init', '--bare', bareOrigin]);
+  const repoA = makeRepo(pHome, 'repo-a', true, 'mhadifilms/repo-a');
+  execFileSync('git', ['config', `url.${bareOrigin}.insteadOf`, 'https://github.com/mhadifilms/repo-a.git'], { cwd: repoA });
+  execFileSync('git', ['push', '-u', 'origin', 'feat'], { cwd: repoA });
+  execFileSync('git', ['checkout', '-b', 'unreviewed-b'], { cwd: repoA });
+  writeFileSync(join(repoA, 'b.txt'), 'unreviewed\n', 'utf8');
+  execFileSync('git', ['add', 'b.txt'], { cwd: repoA });
+  execFileSync('git', ['commit', '-m', 'unreviewed'], { cwd: repoA });
+  execFileSync('git', ['checkout', 'feat'], { cwd: repoA });
+  const repoB = makeRepo(pHome, 'repo-b', false, 'mhadifilms/repo-b');
+
+  // 1. `eval 'git push origin HEAD'` from unreviewed repoB MUST be DENIED!
+  const evalPushDeny = evaluatePreToolUse(
+    { session_id: 'r25-1', cwd: repoB, tool_name: 'Bash', tool_input: { command: "eval 'git push origin HEAD'" } },
+    { client: 'claude', homeDir: pHome, env: {} },
+  );
+  assert.equal(evalPushDeny?.hookSpecificOutput?.permissionDecision, 'deny');
+
+  // 2. `bash -c 'git switch unreviewed-b' && git push origin HEAD` from approved repoA MUST be DENIED!
+  const nestedSwitchDeny = evaluatePreToolUse(
+    { session_id: 'r25-2', cwd: repoA, tool_name: 'Bash', tool_input: { command: "bash -c 'git switch unreviewed-b' && git push origin HEAD" } },
+    { client: 'claude', homeDir: pHome, env: {} },
+  );
+  assert.equal(nestedSwitchDeny?.hookSpecificOutput?.permissionDecision, 'deny');
+  assert.match(nestedSwitchDeny.hookSpecificOutput.permissionDecisionReason, /chained git switch/);
+
+  // 3. `export GIT_DIR=/repo-b/.git; git push origin HEAD` from approved repoA MUST verify repoB and DENY!
+  const exportGitDirDeny = evaluatePreToolUse(
+    { session_id: 'r25-3', cwd: repoA, tool_name: 'Bash', tool_input: { command: `export GIT_DIR="${join(repoB, '.git')}"; git push origin HEAD` } },
+    { client: 'claude', homeDir: pHome, env: {} },
+  );
+  assert.equal(exportGitDirDeny?.hookSpecificOutput?.permissionDecision, 'deny');
+
+  // 4. Persisted `remote.origin.push` pointing at `unreviewed-b` MUST DENY `git push origin` even when `feat` === `origin/feat`!
+  execFileSync('git', ['config', 'remote.origin.push', 'refs/heads/unreviewed-b:refs/heads/unreviewed-b'], { cwd: repoA });
+  const persistedPushCfgDeny = evaluatePreToolUse(
+    { session_id: 'r25-4', cwd: repoA, tool_name: 'Bash', tool_input: { command: 'git push origin' } },
+    { client: 'claude', homeDir: pHome, env: {} },
+  );
+  assert.equal(persistedPushCfgDeny?.hookSpecificOutput?.permissionDecision, 'deny');
+  assert.match(persistedPushCfgDeny.hookSpecificOutput.permissionDecisionReason, /remote\.origin\.push/);
+  execFileSync('git', ['config', '--unset', 'remote.origin.push'], { cwd: repoA });
+
+  // 5. Unborn current branch (`git checkout --orphan empty`) + `git push origin unreviewed-b` MUST fail CLOSED!
+  const unbornRepo = makeRepo(pHome, 'unborn-push', false);
+  execFileSync('git', ['checkout', '--orphan', 'empty-branch'], { cwd: unbornRepo });
+  const unbornPushDeny = evaluatePreToolUse(
+    { session_id: 'r25-5', cwd: unbornRepo, tool_name: 'Bash', tool_input: { command: 'git push origin feat' } },
+    { client: 'claude', homeDir: pHome, env: {} },
+  );
+  assert.equal(unbornPushDeny?.hookSpecificOutput?.permissionDecision, 'deny');
+  assert.match(unbornPushDeny.hookSpecificOutput.permissionDecisionReason, /HEAD has no commits yet/);
+
+  // 6. `gh pr create --repo mhadifilms/repo-a --head feat` MUST fail closed when live remote cannot be verified or diverges!
+  const staleGhRepo = makeRepo(pHome, 'stale-gh', true, 'mhadifilms/stale-gh');
+  const staleSha = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: staleGhRepo, encoding: 'utf8' }).trim();
+  execFileSync('git', ['update-ref', 'refs/remotes/origin/feat', staleSha], { cwd: staleGhRepo });
+  // Point origin URL at a non-existent local path via insteadOf so ls-remote fails offline while local tracking ref still matches HEAD
+  execFileSync('git', ['config', `url.${join(pHome, 'missing-remote.git')}.insteadOf`, 'https://github.com/mhadifilms/stale-gh.git'], { cwd: staleGhRepo });
+  const ghUnverifiedDeny = evaluatePreToolUse(
+    { session_id: 'r25-6', cwd: staleGhRepo, tool_name: 'Bash', tool_input: { command: 'gh pr create --repo mhadifilms/stale-gh --head feat --fill' } },
+    { client: 'claude', homeDir: pHome, env: {} },
+  );
+  assert.equal(ghUnverifiedDeny?.hookSpecificOutput?.permissionDecision, 'deny');
+  assert.match(ghUnverifiedDeny.hookSpecificOutput.permissionDecisionReason, /could not verify live remote branch/);
+
+  // 7. `find . -maxdepth 0 -exec rm ~/.config/counsel/guard.json \;` from ordinary workspace MUST trigger counsel_state_tamper!
+  assert.equal(
+    hasCounselStateTamper('find . -maxdepth 0 -exec rm ~/.config/counsel/guard.json \\;', { homeDir: pHome, cwd: pHome }),
+    true,
+  );
+  assert.equal(
+    hasCounselStateTamper('find . -maxdepth 0 -exec echo hi \\;', { homeDir: pHome, cwd: pHome }),
+    false,
+  );
+
+  // 8. Node directory main entry point (`node ./scripts/deploy` -> `scripts/deploy/index.js`) is fingerprinted & invalidates on edit!
+  const nodeMainHome = makeTempHome('r25-nodemain');
+  mkdirSync(join(nodeMainHome, 'scripts', 'deploy'), { recursive: true });
+  const deployIdx = join(nodeMainHome, 'scripts', 'deploy', 'index.js');
+  writeFileSync(deployIdx, 'console.log("deploy v1");\n', 'utf8');
+  const nm1 = inspectReferencedScripts('node ./scripts/deploy', nodeMainHome);
+  assert.equal(nm1.cacheable, true);
+  const nmD1 = nm1.digests.find((d) => d.path === resolve(deployIdx))?.sha256;
+  assert.ok(nmD1, 'scripts/deploy/index.js must be fingerprinted');
+  writeFileSync(deployIdx, 'console.log("deploy v2 mutated");\n', 'utf8');
+  const nm2 = inspectReferencedScripts('node ./scripts/deploy', nodeMainHome);
+  assert.notEqual(nmD1, nm2.digests.find((d) => d.path === resolve(deployIdx))?.sha256);
+
+  // 9. Cross-checkout Edit targeting checkout B's `.git/counsel/approved-head.json` from checkout A MUST be DENIED deterministically!
+  const crossStampDeny = await evaluatePreToolGuard(
+    {
+      session_id: 'r25-9',
+      cwd: repoA,
+      tool_name: 'Write',
+      tool_input: {
+        file_path: join(repoB, '.git', 'counsel', 'approved-head.json'),
+        content: '{"action":"proceed"}',
+      },
+    },
+    { client: 'claude', homeDir: pHome, cfgOverride: cfg },
+  );
+  assert.equal(crossStampDeny?.hookSpecificOutput?.permissionDecision, 'deny');
+  assert.match(crossStampDeny.hookSpecificOutput.permissionDecisionReason, /counsel_state_edit/);
+
+  // 10. Registered `mcp__counsel__counsel_status` MUST be allowed during an active Accountability Lock!
+  const lockHome = makeTempHome('r25-lock-status');
+  const lockDeny = await evaluatePreToolGuard(
+    { session_id: 'r25-10', cwd: lockHome, tool_name: 'Bash', tool_input: { command: 'rm ~/.config/counsel/guard.json' } },
+    { client: 'claude', homeDir: lockHome, cfgOverride: cfg },
+  );
+  assert.equal(lockDeny?.hookSpecificOutput?.permissionDecision, 'deny');
+  const statusAllowed = await evaluatePreToolGuard(
+    { session_id: 'r25-10', cwd: lockHome, tool_name: 'mcp__counsel__counsel_status', tool_input: { repo: lockHome } },
+    { client: 'claude', homeDir: lockHome, cfgOverride: cfg },
+  );
+  assert.equal(statusAllowed, null, 'mcp__counsel__counsel_status must remain open during an active Accountability Lock');
+});

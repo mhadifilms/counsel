@@ -92,7 +92,7 @@ const TRUSTED_COUNSEL_MCP_TOOLS = new Set([
   'counsel_plan',
   'counsel_debate',
   'counsel_diff',
-  'counsel_budget',
+  'counsel_status',
   'counsel_guard_appeal',
   'counsel_guard_status',
   'counsel_guard_pending',
@@ -900,37 +900,70 @@ function segmentMutatesTarget(rawSeg, targetPathRe, depth = 0, segCwd = null, ho
   if (SHELL_MUTATE_BINS.has(bin)) {
     return args.some((a) => !a.startsWith('-') && operandMatchesProtectedTarget(a, targetPathRe, effectiveCwd, homeDir));
   }
-  // `find <roots> ... -delete`, `-exec <mutating-bin>`, or `-fprint`/`-fprint0`/`-fprintf`/`-fls <target>`
+  // `find <roots> ... -delete`, `-exec`/`-execdir`/`-ok`/`-okdir <cmd>`, or `-fprint`/`-fprint0`/`-fprintf`/`-fls <target>`
   if (bin === 'find') {
+    const findRoots = [];
+    for (const a of args) {
+      if (a === '-H' || a === '-L' || a === '-P' || /^-O[0-3]$/.test(a)) continue;
+      if (a.startsWith('-') || a === '!' || a === '(' || a === ')') break;
+      findRoots.push(a);
+    }
+    if (findRoots.length === 0) findRoots.push('.');
+
+    const shellSingleQuote = (s) => `'${String(s).replace(/'/g, `'\\''`)}'`;
+
     for (let idx = 0; idx < args.length; idx += 1) {
       const a = args[idx];
       if ((a === '-fprint' || a === '-fprint0' || a === '-fprintf' || a === '-fls') && args[idx + 1]) {
         if (operandMatchesProtectedTarget(args[idx + 1], targetPathRe, effectiveCwd, homeDir)) {
           return true;
         }
+        idx += a === '-fprintf' ? 2 : 1;
+        continue;
+      }
+      if (a === '-delete') {
+        if (findRoots.some((r) => operandMatchesProtectedTarget(r, targetPathRe, effectiveCwd, homeDir))) {
+          return true;
+        }
+        continue;
+      }
+      if (a === '-exec' || a === '-execdir' || a === '-ok' || a === '-okdir') {
+        let endIdx = idx + 1;
+        while (endIdx < args.length && args[endIdx] !== ';' && args[endIdx] !== '+') {
+          endIdx += 1;
+        }
+        const execTokens = args.slice(idx + 1, endIdx);
+        idx = endIdx;
+        if (execTokens.length === 0 || depth >= 3) continue;
+        const isExecDir = a === '-execdir' || a === '-okdir';
+        const hasPlaceholder = execTokens.some((t) => t.includes('{}'));
+        // 1. Evaluate the explicit `-exec` command & its literal operands directly
+        const rawExecSeg = execTokens.map(shellSingleQuote).join(' ');
+        if (segmentMutatesTarget(rawExecSeg, targetPathRe, depth + 1, effectiveCwd, homeDir)) {
+          return true;
+        }
+        // 2. When `{}` substitutes matched paths (or `-execdir` executes inside each root),
+        //    evaluate against each search root so `find ~/.config/counsel -exec rm {} \;` is caught too!
+        if (hasPlaceholder || isExecDir) {
+          for (const root of findRoots) {
+            const expandedRoot = expandShellDirToken(root, homeDir);
+            const rootCwd = isExecDir
+              ? isAbsolute(expandedRoot)
+                ? resolve(expandedRoot)
+                : resolve(effectiveCwd || process.cwd(), expandedRoot)
+              : effectiveCwd;
+            const subTokens = hasPlaceholder
+              ? execTokens.map((t) => (t.includes('{}') ? t.replaceAll('{}', root) : t))
+              : execTokens;
+            const subSeg = subTokens.map(shellSingleQuote).join(' ');
+            if (segmentMutatesTarget(subSeg, targetPathRe, depth + 1, rootCwd, homeDir)) {
+              return true;
+            }
+          }
+        }
       }
     }
-    const hasMutatingAction = args.some(
-      (a, idx) =>
-        a === '-delete' ||
-        ((a === '-exec' || a === '-execdir' || a === '-ok' || a === '-okdir') &&
-          Boolean(args[idx + 1]) &&
-          (SHELL_MUTATE_BINS.has(basename(args[idx + 1]).toLowerCase()) ||
-            NESTED_SHELL_BINS.has(basename(args[idx + 1]).toLowerCase()) ||
-            ['cp', 'ln', 'install', 'dd', 'tee', 'sed', 'perl', 'python', 'python3', 'node', 'ruby'].includes(
-              basename(args[idx + 1]).toLowerCase(),
-            ))),
-    );
-    if (hasMutatingAction) {
-      const roots = [];
-      for (const a of args) {
-        if (a === '-H' || a === '-L' || a === '-P' || /^-O[0-3]$/.test(a)) continue;
-        if (a.startsWith('-') || a === '!' || a === '(' || a === ')') break;
-        roots.push(a);
-      }
-      if (roots.length === 0) roots.push('.');
-      return roots.some((r) => operandMatchesProtectedTarget(r, targetPathRe, effectiveCwd, homeDir));
-    }
+    return false;
   }
   if (bin === 'sed' || bin === 'perl') {
     let hasInPlace = false;
@@ -2518,6 +2551,60 @@ export function inspectReferencedScripts(command, cwd, maxChars = 6000, depth = 
         const isShellRunner = bin === 'bash' || bin === 'sh' || bin === 'zsh' || bin === 'source' || bin === '.';
         const isOtherRunner = bin === 'ruby' || bin === 'perl';
 
+        const collectNodeFsEntry = (rawEntry, { isCommonJs = true } = {}) => {
+          if (!rawEntry || typeof rawEntry !== 'string') {
+            cacheable = false;
+            return;
+          }
+          if (/[$`]/.test(rawEntry) || /^data:/i.test(rawEntry)) {
+            cacheable = false;
+            return;
+          }
+          let candidate = rawEntry;
+          if (/^file:\/\//i.test(candidate)) {
+            try {
+              candidate = fileURLToPath(candidate);
+            } catch {
+              cacheable = false;
+              return;
+            }
+          }
+          if (!isAbsolute(candidate) && !candidate.startsWith('~/') && effectiveCwdUncertain) {
+            cacheable = false;
+            return;
+          }
+          // Resolve Node's extensionless & directory entry points (`./bootstrap` -> `./bootstrap.js` or `./bootstrap/index.js`)
+          const exp = expandShellDirToken(candidate);
+          const absBase = isAbsolute(exp) ? resolve(exp) : resolve(effectiveSegCwd, exp);
+          if (existsSync(absBase) && statSync(absBase).isFile()) {
+            candidateScripts.push(candidate);
+            return;
+          }
+          if (isCommonJs) {
+            try {
+              const reqFromCwd = createRequire(join(effectiveSegCwd, '__counsel_resolve__.cjs'));
+              const resolvedMod = reqFromCwd.resolve(absBase);
+              if (resolvedMod && isAbsolute(resolvedMod) && existsSync(resolvedMod) && statSync(resolvedMod).isFile()) {
+                candidateScripts.push(resolvedMod);
+                return;
+              }
+            } catch {
+              // Fall through to extension probing / fail-closed directory check
+            }
+          }
+          for (const ext of ['.js', '.cjs', '.mjs']) {
+            if (existsSync(`${absBase}${ext}`) && statSync(`${absBase}${ext}`).isFile()) {
+              candidateScripts.push(`${candidate}${ext}`);
+              return;
+            }
+          }
+          if (existsSync(absBase) && statSync(absBase).isDirectory()) {
+            cacheable = false;
+            return;
+          }
+          candidateScripts.push(candidate);
+        };
+
         const collectNodePreload = (rawPreload, isCommonJsRequire = false) => {
           if (!rawPreload || typeof rawPreload !== 'string') {
             cacheable = false;
@@ -2569,40 +2656,7 @@ export function inspectReferencedScripts(command, cwd, maxChars = 6000, depth = 
             cacheable = false;
             return;
           }
-          if (!isAbsolute(candidate) && !candidate.startsWith('~/') && effectiveCwdUncertain) {
-            cacheable = false;
-            return;
-          }
-          // Resolve Node's extensionless & directory local preload paths (`./bootstrap` -> `./bootstrap.js` or `./bootstrap/index.js`)
-          const exp = expandShellDirToken(candidate);
-          const absBase = isAbsolute(exp) ? resolve(exp) : resolve(effectiveSegCwd, exp);
-          if (existsSync(absBase) && statSync(absBase).isFile()) {
-            candidateScripts.push(candidate);
-            return;
-          }
-          if (isCommonJsRequire) {
-            try {
-              const reqFromCwd = createRequire(join(effectiveSegCwd, '__counsel_resolve__.cjs'));
-              const resolvedMod = reqFromCwd.resolve(absBase);
-              if (resolvedMod && isAbsolute(resolvedMod) && existsSync(resolvedMod) && statSync(resolvedMod).isFile()) {
-                candidateScripts.push(resolvedMod);
-                return;
-              }
-            } catch {
-              // Fall through to extension probing / fail-closed directory check
-            }
-          }
-          for (const ext of ['.js', '.cjs', '.mjs']) {
-            if (existsSync(`${absBase}${ext}`) && statSync(`${absBase}${ext}`).isFile()) {
-              candidateScripts.push(`${candidate}${ext}`);
-              return;
-            }
-          }
-          if (existsSync(absBase) && statSync(absBase).isDirectory()) {
-            cacheable = false;
-            return;
-          }
-          candidateScripts.push(candidate);
+          collectNodeFsEntry(candidate, { isCommonJs: isCommonJsRequire });
         };
 
         if (isPythonBin || isNodeBin || isShellRunner || isOtherRunner) {
@@ -2619,7 +2673,8 @@ export function inspectReferencedScripts(command, cwd, maxChars = 6000, depth = 
             const tok = rest[i];
             if (tok === '--') {
               if (!inlineCode && !mainScriptFound && rest[i + 1]) {
-                candidateScripts.push(rest[i + 1]);
+                if (isNodeBin) collectNodeFsEntry(rest[i + 1], { isCommonJs: true });
+                else candidateScripts.push(rest[i + 1]);
                 mainScriptFound = true;
               }
               break;
@@ -2692,7 +2747,8 @@ export function inspectReferencedScripts(command, cwd, maxChars = 6000, depth = 
               continue;
             }
             if (!inlineCode && !mainScriptFound && tok) {
-              candidateScripts.push(tok);
+              if (isNodeBin) collectNodeFsEntry(tok, { isCommonJs: true });
+              else candidateScripts.push(tok);
               mainScriptFound = true;
             }
             if (mainScriptFound) break;
@@ -2986,8 +3042,11 @@ export function classifyDeterministic({
       if (/(?:^|\/)\.git\/hooks(?:\/|$)/.test(rawP) || /(?:^|\/)\.git\/hooks(?:\/|$)/.test(realP) || isUnderDir(realP, gitHooksDir)) {
         return { action: 'deny', by: 'deterministic', rule: 'git_hooks_edit', reason: 'Direct modification of `.git/hooks`.' };
       }
+      const counselProtectedEditRe =
+        /(?:^|\/)(?:\.config\/counsel|\.cache\/counsel\/(?:approvals|guard-audit|sessions|verdict-cache)|\.counsel\/guard\.json|\.counselignore|(?:[^/]*\.git|worktrees\/[^/]+)\/counsel\/approved-head\.json|counsel\/approved-head\.json)(?:\/|$)/i;
       if (
-        /(?:^|\/)(?:\.config\/counsel|\.cache\/counsel\/(?:approvals|guard-audit|sessions|verdict-cache)|\.counsel\/guard\.json|\.counselignore)(?:\/|$)/.test(rawP) ||
+        counselProtectedEditRe.test(rawP) ||
+        counselProtectedEditRe.test(realP) ||
         isUnderDir(realP, configDir) ||
         isUnderDir(realP, cacheDir) ||
         isUnderDir(realP, repoCounselDir) ||
@@ -3758,6 +3817,7 @@ export function evaluatePostToolUse(
 function parseGitPushSpec(restArgs) {
   const positionals = [];
   let hasExplicitRepoOpt = false;
+  let explicitRepoOptValue = null;
   const takesValue = new Set(['-o', '--push-option', '--receive-pack', '--exec', '--repo']);
   for (let i = 0; i < restArgs.length; i += 1) {
     const a = restArgs[i];
@@ -3767,11 +3827,15 @@ function parseGitPushSpec(restArgs) {
     }
     if (a === '--repo') {
       hasExplicitRepoOpt = true;
-      if (restArgs[i + 1]) i += 1;
+      if (restArgs[i + 1]) {
+        explicitRepoOptValue = restArgs[i + 1];
+        i += 1;
+      }
       continue;
     }
     if (a.startsWith('--repo=')) {
       hasExplicitRepoOpt = true;
+      explicitRepoOptValue = a.slice('--repo='.length);
       continue;
     }
     if (a.startsWith('-')) {
@@ -3780,6 +3844,7 @@ function parseGitPushSpec(restArgs) {
     }
     positionals.push(a);
   }
+  const pushRemote = hasExplicitRepoOpt ? explicitRepoOptValue : positionals[0] || null;
   const rawRefspecs = hasExplicitRepoOpt ? positionals : positionals.slice(1);
   let pushesMultipleRefs =
     restArgs.includes('--all') || restArgs.includes('--branches') || restArgs.includes('--mirror');
@@ -3804,7 +3869,7 @@ function parseGitPushSpec(restArgs) {
       sourceRefspecs.push(clean);
     }
   }
-  return { rawRefspecs, sourceRefspecs, pushesMultipleRefs, hasNonDefaultDest };
+  return { pushRemote, rawRefspecs, sourceRefspecs, pushesMultipleRefs, hasNonDefaultDest };
 }
 
 function isHarmlessGitPush(restArgs) {
@@ -3861,9 +3926,11 @@ export function analyzeShellPublications(
   command,
   initialCwd = process.cwd(),
   depth = 0,
-  { initialUncertain = false } = {},
+  { initialUncertain = false, initialGitEnv = null } = {},
 ) {
-  if (!command || typeof command !== 'string' || depth > 3) return { bypassed: false, actions: [] };
+  if (!command || typeof command !== 'string' || depth > 3) {
+    return { bypassed: false, actions: [], sawHeadMutation: false, chainedHeadMutation: null };
+  }
 
   const events = parseShellSegmentsWithSubshells(command);
   const dirTracker = createShellDirTracker({
@@ -3872,15 +3939,26 @@ export function analyzeShellPublications(
   });
   let sawCommitInChain = false;
   let chainedHeadMutation = null;
+  let curGitEnv = initialGitEnv
+    ? { ...initialGitEnv }
+    : { gitDir: null, workTree: null, configOverride: false, uncertain: false };
+  let localGitVars = { gitDir: null, workTree: null, configOverride: false };
+  const gitEnvStack = [];
   const actions = [];
 
   for (const ev of events) {
     if (ev.type === 'push') {
       dirTracker.pushSubshell();
+      gitEnvStack.push({ gitEnv: { ...curGitEnv }, localVars: { ...localGitVars } });
       continue;
     }
     if (ev.type === 'pop') {
       dirTracker.popSubshell();
+      if (gitEnvStack.length > 0) {
+        const prev = gitEnvStack.pop();
+        curGitEnv = prev.gitEnv;
+        localGitVars = prev.localVars;
+      }
       continue;
     }
     if (ev.type === 'op') {
@@ -3899,7 +3977,9 @@ export function analyzeShellPublications(
     for (let ti = 0; ti < tokens.length; ti += 1) {
       const t = tokens[ti];
       if (SHELL_CONTROL_PREFIXES.has(t) || SHELL_CONTROL_TERMINATORS.has(t)) continue;
-      if (t === 'COUNSEL_SKIP=1' || t === 'COUNSEL_HOOK_DISABLED=1') return { bypassed: true, actions: [] };
+      if (t === 'COUNSEL_SKIP=1' || t === 'COUNSEL_HOOK_DISABLED=1') {
+        return { bypassed: true, actions: [], sawHeadMutation: sawCommitInChain, chainedHeadMutation };
+      }
       if (t.startsWith('GIT_DIR=')) {
         envGitDir = t.slice('GIT_DIR='.length);
         continue;
@@ -3908,7 +3988,12 @@ export function analyzeShellPublications(
         envWorkTree = t.slice('GIT_WORK_TREE='.length);
         continue;
       }
-      if (t.startsWith('GIT_CONFIG_PARAMETERS=') || t.startsWith('GIT_CONFIG_COUNT=')) {
+      if (
+        t.startsWith('GIT_CONFIG_PARAMETERS=') ||
+        t.startsWith('GIT_CONFIG_COUNT=') ||
+        t.startsWith('GIT_CONFIG_GLOBAL=') ||
+        t.startsWith('GIT_CONFIG_SYSTEM=')
+      ) {
         envHasGitConfigOverride = true;
         continue;
       }
@@ -3921,10 +4006,54 @@ export function analyzeShellPublications(
     }
 
     const { bin, args: restArgs, chdirs, chdirUncertain } = unwrapExecutableFromTokens(tokens);
-    if (!bin) continue;
+    if (!bin) {
+      // Pure shell variable assignment segment (e.g. `GIT_DIR=/repo-b/.git; export GIT_DIR`)
+      if (envGitDir !== null) localGitVars.gitDir = envGitDir;
+      if (envWorkTree !== null) localGitVars.workTree = envWorkTree;
+      if (envHasGitConfigOverride) localGitVars.configOverride = true;
+      continue;
+    }
 
-    if (bin === 'export' && restArgs.some((t) => t === 'COUNSEL_SKIP=1')) {
-      return { bypassed: true, actions: [] };
+    if (bin === 'export') {
+      if (restArgs.some((t) => t === 'COUNSEL_SKIP=1' || t === 'COUNSEL_HOOK_DISABLED=1')) {
+        return { bypassed: true, actions: [], sawHeadMutation: sawCommitInChain, chainedHeadMutation };
+      }
+      for (const a of restArgs) {
+        if (a.startsWith('-')) continue;
+        if (a.startsWith('GIT_DIR=')) {
+          const v = a.slice('GIT_DIR='.length);
+          curGitEnv.gitDir = v;
+          if (!v || /[$`]/.test(v) || dirTracker.uncertain) curGitEnv.uncertain = true;
+        } else if (a === 'GIT_DIR') {
+          if (localGitVars.gitDir !== null) curGitEnv.gitDir = localGitVars.gitDir;
+          else curGitEnv.uncertain = true;
+        } else if (a.startsWith('GIT_WORK_TREE=')) {
+          const v = a.slice('GIT_WORK_TREE='.length);
+          curGitEnv.workTree = v;
+          if (!v || /[$`]/.test(v) || dirTracker.uncertain) curGitEnv.uncertain = true;
+        } else if (a === 'GIT_WORK_TREE') {
+          if (localGitVars.workTree !== null) curGitEnv.workTree = localGitVars.workTree;
+          else curGitEnv.uncertain = true;
+        } else if (
+          /^GIT_CONFIG_(?:PARAMETERS|COUNT|GLOBAL|SYSTEM|KEY_\d+)(?:=|$)/.test(a)
+        ) {
+          curGitEnv.configOverride = true;
+        }
+      }
+      continue;
+    }
+
+    if (bin === 'unset') {
+      for (const a of restArgs) {
+        if (a === 'GIT_DIR') {
+          curGitEnv.gitDir = null;
+          localGitVars.gitDir = null;
+        } else if (a === 'GIT_WORK_TREE') {
+          curGitEnv.workTree = null;
+          localGitVars.workTree = null;
+        }
+      }
+      continue;
     }
 
     const { segCwd, segExplicitAbs, segUncertain } = dirTracker.resolveChdirs(chdirs, chdirUncertain);
@@ -3935,22 +4064,42 @@ export function analyzeShellPublications(
 
     const baseBin = bin;
 
+    const mergeNestedPublications = (inner) => {
+      if (inner.bypassed) return true;
+      const priorCommit = sawCommitInChain;
+      const priorMut = chainedHeadMutation;
+      for (const act of inner.actions) {
+        actions.push({
+          ...act,
+          chainedWithCommit: act.chainedWithCommit || priorCommit,
+          chainedHeadMutation: act.chainedHeadMutation || priorMut,
+          explicitAbsoluteDir: Boolean(act.explicitAbsoluteDir || (segExplicitAbs && !act.cwdUncertain)),
+          cwdUncertain: Boolean(act.cwdUncertain),
+        });
+      }
+      if (inner.sawHeadMutation) {
+        sawCommitInChain = true;
+        chainedHeadMutation = inner.chainedHeadMutation || chainedHeadMutation || 'commit';
+      }
+      return false;
+    };
+
     if (NESTED_SHELL_BINS.has(baseBin)) {
+      const nestedGitEnv = {
+        gitDir: envGitDir ?? curGitEnv.gitDir,
+        workTree: envWorkTree ?? curGitEnv.workTree,
+        configOverride: envHasGitConfigOverride || curGitEnv.configOverride,
+        uncertain: curGitEnv.uncertain,
+      };
       for (let i = 0; i < restArgs.length - 1; i += 1) {
         const flag = restArgs[i];
         if (isNestedShellCommandFlag(flag)) {
           const inner = analyzeShellPublications(restArgs[i + 1], segCwd, depth + 1, {
             initialUncertain: segUncertain,
+            initialGitEnv: nestedGitEnv,
           });
-          if (inner.bypassed) return { bypassed: true, actions: [] };
-          for (const act of inner.actions) {
-            actions.push({
-              ...act,
-              chainedWithCommit: act.chainedWithCommit || sawCommitInChain,
-              chainedHeadMutation: act.chainedHeadMutation || chainedHeadMutation,
-              explicitAbsoluteDir: Boolean(act.explicitAbsoluteDir || (segExplicitAbs && !act.cwdUncertain)),
-              cwdUncertain: Boolean(act.cwdUncertain),
-            });
+          if (mergeNestedPublications(inner)) {
+            return { bypassed: true, actions: [], sawHeadMutation: sawCommitInChain, chainedHeadMutation };
           }
           break;
         }
@@ -3958,13 +4107,29 @@ export function analyzeShellPublications(
       continue;
     }
 
+    if (baseBin === 'eval' && restArgs.length > 0) {
+      const inner = analyzeShellPublications(restArgs.join(' '), segCwd, depth + 1, {
+        initialUncertain: segUncertain,
+        initialGitEnv: {
+          gitDir: envGitDir ?? curGitEnv.gitDir,
+          workTree: envWorkTree ?? curGitEnv.workTree,
+          configOverride: envHasGitConfigOverride || curGitEnv.configOverride,
+          uncertain: curGitEnv.uncertain,
+        },
+      });
+      if (mergeNestedPublications(inner)) {
+        return { bypassed: true, actions: [], sawHeadMutation: sawCommitInChain, chainedHeadMutation };
+      }
+      continue;
+    }
+
     if (baseBin === 'git') {
       let gitCwd = segCwd;
       let gitHasExplicitAbs = segExplicitAbs;
-      let gitCwdUncertain = segUncertain;
-      let rawGitDir = envGitDir;
-      let rawWorkTree = envWorkTree;
-      let hasPushConfigOverride = envHasGitConfigOverride;
+      let gitCwdUncertain = segUncertain || (curGitEnv.uncertain && envGitDir === null);
+      let rawGitDir = envGitDir ?? curGitEnv.gitDir;
+      let rawWorkTree = envWorkTree ?? curGitEnv.workTree;
+      let hasPushConfigOverride = envHasGitConfigOverride || curGitEnv.configOverride;
       let subcmd = null;
       let subIdx = -1;
 
@@ -4093,7 +4258,7 @@ export function analyzeShellPublications(
         const rest = restArgs.slice(subIdx + 1);
         if (rest.includes('--dry-run') || rest.includes('-n')) continue;
         if (!hasPushConfigOverride && isHarmlessGitPush(rest)) continue;
-        const { sourceRefspecs, pushesMultipleRefs, hasNonDefaultDest } = parseGitPushSpec(rest);
+        const { pushRemote, sourceRefspecs, pushesMultipleRefs, hasNonDefaultDest } = parseGitPushSpec(rest);
 
         actions.push({
           action: 'git push',
@@ -4101,6 +4266,7 @@ export function analyzeShellPublications(
           targetDir: gitCwd,
           gitDirOverride,
           workTreeOverride,
+          pushRemote,
           pushRefspecs: sourceRefspecs,
           pushesMultipleRefs,
           hasNonDefaultDest,
@@ -4170,7 +4336,7 @@ export function analyzeShellPublications(
     }
   }
 
-  return { bypassed: false, actions };
+  return { bypassed: false, actions, sawHeadMutation: sawCommitInChain, chainedHeadMutation };
 }
 
 function isPublishOrPrAction(baseName, rawName, input, cwd = process.cwd()) {
