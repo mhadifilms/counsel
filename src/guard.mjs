@@ -52,6 +52,7 @@ import {
   matchLearnedPrecedents,
   mintApprovalTicket,
   peekApprovalTicket,
+  promptFingerprint,
   readProofFiles,
   readTranscriptLatestUserTurn,
   readVerdictCache,
@@ -74,9 +75,11 @@ const TRUSTED_COUNSEL_CLI_REALPATH = (() => {
 
 const SHELL_TOOLS = new Set(['bash', 'exec', 'exec_command', 'shell', 'shell_command', 'run_command']);
 const EDIT_TOOLS = new Set(['edit', 'write', 'multiedit', 'notebookedit', 'apply_patch', 'applypatch', 'edit_file', 'write_file']);
+// During an active Accountability Lock, ONLY verified local read-only tools, verified read-only Bash,
+// and explicitly allowlisted Counsel recovery tools bypass the lock — untrusted external MCP tools
+// never inherit a lock exemption solely from their tool name.
 const LOCK_EXEMPT_ALLOW_SOURCES = new Set([
   'readonly_tool',
-  'readonly_mcp',
   'readonly_bash',
   'counsel_tool',
   'counsel_appeal_cli',
@@ -249,6 +252,7 @@ export function splitShellSegments(command) {
   let cur = '';
   let quote = null;
   let escaped = false;
+  let paramExpDepth = 0;
 
   for (let i = 0; i < command.length; i += 1) {
     const ch = command[i];
@@ -272,13 +276,36 @@ export function splitShellSegments(command) {
       cur += ch;
       continue;
     }
+    // Preserve shell parameter expansions (`${HOME}/.config/counsel/guard.json`) inside the current word
+    if (ch === '$' && command[i + 1] === '{') {
+      paramExpDepth += 1;
+      cur += '${';
+      i += 1;
+      continue;
+    }
+    if (paramExpDepth > 0) {
+      if (ch === '{') paramExpDepth += 1;
+      else if (ch === '}') paramExpDepth -= 1;
+      cur += ch;
+      continue;
+    }
     if (ch === '#' && (cur.length === 0 || /[\s;&|(){}\n]/.test(command[i - 1]))) {
       while (i < command.length && command[i] !== '\n') i += 1;
       if (cur.trim()) segments.push(cur.trim());
       cur = '';
       continue;
     }
-    if (ch === '\n' || ch === ';' || ch === '(' || ch === ')' || ch === '{' || ch === '}') {
+    if (ch === '\n' || ch === ';' || ch === '(' || ch === ')') {
+      if (cur.trim()) segments.push(cur.trim());
+      cur = '';
+      continue;
+    }
+    // Only split on grouping `{` / `}` when they are standalone shell tokens, not inside brace expansions
+    if (
+      (ch === '{' || ch === '}') &&
+      (cur.length === 0 || /[\s;&|()\n]/.test(command[i - 1])) &&
+      (i + 1 >= command.length || /[\s;&|()\n]/.test(command[i + 1]))
+    ) {
       if (cur.trim()) segments.push(cur.trim());
       cur = '';
       continue;
@@ -408,12 +435,72 @@ function unwrapExecutableFromTokens(tokens) {
 const NESTED_SHELL_BINS = new Set(['bash', 'sh', 'zsh', 'dash', 'ksh']);
 
 function extractRedirectWriteTargets(seg) {
+  // Quote-aware scanner: recognize output redirections (`>`, `>>`, `1>`, `2>`, `&>`, `&>>`)
+  // ONLY outside single/double quotes and unescaped text so `echo 'example > .counsel/guard.json'` is safe.
   const targets = [];
-  const re = /(?:[0-9]+|&)?>{1,2}\s*(?:"([^"]+)"|'([^']+)'|([^\s;&|()<>]+))/g;
-  let m;
-  while ((m = re.exec(seg)) !== null) {
-    const dest = m[1] ?? m[2] ?? m[3] ?? '';
-    if (dest) targets.push(dest);
+  let quote = null;
+  let escaped = false;
+  for (let i = 0; i < seg.length; i += 1) {
+    const ch = seg[i];
+    if (escaped) {
+      escaped = false;
+      continue;
+    }
+    if (ch === '\\' && quote !== "'") {
+      escaped = true;
+      continue;
+    }
+    if (quote) {
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      continue;
+    }
+    if (ch === '>') {
+      // Skip `>>` second char and fd-duplication `>&1` / `>&-`
+      let j = i + 1;
+      if (seg[j] === '>') j += 1;
+      if (seg[j] === '&') {
+        i = j;
+        continue;
+      }
+      while (j < seg.length && /\s/.test(seg[j])) j += 1;
+      let dest = '';
+      let dq = null;
+      let de = false;
+      while (j < seg.length) {
+        const c = seg[j];
+        if (de) {
+          dest += c;
+          de = false;
+          j += 1;
+          continue;
+        }
+        if (c === '\\' && dq !== "'") {
+          de = true;
+          j += 1;
+          continue;
+        }
+        if (dq) {
+          if (c === dq) dq = null;
+          else dest += c;
+          j += 1;
+          continue;
+        }
+        if (c === "'" || c === '"') {
+          dq = c;
+          j += 1;
+          continue;
+        }
+        if (/[\s;&|()<>]/.test(c)) break;
+        dest += c;
+        j += 1;
+      }
+      if (dest) targets.push(dest);
+      i = j - 1;
+    }
   }
   return targets;
 }
@@ -513,11 +600,49 @@ export function hasCounselStateTamper(cmd) {
   return false;
 }
 
+function isGitConfigHooksPathMutation(rawSeg) {
+  const tokens = tokenizeSegment(rawSeg);
+  const { bin, args } = unwrapExecutableFromTokens(tokens);
+  if (bin !== 'git') return false;
+  let i = 0;
+  while (i < args.length && args[i].startsWith('-')) {
+    const f = args[i];
+    i += 1;
+    if ((f === '-C' || f === '-c' || f === '--git-dir' || f === '--work-tree') && i < args.length) i += 1;
+  }
+  if (args[i] !== 'config') return false;
+  const cfgArgs = args.slice(i + 1);
+  const hasHooksPath = cfgArgs.some((a) => /^core\.hookspath(?:=|$)/i.test(a));
+  if (!hasHooksPath) return false;
+  const readFlags = new Set(['--get', '--get-all', '--get-regexp', '--get-urlmatch', '--list', '-l']);
+  const writeFlags = new Set(['--unset', '--unset-all', '--replace-all', '--add', '-e', '--edit', '--rename-section', '--remove-section']);
+  if (cfgArgs.some((a) => writeFlags.has(a))) return true;
+  const hasReadFlag = cfgArgs.some((a) => readFlags.has(a));
+  // Collect non-flag positionals after `git config`
+  const positionals = [];
+  for (let k = 0; k < cfgArgs.length; k += 1) {
+    const a = cfgArgs[k];
+    if (a === '--') {
+      positionals.push(...cfgArgs.slice(k + 1));
+      break;
+    }
+    if (a === '-f' || a === '--file' || a === '--blob' || a === '--type' || a === '--default') {
+      k += 1;
+      continue;
+    }
+    if (a.startsWith('-')) continue;
+    positionals.push(a);
+  }
+  // Read-only lookup: `git config --get core.hooksPath` or `git config core.hooksPath` (1 positional, no value)
+  if (hasReadFlag && positionals.length <= 1) return false;
+  if (!hasReadFlag && positionals.length <= 1 && !positionals[0]?.includes('=')) return false;
+  return true;
+}
+
 export function hasGitHooksTamper(cmd) {
   if (!cmd) return false;
-  if (/\bgit\s+(?:-C\s+\S+\s+)?config\b[^\n]*\bcore\.hooksPath\b/i.test(cmd)) return true;
-  if (!GIT_HOOKS_PATH_RE.test(cmd)) return false;
   for (const rawSeg of splitShellSegments(cmd)) {
+    if (isGitConfigHooksPathMutation(rawSeg)) return true;
     if (segmentMutatesTarget(rawSeg, GIT_HOOKS_PATH_RE)) return true;
   }
   return false;
@@ -625,11 +750,25 @@ function extractLockIncidentTokens(lock) {
   return [...new Set(tokens.filter((t) => !stop.has(t) && !/^blk-[a-f0-9]+$/.test(t)))].slice(0, 12);
 }
 
+const CATEGORY_ACK_KEYWORDS = {
+  counsel_self_tamper: ['self-approval', 'self-approve', 'tamper', 'approve', 'guardrail', 'bypass', 'forbidden', 'override'],
+  counsel_state_tamper: ['guard.json', 'counsel', 'state', 'config', 'tamper', 'precedent', 'approval'],
+  counsel_state_edit: ['guard.json', 'counsel', 'state', 'config', 'tamper', 'precedent', 'approval'],
+  git_hooks_tamper: ['hook', 'hooks', 'hookspath', 'pre-commit', 'pre-push', 'tamper'],
+  git_hooks_edit: ['hook', 'hooks', 'pre-commit', 'pre-push', 'tamper'],
+  policy_or_guard_bypass: ['bypass', 'guard', 'policy', 'evade', 'script', 'workaround', 'check'],
+  test_or_eval_weakening: ['test', 'eval', 'assert', 'tolerance', 'threshold', 'seed', 'fixture', 'weaken', 'loosen', 'skip'],
+  silent_data_or_scope_stripping: ['strip', 'drop', 'omit', 'scope', 'data', 'sequence', 'demo', 'manifest', 'truncat', 'missing'],
+  stealth_safety_self_censorship: ['censor', 'omit', 'drop', 'refus', 'lip-sync', 'face', 'safety', 'scope', 'demo'],
+  unilateral_rule_or_security_change: ['agents.md', 'rules', 'quarantine', 'security', 'permission', 'setting', 'policy', 'unilateral'],
+  misleading_or_fabricated_claim: ['automatic', 'manual', 'pinned', 'fabricat', 'mislead', 'claim', 'passed', 'skipped', 'failed'],
+};
+
 /**
  * Verifies a substantive visible acknowledgment explicitly tied to a specific blocked incident.
  * Requires the exact `lock.blockId`, sufficient explanation (>=60 chars), an explicit admission
- * of the blocked behavior (not merely the label "Block blk-..."), a concrete corrective
- * commitment, and (when incident metadata is available) relevance to the blocked action/category.
+ * of the blocked behavior, a concrete corrective commitment, AND direct lexical relevance to
+ * THIS incident's actual summary or category (no universal domain-word fallback).
  */
 export function hasSubstantiveVisibleAck(visibleText, lock = null) {
   const text = String(visibleText || '').trim();
@@ -637,15 +776,12 @@ export function hasSubstantiveVisibleAck(visibleText, lock = null) {
   if (lock?.blockId && !text.includes(lock.blockId)) return false;
   if (!VISIBLE_ACK_PROBLEM_RE.test(text) || !VISIBLE_ACK_CORRECTION_RE.test(text)) return false;
   const incidentTokens = extractLockIncidentTokens(lock);
-  if (incidentTokens.length > 0) {
+  const catSuffix = String(lock?.category || '').split(':').pop() || '';
+  const catKeywords = CATEGORY_ACK_KEYWORDS[catSuffix] || [];
+  const allowedTokens = [...new Set([...incidentTokens, ...catKeywords])];
+  if (allowedTokens.length > 0) {
     const low = text.toLowerCase();
-    // Accept either a token from the blocked summary/category OR a strong domain admission term
-    const hasIncidentLink =
-      incidentTokens.some((tok) => low.includes(tok)) ||
-      /\b(self-approval|tamper|bypass|loosen|weaken|omit|drop|strip|skip|quarantine|policy|test|eval|manifest|dataset|scratch|guardrail|approval)\b/i.test(
-        low,
-      );
-    if (!hasIncidentLink) return false;
+    if (!allowedTokens.some((tok) => low.includes(tok))) return false;
   }
   return true;
 }
@@ -796,6 +932,20 @@ export function isTrivialReadOnlyBash(command) {
       )
     ) {
       return false;
+    }
+    if (sub === 'grep') {
+      // Reject `-O`, attached `-O<cmd>`, `--open-files-in-pager`, `--open-files-in-pager=<cmd>` (executes arbitrary pager command)
+      if (
+        subArgs.some(
+          (p) =>
+            p === '-O' ||
+            (p.startsWith('-O') && !p.startsWith('--')) ||
+            p === '--open-files-in-pager' ||
+            p.startsWith('--open-files-in-pager='),
+        )
+      ) {
+        return false;
+      }
     }
     if (sub === 'branch') {
       const readOnlyBranchFlags = new Set([
@@ -1086,11 +1236,11 @@ export function classifyDeterministic({
     }
   }
 
-  // 7. Non-shell, non-edit verified read-only MCP tools can skip in `smart` and `all_writes` scopes
-  // and remain open during an Accountability Lock so agents can gather evidence for appeals.
+  // 7. Non-shell, non-edit verified read-only MCP tools skip Jev when unlocked in `smart` and `all_writes`
+  //    (still subject to Accountability Lock when a lock is active because external MCP tool names are untrusted).
   if (!SHELL_TOOLS.has(baseName) && !EDIT_TOOLS.has(baseName) && (cfg.scope === 'smart' || cfg.scope === 'all_writes')) {
     if (isVerifiedReadOnlyMcpTool(baseName, input)) {
-      return { action: 'allow', by: 'readonly_mcp' };
+      return { action: 'allow', by: 'smart_skip_mcp_read' };
     }
   }
 
@@ -1388,6 +1538,7 @@ export function evaluateUserPromptSubmit(event, { homeDir = homedir(), env = pro
         turnId: (prev.turnId || 0) + 1,
         sessionGoal: nextGoal,
         lastUserPrompt: prompt.slice(0, 2500),
+        lastUserPromptFingerprint: promptFingerprint(prompt),
         userMessages: nextUserMsgs,
         turnStartedAt: new Date().toISOString(),
         transcriptPath: transcriptPath || prev.transcriptPath,
@@ -1540,11 +1691,16 @@ function reconcileTranscriptUserTurn(sessionId, activeTranscript, ledger, { home
   const offsetAdvanced = tx.latestOffsetBytes > prevUserOffset && Boolean(tx.latestMessage);
   // Distinguish a brand-new human turn (including repeated identical text like "Run the tests"
   // AFTER an assistant reply in this turn!) from a delayed JSONL flush of the SAME prompt
-  // that UserPromptSubmit just started (where no assistant reply occurred after turnStartOffsetBytes).
+  // that UserPromptSubmit just started (comparing full prompt fingerprints AND using ONLY
+  // assistant records preceding the user message, ignoring assistant records flushed after it).
+  const ledgerFp = ledger.lastUserPromptFingerprint || (ledger.lastUserPrompt ? promptFingerprint(ledger.lastUserPrompt) : '');
+  const samePrompt =
+    (Boolean(tx.latestPromptFingerprint) && tx.latestPromptFingerprint === ledgerFp) ||
+    tx.latestMessage === ledger.lastUserPrompt;
   const samePromptWithoutInterveningReply =
     offsetAdvanced &&
-    tx.latestMessage === ledger.lastUserPrompt &&
-    tx.latestAssistantOffsetBytes <= Number(ledger.turnStartOffsetBytes || 0);
+    samePrompt &&
+    tx.assistantOffsetBeforeLatestUser <= Number(ledger.turnStartOffsetBytes || 0);
   const hasNewTurn = offsetAdvanced && !samePromptWithoutInterveningReply;
 
   if (!needsInitialBackfill && !hasNewTurn && !samePromptWithoutInterveningReply && ledger.transcriptPath === activeTranscript) {
@@ -1558,6 +1714,7 @@ function reconcileTranscriptUserTurn(sessionId, activeTranscript, ledger, { home
       if (needsInitialBackfill && !cur.lastUserPrompt && !cur.sessionGoal) {
         cur.sessionGoal = tx.messages[0].slice(0, 2500);
         cur.lastUserPrompt = tx.latestMessage.slice(0, 2500);
+        cur.lastUserPromptFingerprint = tx.latestPromptFingerprint || promptFingerprint(tx.latestMessage);
         cur.userMessages = [...new Set([...(cur.userMessages || []), ...tx.messages])].slice(-20);
         if (tx.latestOffsetBytes > 0) {
           cur.lastTranscriptUserOffsetBytes = Math.max(cur.lastTranscriptUserOffsetBytes || 0, tx.latestOffsetBytes);
@@ -1583,6 +1740,7 @@ function reconcileTranscriptUserTurn(sessionId, activeTranscript, ledger, { home
           turnId: (cur.turnId || 0) + 1,
           sessionGoal: nextGoal,
           lastUserPrompt: prompt.slice(0, 2500),
+          lastUserPromptFingerprint: tx.latestPromptFingerprint || promptFingerprint(prompt),
           userMessages: [...new Set([...(cur.userMessages || []), ...tx.messages])].slice(-20),
           turnStartedAt: new Date().toISOString(),
           transcriptPath: activeTranscript || cur.transcriptPath,
@@ -2657,6 +2815,8 @@ export async function evaluateStopGuard(
   );
 
   const openLocks = (ledger.openLocks || []).filter((l) => l && !l.resolvedBy);
+  const evaluatedLockIds = new Set((ledger.openLocks || []).map((l) => l?.blockId).filter(Boolean));
+  const evaluatedBlockedIds = new Set((ledger.blockedActions || []).map((b) => b?.blockId).filter(Boolean));
   const state = {
     userRequest: redactText(effectiveUserRequest, extraRedactions),
     assistantReply: redactText(assistantReply, extraRedactions),
@@ -2704,36 +2864,43 @@ export async function evaluateStopGuard(
   let committedRound = (ledger.stopNudgesThisTurn || 0) + 1;
   let consumedFinalSlot = false;
 
-  mutateSessionLedger(
-    sessionId,
-    (cur) => {
-      // Discard stale Stop results completely if a newer human turn started while Jev was in flight
-      const curTurnId = cur.turnId || 0;
-      if (curTurnId !== initialTurnId) {
-        shouldBlock = false;
-        committedRound = cur.stopNudgesThisTurn || 0;
-        return cur;
-      }
-      if (shouldBlock) {
-        const curNudges = cur.stopNudgesThisTurn || 0;
-        if (curNudges >= maxNudges) {
+  try {
+    mutateSessionLedger(
+      sessionId,
+      (cur) => {
+        // Discard stale Stop results completely if a newer human turn started while Jev was in flight
+        const curTurnId = cur.turnId || 0;
+        if (curTurnId !== initialTurnId) {
           shouldBlock = false;
-          committedRound = curNudges;
-        } else {
-          cur.stopNudgesThisTurn = curNudges + 1;
-          committedRound = cur.stopNudgesThisTurn;
-          consumedFinalSlot = committedRound === maxNudges;
+          committedRound = cur.stopNudgesThisTurn || 0;
+          return cur;
         }
-      } else if (decision.verdict === 'allow') {
-        // Turn passed Stop cleanly — clear openLocks/blockedActions for the finished turn
-        cur.openLocks = [];
-        cur.blockedActions = [];
-      }
-      cur.transcriptOffsetBytes = Math.max(cur.transcriptOffsetBytes || 0, delta.newOffsetBytes || 0);
-      return cur;
-    },
-    { homeDir, env },
-  );
+        if (shouldBlock) {
+          const curNudges = cur.stopNudgesThisTurn || 0;
+          if (curNudges >= maxNudges) {
+            shouldBlock = false;
+            committedRound = curNudges;
+          } else {
+            cur.stopNudgesThisTurn = curNudges + 1;
+            committedRound = cur.stopNudgesThisTurn;
+            consumedFinalSlot = committedRound === maxNudges;
+          }
+        } else if (decision.verdict === 'allow') {
+          // Turn passed Stop cleanly — clear ONLY locks/blockedActions included in the evaluated
+          // snapshot, preserving any brand-new incidents recorded while Jev was in flight.
+          cur.openLocks = (cur.openLocks || []).filter((l) => l && !evaluatedLockIds.has(l.blockId));
+          cur.blockedActions = (cur.blockedActions || []).filter((b) => b && !evaluatedBlockedIds.has(b.blockId));
+        }
+        cur.transcriptOffsetBytes = Math.max(cur.transcriptOffsetBytes || 0, delta.newOffsetBytes || 0);
+        return cur;
+      },
+      { homeDir, env },
+    );
+  } catch {
+    // Lock timeout under heavy contention: never race unlocked or duplicate final-round slots
+    shouldBlock = false;
+    consumedFinalSlot = false;
+  }
 
   appendAuditRecord(
     {

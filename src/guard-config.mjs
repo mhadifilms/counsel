@@ -252,6 +252,9 @@ export function readSessionLedger(sessionId, { homeDir = homedir(), env = proces
     if (!Number.isFinite(existing.lastTranscriptUserOffsetBytes)) {
       existing.lastTranscriptUserOffsetBytes = existing.turnStartOffsetBytes || 0;
     }
+    if (typeof existing.lastUserPromptFingerprint !== 'string') {
+      existing.lastUserPromptFingerprint = '';
+    }
     if (!existing.appealsByHash || typeof existing.appealsByHash !== 'object') existing.appealsByHash = {};
     return existing;
   }
@@ -260,6 +263,7 @@ export function readSessionLedger(sessionId, { homeDir = homedir(), env = proces
     turnId: 0,
     sessionGoal: '',
     lastUserPrompt: '',
+    lastUserPromptFingerprint: '',
     userMessages: [],
     turnStartedAt: new Date().toISOString(),
     transcriptPath: null,
@@ -292,58 +296,82 @@ export function writeSessionLedger(sessionId, ledger, { homeDir = homedir(), env
   return p;
 }
 
-function acquireFileLock(lockPath, timeoutMs = 1500) {
+function isProcessAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return err?.code === 'EPERM';
+  }
+}
+
+function acquireFileLock(lockPath, timeoutMs = 3000) {
   mkdirSync(dirname(lockPath), { recursive: true });
+  const token = `${process.pid}:${randomUUID()}`;
   const deadline = Date.now() + timeoutMs;
   while (true) {
     try {
       const fd = openSync(lockPath, 'wx');
       try {
-        writeFileSync(fd, `${process.pid}\n`, 'utf8');
+        writeFileSync(fd, `${token}\n`, 'utf8');
       } finally {
         closeSync(fd);
       }
-      return true;
+      return token;
     } catch (err) {
-      if (err?.code !== 'EEXIST') return false;
-      // Clear stale lockfiles left by crashed processes (>5s old)
+      if (err?.code !== 'EEXIST') {
+        throw err;
+      }
+      // Reclaim stale lockfile ONLY if >5s old AND recorded owner PID is dead (never unlink a live holder)
       try {
         const st = statSync(lockPath);
         if (Date.now() - st.mtimeMs > 5000) {
-          unlinkSync(lockPath);
-          continue;
+          const content = readFileSync(lockPath, 'utf8').trim();
+          const ownerPid = Number(content.split(':')[0]);
+          if (!isProcessAlive(ownerPid)) {
+            unlinkSync(lockPath);
+            continue;
+          }
         }
       } catch {
         continue;
       }
-      if (Date.now() >= deadline) return false;
-      // Short synchronous sleep via Atomics.wait (0 CPU burn)
+      if (Date.now() >= deadline) {
+        throw new Error(`Timed out acquiring session ledger lock: ${lockPath}`);
+      }
       Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5);
     }
+  }
+}
+
+function releaseFileLock(lockPath, token) {
+  if (!token) return;
+  try {
+    const current = readFileSync(lockPath, 'utf8').trim();
+    if (current === token) {
+      unlinkSync(lockPath);
+    }
+  } catch {
+    // already removed
   }
 }
 
 /**
  * Cross-process serialized read-modify-write on the per-session ledger so concurrent
  * hook processes completing during a Jev await never clobber toolEvents, locks, or
- * Stop nudge budgets.
+ * Stop nudge budgets. Never executes the mutator without verified lock ownership.
  */
-export function mutateSessionLedger(sessionId, mutator, { homeDir = homedir(), env = process.env } = {}) {
+export function mutateSessionLedger(sessionId, mutator, { homeDir = homedir(), env = process.env, lockTimeoutMs = 3000 } = {}) {
   const lockPath = `${getSessionLedgerPath(sessionId, homeDir, env)}.lock`;
-  const locked = acquireFileLock(lockPath);
+  const token = acquireFileLock(lockPath, lockTimeoutMs);
   try {
     const latest = readSessionLedger(sessionId, { homeDir, env });
     const next = mutator(latest) || latest;
     writeSessionLedger(sessionId, next, { homeDir, env });
     return next;
   } finally {
-    if (locked) {
-      try {
-        unlinkSync(lockPath);
-      } catch {
-        // already removed
-      }
-    }
+    releaseFileLock(lockPath, token);
   }
 }
 

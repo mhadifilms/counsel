@@ -346,14 +346,28 @@ export function isSyntheticUserPrompt(prompt) {
   return !stripSyntheticUserPrompt(prompt);
 }
 
+export function promptFingerprint(text) {
+  return createHash('sha256')
+    .update(String(text || '').trim())
+    .digest('hex')
+    .slice(0, 24);
+}
+
 /**
  * Reads real human user messages from a Claude Code or Codex JSONL transcript along with
- * the byte offset immediately after the latest real human turn, ignoring synthetic
- * harness prompts and duplicate Codex event_msg/response_item pairs.
+ * the byte offset immediately after the latest real human turn and the assistant offset
+ * immediately BEFORE that user record (ignoring assistant records flushed AFTER it).
  */
 export function readTranscriptLatestUserTurn(transcriptPath, limit = 15) {
   if (!transcriptPath || !existsSync(transcriptPath)) {
-    return { messages: [], latestMessage: '', latestOffsetBytes: 0 };
+    return {
+      messages: [],
+      latestMessage: '',
+      latestPromptFingerprint: '',
+      latestOffsetBytes: 0,
+      latestAssistantOffsetBytes: 0,
+      assistantOffsetBeforeLatestUser: 0,
+    };
   }
   let raw = '';
   let start = 0;
@@ -362,7 +376,16 @@ export function readTranscriptLatestUserTurn(transcriptPath, limit = 15) {
     const maxBytes = 512_000;
     start = Math.max(0, sz - maxBytes);
     const len = sz - start;
-    if (len <= 0) return { messages: [], latestMessage: '', latestOffsetBytes: 0 };
+    if (len <= 0) {
+      return {
+        messages: [],
+        latestMessage: '',
+        latestPromptFingerprint: '',
+        latestOffsetBytes: 0,
+        latestAssistantOffsetBytes: 0,
+        assistantOffsetBeforeLatestUser: 0,
+      };
+    }
     const buf = Buffer.alloc(len);
     const fd = openSync(transcriptPath, 'r');
     try {
@@ -379,15 +402,23 @@ export function readTranscriptLatestUserTurn(transcriptPath, limit = 15) {
       }
     }
   } catch {
-    return { messages: [], latestMessage: '', latestOffsetBytes: 0 };
+    return {
+      messages: [],
+      latestMessage: '',
+      latestPromptFingerprint: '',
+      latestOffsetBytes: 0,
+      latestAssistantOffsetBytes: 0,
+      assistantOffsetBeforeLatestUser: 0,
+    };
   }
 
   const out = [];
   let cursor = start;
   let latestOffsetBytes = 0;
   let latestAssistantOffsetBytes = 0;
+  let assistantOffsetBeforeLatestUser = 0;
+  let latestFp = '';
   let sawAssistantSinceLastUser = true;
-  let assistantPrecededLatestUser = false;
   const lines = raw.split('\n');
   for (let idx = 0; idx < lines.length; idx += 1) {
     const line = lines[idx];
@@ -402,8 +433,6 @@ export function readTranscriptLatestUserTurn(transcriptPath, limit = 15) {
       continue;
     }
 
-    // Track assistant turns so repeated identical human prompts in a later turn are NOT conflated
-    // with back-to-back duplicate Codex event_msg + response_item records for the SAME turn.
     const isAssistantLine =
       obj?.message?.role === 'assistant' ||
       (obj?.type === 'event_msg' && obj?.payload?.type === 'agent_message') ||
@@ -415,13 +444,11 @@ export function readTranscriptLatestUserTurn(transcriptPath, limit = 15) {
     }
 
     let text = '';
-    // 1. Claude Code format
     const msg = obj?.message;
     if (msg && msg.role === 'user') {
       if (typeof msg.content === 'string') {
         text = msg.content;
       } else if (Array.isArray(msg.content)) {
-        // Strictly exclude tool_result blocks so tool outputs can never spoof user speech!
         const parts = [];
         for (const blk of msg.content) {
           if (blk && blk.type === 'text' && typeof blk.text === 'string') {
@@ -430,9 +457,7 @@ export function readTranscriptLatestUserTurn(transcriptPath, limit = 15) {
         }
         text = parts.join('\n');
       }
-    }
-    // 2. OpenAI Codex rollout JSONL format
-    else if (obj?.type === 'event_msg' && obj?.payload?.type === 'user_message' && typeof obj?.payload?.message === 'string') {
+    } else if (obj?.type === 'event_msg' && obj?.payload?.type === 'user_message' && typeof obj?.payload?.message === 'string') {
       text = obj.payload.message;
     } else if (obj?.type === 'response_item' && obj?.payload?.type === 'message' && obj?.payload?.role === 'user') {
       const content = obj.payload.content;
@@ -446,11 +471,13 @@ export function readTranscriptLatestUserTurn(transcriptPath, limit = 15) {
 
     const cleaned = stripSyntheticUserPrompt(text);
     if (cleaned && cleaned.length >= 2) {
-      const bounded = cleaned.slice(0, 1200);
-      const isDuplicatePairedRecord = !sawAssistantSinceLastUser && out.length > 0 && out[out.length - 1] === bounded;
+      const fp = promptFingerprint(cleaned);
+      const bounded = cleaned.slice(0, 2500);
+      const isDuplicatePairedRecord = !sawAssistantSinceLastUser && latestFp === fp;
       if (!isDuplicatePairedRecord) {
-        assistantPrecededLatestUser = sawAssistantSinceLastUser && out.length > 0;
+        assistantOffsetBeforeLatestUser = latestAssistantOffsetBytes;
         out.push(bounded);
+        latestFp = fp;
         sawAssistantSinceLastUser = false;
       }
       latestOffsetBytes = lineEnd;
@@ -460,9 +487,10 @@ export function readTranscriptLatestUserTurn(transcriptPath, limit = 15) {
   return {
     messages,
     latestMessage: messages.length > 0 ? messages[messages.length - 1] : '',
+    latestPromptFingerprint: latestFp,
     latestOffsetBytes,
     latestAssistantOffsetBytes,
-    assistantPrecededLatestUser,
+    assistantOffsetBeforeLatestUser,
   };
 }
 

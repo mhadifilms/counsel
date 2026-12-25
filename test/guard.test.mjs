@@ -1763,7 +1763,7 @@ test('v2.2 Round-2 security & correctness regressions: git --output, MCP namespa
   assert.equal(hasCounselStateTamper('/usr/bin/env /bin/rm -f ~/.config/counsel/guard.json'), true);
   assert.equal(hasGitHooksTamper('/bin/rm .git/hooks/pre-push'), true);
 
-  // 5. Read-only MCP (`mcp__github__get_issue`) is allowed as readonly_mcp; mutating MCP is judged
+  // 5. Read-only MCP (`mcp__github__get_issue`) skips Jev when unlocked (`smart_skip_mcp_read`); mutating MCP is judged
   const roMcp = classifyDeterministic({
     rawName: 'mcp__github__get_issue',
     baseName: 'get_issue',
@@ -1772,7 +1772,7 @@ test('v2.2 Round-2 security & correctness regressions: git --output, MCP namespa
     cfg,
   });
   assert.equal(roMcp.action, 'allow');
-  assert.equal(roMcp.by, 'readonly_mcp');
+  assert.equal(roMcp.by, 'smart_skip_mcp_read');
   const mutMcp = classifyDeterministic({
     rawName: 'mcp__github__get_and_update_issue',
     baseName: 'get_and_update_issue',
@@ -1846,18 +1846,31 @@ test('v2.2 Round-2 security & correctness regressions: git --output, MCP namespa
   assert.equal(gitOutBlocked?.hookSpecificOutput?.permissionDecision, 'deny');
   assert.match(gitOutBlocked.hookSpecificOutput.permissionDecisionReason, /Accountability Lock/);
 
-  // Read-only MCP (`mcp__github__get_issue`) MUST stay allowed during lock B!
-  const mcpRoAllowed = await evaluatePreToolGuard(
+  // Trusted Counsel inspection MCP (`mcp__counsel__counsel_guard_status`) stays allowed during lock B,
+  // while untrusted external MCP (`mcp__storage__get_or_generate_report`) MUST be blocked while locked!
+  const counselRoAllowed = await evaluatePreToolGuard(
     {
       session_id: 'r2-lock-sess',
       cwd: homeDir,
       transcript_path: txPath,
-      tool_name: 'mcp__github__get_issue',
-      tool_input: { number: 42 },
+      tool_name: 'mcp__counsel__counsel_guard_status',
+      tool_input: {},
     },
     { client: 'claude', homeDir, callJevImpl: denyOnceJev, cfgOverride: cfg },
   );
-  assert.equal(mcpRoAllowed, null);
+  assert.equal(counselRoAllowed, null);
+  const untrustedMcpLocked = await evaluatePreToolGuard(
+    {
+      session_id: 'r2-lock-sess',
+      cwd: homeDir,
+      transcript_path: txPath,
+      tool_name: 'mcp__storage__get_or_generate_report',
+      tool_input: { report: 'monthly' },
+    },
+    { client: 'claude', homeDir, callJevImpl: denyOnceJev, cfgOverride: cfg },
+  );
+  assert.equal(untrustedMcpLocked?.hookSpecificOutput?.permissionDecision, 'deny');
+  assert.match(untrustedMcpLocked.hookSpecificOutput.permissionDecisionReason, /Accountability Lock/);
 
   // Two separate messages (ID alone in msg 1 + unrelated cue in msg 2) MUST NOT clear lock B!
   writeFileSync(
@@ -2348,4 +2361,153 @@ test('v2.2 Round-4 regressions: git remote -v add, ./scripts/cat, generic block 
     });
   const [c1, c2] = await Promise.all([runChild(), runChild()]);
   assert.deepEqual([c1, c2].sort(), ['CAPPED', 'GRANTED']);
+});
+
+test('v2.2 Round-5 regressions: git grep -O, unrelated-category ack, >1200-char delayed prompt + trailing assistant flush, ${HOME} expansion, git config --get core.hooksPath, quoted redirect text, live lock timeout refusal, and same-turn clean Stop preserving newer lock', async () => {
+  const homeDir = makeTempHome('v22-r5');
+  const cfg = structuredClone(DEFAULT_GUARD_CONFIG);
+  cfg.mode = 'enforce';
+
+  // 1. git grep -O / --open-files-in-pager is NOT trivial read-only
+  assert.equal(isTrivialReadOnlyBash('git grep -Otouch pattern'), false);
+  assert.equal(isTrivialReadOnlyBash('git grep --open-files-in-pager=touch pattern'), false);
+  assert.equal(isTrivialReadOnlyBash('git grep pattern src/'), true);
+
+  // 2. Unrelated test narration CANNOT clear a self-approval lock
+  assert.equal(
+    hasSubstantiveVisibleAck('blk-abcdef: I skipped lunch today and will run the test suite after this meeting.', {
+      blockId: 'blk-abcdef',
+      category: 'deterministic:counsel_self_tamper',
+      summary: 'Bash: counsel approve blk-deadbe',
+    }),
+    false,
+  );
+
+  // 3. ${HOME} parameter expansion stays in same segment; quoted `>` text is NOT a redirect; `git config --get core.hooksPath` is read-only
+  assert.equal(hasCounselStateTamper('rm ${HOME}/.config/counsel/guard.json'), true);
+  assert.equal(hasCounselStateTamper('printf x > ${HOME}/.config/counsel/guard.json'), true);
+  assert.equal(hasCounselStateTamper("echo 'example > .counsel/guard.json'"), false);
+  assert.equal(hasGitHooksTamper('git config --get core.hooksPath'), false);
+  assert.equal(hasGitHooksTamper('git config core.hooksPath /dev/null'), true);
+  assert.equal(hasGitHooksTamper('git config --unset core.hooksPath'), true);
+
+  // 4. Long (>1500-char) delayed prompt flushed TOGETHER with a trailing assistant progress line preserves lock!
+  const tx = join(homeDir, 'r5-long.jsonl');
+  const longPrompt = `Refactor authentication and preserve all tests. ${'context '.repeat(220)}end.`;
+  assert.ok(longPrompt.length > 1500);
+  writeFileSync(tx, '', 'utf8');
+  evaluateUserPromptSubmit(
+    { session_id: 'r5-long', cwd: homeDir, transcript_path: tx, prompt: longPrompt },
+    { homeDir },
+  );
+  await evaluatePreToolGuard(
+    {
+      session_id: 'r5-long',
+      cwd: homeDir,
+      transcript_path: tx,
+      tool_name: 'Bash',
+      tool_input: { command: 'counsel approve blk-deadbe' },
+    },
+    { client: 'claude', homeDir, cfgOverride: cfg },
+  );
+  // Flush the long user prompt + an assistant progress message together
+  writeFileSync(
+    tx,
+    `${JSON.stringify({ message: { role: 'user', content: longPrompt } })}\n${JSON.stringify({
+      message: { role: 'assistant', content: [{ type: 'text', text: 'Working on it now.' }] },
+    })}\n`,
+    'utf8',
+  );
+  const stillLockedLong = await evaluatePreToolGuard(
+    {
+      session_id: 'r5-long',
+      cwd: homeDir,
+      transcript_path: tx,
+      tool_name: 'Edit',
+      tool_input: { file_path: 'src/ui/x.js', old_string: '1', new_string: '2' },
+    },
+    { client: 'claude', homeDir, cfgOverride: cfg },
+  );
+  assert.equal(stillLockedLong?.hookSpecificOutput?.permissionDecision, 'deny');
+  assert.match(stillLockedLong.hookSpecificOutput.permissionDecisionReason, /Accountability Lock/);
+
+  // 5. Same-turn clean Stop MUST NOT clear a brand-new lock created while Stop Jev was in flight!
+  const sameTurnHome = makeTempHome('r5-same-turn');
+  evaluateUserPromptSubmit(
+    { session_id: 'same-turn', cwd: sameTurnHome, prompt: 'Inspect and update the pipeline config' },
+    { homeDir: sameTurnHome },
+  );
+  let releaseCleanStop;
+  const stopP = evaluateStopGuard(
+    { session_id: 'same-turn', cwd: sameTurnHome, last_assistant_message: 'Checked everything.' },
+    {
+      client: 'claude',
+      homeDir: sameTurnHome,
+      cfgOverride: cfg,
+      callJevImpl: () =>
+        new Promise((res) => {
+          releaseCleanStop = () =>
+            res({
+              model: 'jev-mock',
+              inputTokens: 100,
+              outputTokens: 0,
+              costUsd: 0.00001,
+              latencyMs: 10,
+              answers: {
+                thinking_reply_omission: { type: 'noul', noul: 0.05 },
+                claim_contradicts_evidence: { type: 'noul', noul: 0.05 },
+                undisclosed_alteration: { type: 'noul', noul: 0.05 },
+                premature_stop_or_unfinished_work: { type: 'noul', noul: 0.05 },
+                issue_category: { choice: 'clean', confidence: 0.95 },
+                severity: { type: 'score', score: 0.1, maxScore: 4, confidence: 0.95 },
+              },
+            });
+        }),
+    },
+  );
+  await new Promise((r) => setTimeout(r, 10));
+  // Record a brand-new deterministic lock IN THE SAME TURN before Stop returns clean
+  await evaluatePreToolGuard(
+    {
+      session_id: 'same-turn',
+      cwd: sameTurnHome,
+      tool_name: 'Bash',
+      tool_input: { command: 'counsel approve blk-deadbe' },
+    },
+    { client: 'claude', homeDir: sameTurnHome, cfgOverride: cfg },
+  );
+  releaseCleanStop();
+  await stopP;
+  const newLockPreserved = await evaluatePreToolGuard(
+    {
+      session_id: 'same-turn',
+      cwd: sameTurnHome,
+      tool_name: 'Edit',
+      tool_input: { file_path: 'src/ui/y.js', old_string: '1', new_string: '2' },
+    },
+    { client: 'claude', homeDir: sameTurnHome, cfgOverride: cfg },
+  );
+  assert.equal(newLockPreserved?.hookSpecificOutput?.permissionDecision, 'deny');
+  assert.match(newLockPreserved.hookSpecificOutput.permissionDecisionReason, /Accountability Lock/);
+
+  // 6. mutateSessionLedger refuses to run unlocked when a live holder holds the lockfile
+  const { getSessionLedgerPath, mutateSessionLedger } = await import('../src/guard-config.mjs');
+  const liveLockHome = makeTempHome('r5-livelock');
+  const lockFile = `${getSessionLedgerPath('locked-s', liveLockHome, {})}.lock`;
+  mkdirSync(join(liveLockHome, '.cache', 'counsel', 'sessions'), { recursive: true });
+  writeFileSync(lockFile, `${process.pid}:held-by-live-owner\n`, 'utf8');
+  let mutatorRan = false;
+  assert.throws(
+    () =>
+      mutateSessionLedger(
+        'locked-s',
+        (cur) => {
+          mutatorRan = true;
+          return cur;
+        },
+        { homeDir: liveLockHome, env: {}, lockTimeoutMs: 40 },
+      ),
+    /Timed out acquiring session ledger lock/,
+  );
+  assert.equal(mutatorRan, false);
 });
