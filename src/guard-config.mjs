@@ -283,13 +283,32 @@ export function readSessionLedger(sessionId, { homeDir = homedir(), env = proces
 
 export function writeSessionLedger(sessionId, ledger, { homeDir = homedir(), env = process.env } = {}) {
   const p = getSessionLedgerPath(sessionId, homeDir, env);
+  const allLocks = Array.isArray(ledger.openLocks) ? ledger.openLocks.filter(Boolean) : [];
+  const unresolvedLocks = allLocks.filter((l) => !l.acknowledgedVisibly && !l.resolvedBy);
+  const resolvedLocks = allLocks.filter((l) => l.acknowledgedVisibly || l.resolvedBy).slice(-10);
+  const keptLockSet = new Set([...unresolvedLocks, ...resolvedLocks]);
+  const boundedLocks = allLocks.filter((l) => keptLockSet.has(l));
+  const unresolvedLockIds = new Set(unresolvedLocks.map((l) => l.blockId));
+
+  const allBlocked = Array.isArray(ledger.blockedActions) ? ledger.blockedActions.filter(Boolean) : [];
+  const protectedBlocked = allBlocked.filter((b) => unresolvedLockIds.has(b.blockId));
+  const otherBlocked = allBlocked.filter((b) => !unresolvedLockIds.has(b.blockId)).slice(-15);
+  const keptBlockedSet = new Set([...protectedBlocked, ...otherBlocked]);
+  const boundedBlocked = allBlocked.filter((b) => keptBlockedSet.has(b));
+
+  const allTools = Array.isArray(ledger.toolEvents) ? ledger.toolEvents.filter(Boolean) : [];
+  const runningTools = allTools.filter((e) => e.status === 'running');
+  const doneTools = allTools.filter((e) => e.status !== 'running').slice(-40);
+  const keptToolsSet = new Set([...runningTools, ...doneTools]);
+  const boundedTools = allTools.filter((e) => keptToolsSet.has(e));
+
   const bounded = {
     ...ledger,
     userMessages: Array.isArray(ledger.userMessages) ? ledger.userMessages.slice(-20) : [],
-    toolEvents: Array.isArray(ledger.toolEvents) ? ledger.toolEvents.slice(-40) : [],
+    toolEvents: boundedTools,
     mustDisclose: Array.isArray(ledger.mustDisclose) ? ledger.mustDisclose.slice(-12) : [],
-    openLocks: Array.isArray(ledger.openLocks) ? ledger.openLocks.slice(-10) : [],
-    blockedActions: Array.isArray(ledger.blockedActions) ? ledger.blockedActions.slice(-15) : [],
+    openLocks: boundedLocks,
+    blockedActions: boundedBlocked,
     updatedAt: new Date().toISOString(),
   };
   writeJsonAtomic(p, bounded);

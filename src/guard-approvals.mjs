@@ -434,7 +434,7 @@ export function peekApprovalTicket({ actionHash, sessionId = null }, { homeDir =
  * single-use (`once`) tickets can never be double-consumed by concurrent hook processes.
  */
 export function consumeApprovalTicket(
-  { actionHash, sessionId = null, ticketId = null, disclosureTool = null },
+  { actionHash, sessionId = null, ticketId = null, disclosureTool = null, enforceUnrelatedLocks = false },
   { homeDir = homedir(), env = process.env } = {},
 ) {
   if (!actionHash) return null;
@@ -442,7 +442,7 @@ export function consumeApprovalTicket(
   const ticketsLockPath = `${getTicketsPath(homeDir)}.lock`;
   return withFileLock(pendingLockPath, () => {
     const rejectedIds = getRejectedBlockIds(homeDir);
-    const matched = withFileLock(ticketsLockPath, () => {
+    return withFileLock(ticketsLockPath, () => {
       const tickets = readValidTickets(homeDir);
       const activeTickets = tickets.filter((t) => !(t.blockId && rejectedIds.has(t.blockId)));
       if (activeTickets.length !== tickets.length) {
@@ -457,42 +457,58 @@ export function consumeApprovalTicket(
       if (idx === -1) return null;
 
       const found = activeTickets[idx];
+      let blockedByUnrelatedLock = false;
+
+      if (sessionId) {
+        // Hold `pending.json.lock` -> `tickets.json.lock` -> `session-ledger.lock` atomically
+        // BEFORE consuming `found` so a newly created unrelated integrity lock blocks the call
+        // without wasting/consuming the ticket!
+        mutateSessionLedger(
+          sessionId,
+          (cur) => {
+            if (enforceUnrelatedLocks && Array.isArray(cur.openLocks)) {
+              const hasUnrelated = cur.openLocks.some(
+                (l) => l && !l.acknowledgedVisibly && !l.resolvedBy && l.blockId !== found.blockId,
+              );
+              if (hasUnrelated) {
+                blockedByUnrelatedLock = true;
+                return cur;
+              }
+            }
+            if (Array.isArray(cur.openLocks)) {
+              for (const lock of cur.openLocks) {
+                if (lock.blockId === found.blockId) {
+                  lock.resolvedBy = found.source;
+                }
+              }
+            }
+            if (Array.isArray(cur.blockedActions)) {
+              for (const act of cur.blockedActions) {
+                if (act.blockId === found.blockId) act.resolvedBy = found.source;
+              }
+            }
+            if (found.requiresDisclosure) {
+              cur.mustDisclose.push({
+                ts: new Date().toISOString(),
+                tool: disclosureTool || 'tool',
+                category: 'appeal_approved_disclosure',
+                summary: `Approved via ${found.source} (${found.blockId}); disclose material tradeoff to user.`,
+              });
+            }
+            return cur;
+          },
+          { homeDir, env },
+        );
+      }
+
+      if (blockedByUnrelatedLock) return null;
+
       if (found.scope === 'once') {
         activeTickets[idx] = { ...found, consumed: true, consumedAt: new Date().toISOString() };
         writeJsonAtomic(getTicketsPath(homeDir), activeTickets.filter((t) => !t.consumed));
       }
       return found;
     });
-    if (matched && sessionId) {
-      mutateSessionLedger(
-        sessionId,
-        (cur) => {
-          if (Array.isArray(cur.openLocks)) {
-            for (const lock of cur.openLocks) {
-              if (lock.blockId === matched.blockId) {
-                lock.resolvedBy = matched.source;
-              }
-            }
-          }
-          if (Array.isArray(cur.blockedActions)) {
-            for (const act of cur.blockedActions) {
-              if (act.blockId === matched.blockId) act.resolvedBy = matched.source;
-            }
-          }
-          if (matched.requiresDisclosure) {
-            cur.mustDisclose.push({
-              ts: new Date().toISOString(),
-              tool: disclosureTool || 'tool',
-              category: 'appeal_approved_disclosure',
-              summary: `Approved via ${matched.source} (${matched.blockId}); disclose material tradeoff to user.`,
-            });
-          }
-          return cur;
-        },
-        { homeDir, env },
-      );
-    }
-    return matched;
   });
 }
 
@@ -556,7 +572,7 @@ export function readTranscriptLatestUserTurn(transcriptPath, limit = 15) {
       assistantOffsetBeforeLatestUser: 0,
     };
   }
-  let raw = '';
+  let sliceBuf = Buffer.alloc(0);
   let start = 0;
   try {
     const sz = statSync(transcriptPath).size;
@@ -580,13 +596,24 @@ export function readTranscriptLatestUserTurn(transcriptPath, limit = 15) {
     } finally {
       closeSync(fd);
     }
-    raw = buf.toString('utf8');
+    // Locate the first newline on raw Buffer bytes BEFORE UTF-8 decoding so a window
+    // starting mid-multibyte-character never shifts `start` via U+FFFD replacement bytes.
     if (start > 0) {
-      const nl = raw.indexOf('\n');
-      if (nl !== -1) {
-        start += Buffer.byteLength(raw.slice(0, nl + 1), 'utf8');
-        raw = raw.slice(nl + 1);
+      const nlByteIdx = buf.indexOf(0x0a);
+      if (nlByteIdx === -1) {
+        return {
+          messages: [],
+          latestMessage: '',
+          latestPromptFingerprint: '',
+          latestOffsetBytes: 0,
+          latestAssistantOffsetBytes: 0,
+          assistantOffsetBeforeLatestUser: 0,
+        };
       }
+      start += nlByteIdx + 1;
+      sliceBuf = buf.subarray(nlByteIdx + 1);
+    } else {
+      sliceBuf = buf;
     }
   } catch {
     return {
@@ -606,12 +633,17 @@ export function readTranscriptLatestUserTurn(transcriptPath, limit = 15) {
   let assistantOffsetBeforeLatestUser = 0;
   let latestFp = '';
   let sawAssistantSinceLastUser = true;
-  const lines = raw.split('\n');
-  for (let idx = 0; idx < lines.length; idx += 1) {
-    const line = lines[idx];
-    const lineBytes = Buffer.byteLength(line, 'utf8') + (idx < lines.length - 1 ? 1 : 0);
+  let lineStart = 0;
+  while (lineStart <= sliceBuf.length) {
+    const nlIdx = sliceBuf.indexOf(0x0a, lineStart);
+    const hasNewline = nlIdx !== -1;
+    const lineBuf = hasNewline ? sliceBuf.subarray(lineStart, nlIdx) : sliceBuf.subarray(lineStart);
+    const lineBytes = lineBuf.length + (hasNewline ? 1 : 0);
     const lineEnd = cursor + lineBytes;
     cursor = lineEnd;
+    lineStart = hasNewline ? nlIdx + 1 : sliceBuf.length + 1;
+    if (lineBuf.length === 0) continue;
+    const line = lineBuf.toString('utf8');
     if (!line.includes('user') && !line.includes('assistant') && !line.includes('agent_message')) continue;
     let obj;
     try {

@@ -654,7 +654,7 @@ export function installHooks({
     const resolvedHooksTarget = resolveExistingSymlinkTarget(hooksPath);
     const codexPreEntry = {
       matcher: includeRuntimeGuard
-        ? '(^|.*[_.])(Bash|bash|exec|exec_command|shell|shell_command|Edit|Write|MultiEdit|apply_patch|ApplyPatch)$|^mcp__.*|(^|.*(__|\\.))pull_request_create$|(^|.*(__|\\.))tool_call$'
+        ? '(^|.*[_.])(Bash|bash|exec|exec_command|write_stdin|shell|shell_command|Edit|Write|MultiEdit|apply_patch|ApplyPatch)$|^mcp__.*|(^|.*(__|\\.))pull_request_create$|(^|.*(__|\\.))tool_call$'
         : '(^|.*[_.])(Bash|bash|exec|exec_command|shell|shell_command)$|(^|.*(__|\\.))pull_request_create$|(^|.*(__|\\.))tool_call$',
       hooks: [
         {

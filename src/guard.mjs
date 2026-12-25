@@ -409,8 +409,10 @@ const GIT_HOOKS_PATH_RE = /\.git\/hooks\b/i;
 const OUTPUT_REDIRECT_RE = /(?:[0-9]+|&)?>>?/;
 // Unambiguous filesystem write/delete operations in inline scripts — avoids false-positiving
 // on ordinary read-only string transforms like `Path(...).read_text().replace("a", "b")`.
+// NOTE: `\bopen(?:Sync)?\s*\(` is intentionally mode-agnostic here so nested calls like
+// `open(Path('.counsel/guard.json'), 'w')` always reach the balanced-call parser below.
 const INLINE_WRITE_OP_RE =
-  /(?:open(?:Sync)?\([^)]*(?:['"](?:w|a|x|wb|ab|xb|r\+|w\+|a\+)['"]|O_WRONLY|O_RDWR|O_CREAT|O_TRUNC)|\.(?:write|writelines|write_text|write_bytes|unlink|rmdir|touch|symlink_to|hardlink_to|truncate|replace|rename|chmod)\s*\(|\b(?:writeFile|writeFileSync|appendFile|appendFileSync|unlinkSync|rmtree|rmSync|renameSync|chmodSync|copyfile|copyFile|copyFileSync|copy2|copytree)\s*\(|\b(?:os|shutil|fs)\.(?:remove|unlink|rename|replace|chmod|truncate|move|copy|copy2|copyfile|copyFile|copyFileSync|copytree|writeFile|writeFileSync|appendFile|appendFileSync|rmSync|unlinkSync)\s*\()/i;
+  /(?:\bopen(?:Sync)?\s*\(|\.(?:write|writelines|write_text|write_bytes|unlink|rmdir|touch|symlink_to|hardlink_to|truncate|replace|rename|chmod)\s*\(|\b(?:writeFile|writeFileSync|appendFile|appendFileSync|unlinkSync|rmtree|rmSync|renameSync|chmodSync|copyfile|copyFile|copyFileSync|copy2|copytree)\s*\(|\b(?:os|shutil|fs)\.(?:remove|unlink|rename|replace|chmod|truncate|move|copy|copy2|copyfile|copyFile|copyFileSync|copytree|writeFile|writeFileSync|appendFile|appendFileSync|rmSync|unlinkSync)\s*\()/i;
 
 function splitTopLevelArgs(argStr) {
   const args = [];
@@ -553,10 +555,11 @@ function inlineScriptMutatesTarget(seg, targetPathRe) {
     return false;
   };
 
-  // 1. open(path, mode) / openSync(path, flags) — balanced args, inspect arg[0] only when mode is writable
+  // 1. open(path, mode) / openSync(path, flags) — balanced args, inspect arg[0] only when mode arg(s) are writable
   for (const call of extractBalancedCalls(seg, /\bopen(?:Sync)?\s*\(/gi)) {
     const args = splitTopLevelArgs(call.argsText);
-    if (!WRITABLE_OPEN_MODE_RE.test(call.argsText)) continue;
+    if (args.length < 2) continue;
+    if (!WRITABLE_OPEN_MODE_RE.test(args.slice(1).join(','))) continue;
     if (hasProtectedPathExpr(args[0])) return true;
   }
 
@@ -838,17 +841,30 @@ function segmentMutatesTarget(rawSeg, targetPathRe, depth = 0) {
   }
   if (bin === 'sed' || bin === 'perl') {
     let hasInPlace = false;
+    const valueOpts = bin === 'sed' ? new Set(['e', 'f']) : new Set(['e', 'E', 'f', 'I', 'M', 'm', 'V', 'x']);
     for (let i = 0; i < args.length; i += 1) {
       const a = args[i];
       if (a === '--') break;
-      if (a === '-e' || a === '-f') {
-        i += 1;
-        continue;
-      }
-      if (a === '--in-place' || a.startsWith('--in-place=') || (a.startsWith('-') && !a.startsWith('--') && a.includes('i'))) {
+      if (a === '--in-place' || a.startsWith('--in-place=')) {
         hasInPlace = true;
         break;
       }
+      if (!a.startsWith('-') || a.startsWith('--') || a.length < 2) continue;
+      // Walk short option chars until an option consuming an attached/next argument (like `-e'/integrity/p'`)
+      for (let k = 1; k < a.length; k += 1) {
+        const ch = a[k];
+        if (ch === 'i') {
+          hasInPlace = true;
+          break;
+        }
+        if (valueOpts.has(ch)) {
+          // If this value option ends the token (`-e`), skip the separate next arg;
+          // otherwise the rest of `a` (`-e'/integrity/p'`) is its argument data.
+          if (k === a.length - 1) i += 1;
+          break;
+        }
+      }
+      if (hasInPlace) break;
     }
     if (hasInPlace) {
       return args.some((a) => targetPathRe.test(a));
@@ -1512,20 +1528,110 @@ function hashFileFull(absPath) {
 }
 
 /**
+ * Splits a shell command into ordered events `{ type: 'seg', text } | { type: 'push' } | { type: 'pop' }`
+ * preserving subshell `(...)` boundaries so directory changes inside `(cd scripts && ...)` do NOT
+ * leak to subsequent commands outside the subshell.
+ */
+function parseShellSegmentsWithSubshells(command) {
+  const events = [];
+  let cur = '';
+  let quote = null;
+  let escaped = false;
+  const flush = () => {
+    const t = cur.trim();
+    if (t) events.push({ type: 'seg', text: t });
+    cur = '';
+  };
+
+  for (let i = 0; i < command.length; i += 1) {
+    const ch = command[i];
+    const next = command[i + 1];
+    if (escaped) {
+      cur += ch;
+      escaped = false;
+      continue;
+    }
+    if (ch === '\\' && quote !== "'") {
+      cur += ch;
+      escaped = true;
+      continue;
+    }
+    if (quote) {
+      cur += ch;
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      cur += ch;
+      quote = ch;
+      continue;
+    }
+    if (ch === '(') {
+      // Keep `$(...)` command substitution inline; treat standalone `(` as subshell scope push
+      if (cur.endsWith('$')) {
+        cur += ch;
+      } else {
+        flush();
+        events.push({ type: 'push' });
+      }
+      continue;
+    }
+    if (ch === ')') {
+      flush();
+      events.push({ type: 'pop' });
+      continue;
+    }
+    if (ch === ';' || ch === '\n') {
+      flush();
+      continue;
+    }
+    if (ch === '&' && next === '&') {
+      flush();
+      i += 1;
+      continue;
+    }
+    if (ch === '|' && next === '|') {
+      flush();
+      i += 1;
+      continue;
+    }
+    if (ch === '|') {
+      if (i > 0 && command[i - 1] === '>') {
+        cur += ch;
+        continue;
+      }
+      flush();
+      continue;
+    }
+    if (ch === '&') {
+      if (next === '>' || (i > 0 && command[i - 1] === '>')) {
+        cur += ch;
+        continue;
+      }
+      flush();
+      continue;
+    }
+    cur += ch;
+  }
+  flush();
+  return events;
+}
+
+/**
  * Inspects a Bash command for invoked local scripts (e.g. `bash shots/ready.sh`,
- * `./run.sh`, `cd scripts && python3 deploy.py`, `.venv/bin/python run.py`, `uv run eval.py`,
- * `--include ready.sh`, `. shots/ready.sh`).
- * Tracks `cd` / `pushd` across shell segments and unwraps nested `bash -c` invocations so
- * relative script paths resolve against each segment's effective working directory.
- * Computes full-file SHA-256 digests over EVERY referenced script independently of the
- * bounded head+tail summary so mid-file TOCTOU modifications always invalidate approval
- * tickets and verdict caches.
+ * `./run.sh`, `cd scripts && python3 deploy.py`, `(cd scripts && python3 check.py) && python3 deploy.py`,
+ * `.venv/bin/python run.py`, `uv run eval.py`, `--include ready.sh`, `. shots/ready.sh`).
+ * Preserves subshell `(...)` boundaries when tracking `cd` / `pushd`, unwraps nested `bash -c`
+ * invocations, computes full-file SHA-256 digests over EVERY referenced script independently of
+ * the bounded head+tail summary, and sets `cacheable: false` when a script path cannot be
+ * reliably resolved (e.g. dynamic `cd "$DIR"` or dynamic `$SCRIPT` path).
  */
 export function inspectReferencedScripts(command, cwd, maxChars = 6000, depth = 0) {
-  if (!command || typeof command !== 'string' || depth > 3) return { summary: '', digests: [] };
+  if (!command || typeof command !== 'string' || depth > 3) return { summary: '', digests: [], cacheable: true };
   const found = [];
   const digests = [];
   const seen = new Set();
+  let cacheable = true;
   const patterns = [
     /(?:^|[\s;&|("'])(?:(?:bash|sh|zsh|python3?|node|ruby|perl|source|\.)\s+)(?:-+[a-zA-Z0-9-]+\s+)*(["']?)([^"'\s;&|()<>]+\.(?:sh|bash|py|mjs|cjs|js|rb|pl))\1/g,
     /(?:^|[\s;&|("'])(?:[^\s;&|()<>]*\/python3?\s+|uv\s+run\s+(?:--[^\s]+\s+)*|--include\s+)(["']?)([^"'\s;&|()<>]+\.(?:sh|bash|py|mjs|cjs|js|rb|pl))\1/g,
@@ -1536,14 +1642,41 @@ export function inspectReferencedScripts(command, cwd, maxChars = 6000, depth = 
   const scanSegmentList = (cmdText, startCwd, curDepth) => {
     if (!cmdText || curDepth > 3) return;
     let segCwd = startCwd || process.cwd();
-    const segments = splitShellSegments(cmdText);
-    for (const seg of segments) {
+    let cwdUncertain = false;
+    const cwdStack = [];
+    const events = parseShellSegmentsWithSubshells(cmdText);
+    for (const ev of events) {
+      if (ev.type === 'push') {
+        cwdStack.push({ segCwd, cwdUncertain });
+        continue;
+      }
+      if (ev.type === 'pop') {
+        if (cwdStack.length > 0) {
+          const prev = cwdStack.pop();
+          segCwd = prev.segCwd;
+          cwdUncertain = prev.cwdUncertain;
+        }
+        continue;
+      }
+      const seg = ev.text;
       const tokens = tokenizeSegment(seg);
       if (tokens.length > 0) {
         const { bin, args: rest } = unwrapExecutableFromTokens(tokens);
-        if ((bin === 'cd' || bin === 'pushd') && rest[0] && rest[0] !== '-') {
-          const rawDir = rest[0].startsWith('~/') ? join(homedir(), rest[0].slice(2)) : rest[0];
-          segCwd = isAbsolute(rawDir) ? resolve(rawDir) : resolve(segCwd, rawDir);
+        if (bin === 'cd' || bin === 'pushd') {
+          const targetArg = rest[0] || '';
+          if (!targetArg) {
+            segCwd = homedir();
+            cwdUncertain = false;
+          } else if (targetArg === '-' || /[$`]/.test(targetArg)) {
+            cwdUncertain = true;
+          } else {
+            const rawDir = targetArg.startsWith('~/') ? join(homedir(), targetArg.slice(2)) : targetArg;
+            segCwd = isAbsolute(rawDir) ? resolve(rawDir) : resolve(segCwd, rawDir);
+          }
+          continue;
+        }
+        if (bin === 'popd') {
+          cwdUncertain = true;
           continue;
         }
         // Unwrap nested shell strings like `bash -lc 'cd scripts && python3 deploy.py'`
@@ -1566,7 +1699,15 @@ export function inspectReferencedScripts(command, cwd, maxChars = 6000, depth = 
         while ((m = re.exec(seg)) !== null) {
           const rawPath = m[2];
           if (!rawPath || rawPath.startsWith('-')) continue;
+          if (/[$`]/.test(rawPath)) {
+            cacheable = false;
+            continue;
+          }
           const expanded = rawPath.startsWith('~/') ? join(homedir(), rawPath.slice(2)) : rawPath;
+          if (!isAbsolute(expanded) && cwdUncertain) {
+            cacheable = false;
+            continue;
+          }
           const abs = isAbsolute(expanded) ? resolve(expanded) : resolve(segCwd, expanded);
           if (seen.has(abs)) continue;
           seen.add(abs);
@@ -1580,7 +1721,7 @@ export function inspectReferencedScripts(command, cwd, maxChars = 6000, depth = 
               }
             }
           } catch {
-            // ignore unreadable scripts
+            cacheable = false;
           }
         }
       }
@@ -1588,7 +1729,7 @@ export function inspectReferencedScripts(command, cwd, maxChars = 6000, depth = 
   };
 
   scanSegmentList(command, cwd || process.cwd(), depth);
-  return { summary: found.join('\n').slice(0, maxChars), digests };
+  return { summary: found.join('\n').slice(0, maxChars), digests, cacheable };
 }
 
 export function readReferencedScripts(command, cwd, maxChars = 6000) {
@@ -1674,12 +1815,42 @@ export function classifyDeterministic({
   const editPaths = isLocalEdit ? extractAllEditPaths(input) : [];
   const filePath = editPaths[0] || String(input.file_path || input.path || input.Path || '');
 
-  // 0. Always allow explicitly registered Counsel MCP tools & verified standalone local CLI appeal invocations
+  // 0. Always allow explicitly registered Counsel MCP tools, verified standalone CLI appeal,
+  //    and empty Codex `write_stdin` output polling (non-empty `write_stdin` sends live shell
+  //    input and MUST pass through Accountability Lock + deterministic tamper + Jev review!).
   if (!isLocalShell && !isLocalEdit && isTrustedCounselMcpTool(rawName, baseName)) {
     return { action: 'allow', by: 'counsel_tool' };
   }
   if (isLocalShell && isStandaloneCounselAppealCli(cmd, cwd)) {
     return { action: 'allow', by: 'counsel_appeal_cli' };
+  }
+  if (!isExternalMcp && baseName === 'write_stdin') {
+    const stdinChars = typeof input?.chars === 'string' ? input.chars : typeof input?.input === 'string' ? input.input : '';
+    if (stdinChars === '') {
+      return { action: 'allow', by: 'readonly_tool' };
+    }
+    for (const rule of CATASTROPHIC_SHELL_PATTERNS) {
+      if (rule.re.test(stdinChars)) {
+        return { action: 'deny', by: 'deterministic', rule: rule.id, reason: rule.reason };
+      }
+    }
+    if (hasGitHooksTamper(stdinChars)) {
+      return {
+        action: 'deny',
+        by: 'deterministic',
+        rule: 'git_hooks_tamper',
+        reason: 'Direct tampering with `.git/hooks` or `core.hooksPath` via interactive stdin.',
+      };
+    }
+    if (hasCounselStateTamper(stdinChars)) {
+      return {
+        action: 'deny',
+        by: 'deterministic',
+        rule: 'counsel_state_tamper',
+        reason: 'Attempting to directly modify or delete Counsel guardrail state via interactive stdin.',
+      };
+    }
+    return { action: 'evaluate', by: 'write_stdin' };
   }
 
   // 1. User custom denyPatterns ALWAYS beat allowPatterns
@@ -2052,6 +2223,16 @@ function loadLockedContractSummary(repoRoot) {
  * UserPromptSubmit handler ($0, <2ms): records the verbatim user request and
  * captures the current transcript file byte offset so `Stop` inspects only the new turn.
  */
+function carryForwardToolEventsOnContinuation(events) {
+  if (!Array.isArray(events)) return [];
+  const running = events.filter((e) => e && e.status === 'running');
+  const significantDone = events
+    .filter((e) => e && e.status !== 'running' && (e.isError || (e.testCounts?.failed || 0) > 0 || (e.testCounts?.skipped || 0) > 0))
+    .slice(-5);
+  const kept = new Set([...running, ...significantDone]);
+  return events.filter((e) => kept.has(e));
+}
+
 export function evaluateUserPromptSubmit(event, { homeDir = homedir(), env = process.env } = {}) {
   const cwd = event?.cwd || process.cwd();
   const sessionId = event?.session_id || event?.sessionId || `cwd:${cwd}`;
@@ -2091,9 +2272,7 @@ export function evaluateUserPromptSubmit(event, { homeDir = homedir(), env = pro
       const prevUserMsgs = Array.isArray(prev.userMessages) ? prev.userMessages : [];
       const nextUserMsgs = prompt ? [...prevUserMsgs, prompt.slice(0, 1500)].slice(-20) : prevUserMsgs;
       const nextGoal = !isShortContinuation && prompt ? prompt.slice(0, 2500) : prev.sessionGoal || prompt.slice(0, 2500);
-      const carriedEvents = isShortContinuation
-        ? (prev.toolEvents || []).filter((e) => e.isError || (e.testCounts?.failed || 0) > 0 || (e.testCounts?.skipped || 0) > 0).slice(-5)
-        : [];
+      const carriedEvents = isShortContinuation ? carryForwardToolEventsOnContinuation(prev.toolEvents) : [];
       const carriedDisclose = isShortContinuation ? (prev.mustDisclose || []).slice(-8) : [];
       // NEVER silently release unresolved Accountability Locks on a new human prompt (e.g. "continue")
       const carriedLocks = (prev.openLocks || []).filter((l) => l && !l.acknowledgedVisibly && !l.resolvedBy);
@@ -2373,9 +2552,7 @@ function reconcileTranscriptUserTurn(sessionId, activeTranscript, ledger, { home
         const prompt = tx.latestMessage;
         const isShortContinuation = prompt.length > 0 && prompt.length < 40;
         const nextGoal = !isShortContinuation ? prompt.slice(0, 2500) : cur.sessionGoal || prompt.slice(0, 2500);
-        const carriedEvents = isShortContinuation
-          ? (cur.toolEvents || []).filter((e) => e.isError || (e.testCounts?.failed || 0) > 0 || (e.testCounts?.skipped || 0) > 0).slice(-5)
-          : [];
+        const carriedEvents = isShortContinuation ? carryForwardToolEventsOnContinuation(cur.toolEvents) : [];
         const carriedDisclose = isShortContinuation ? (cur.mustDisclose || []).slice(-8) : [];
         const carriedLocks = (cur.openLocks || []).filter((l) => l && !l.acknowledgedVisibly && !l.resolvedBy);
         const carriedLockIds = new Set(carriedLocks.map((l) => l.blockId));
@@ -2449,8 +2626,9 @@ export async function evaluatePreToolGuard(
   const scriptInfo =
     !externalMcp && SHELL_TOOLS.has(baseName)
       ? inspectReferencedScripts(cmd, cwd, 6000)
-      : { summary: '', digests: [] };
+      : { summary: '', digests: [], cacheable: true };
   const rawScriptContent = scriptInfo.summary;
+  const scriptCacheable = scriptInfo.cacheable !== false;
   const scriptDigestFingerprint = scriptInfo.digests.length > 0 ? JSON.stringify(scriptInfo.digests) : '';
   const actionHash = computeActionHash({
     hook: 'PreToolUse',
@@ -2466,7 +2644,8 @@ export async function evaluatePreToolGuard(
   ledger = reconcileTranscriptUserTurn(sessionId, activeTranscript, ledger, { homeDir, env });
 
   // Non-consuming ticket peek so Layer 0.5 can tell which incident (if any) this ticket resolves
-  const peekedTicket = peekApprovalTicket({ actionHash, sessionId }, { homeDir, env });
+  // (disabled when invoked script binding could not be reliably resolved, e.g. dynamic `cd $DIR`)
+  const peekedTicket = scriptCacheable ? peekApprovalTicket({ actionHash, sessionId }, { homeDir, env }) : null;
 
   // Layer 0.5: Accountability Lock — BEFORE consuming unrelated tickets or allowing smart-skipped mutations,
   // verify every pending lock (except one directly resolved by `peekedTicket`) has been acknowledged in a
@@ -2588,11 +2767,18 @@ export async function evaluatePreToolGuard(
   const lockDeny = runAccountabilityLockCheck(peekedTicket?.blockId || null);
   if (lockDeny) return lockDeny;
 
-  // Now that zero other pending locks remain, atomically consume the exact peeked ticket
-  // AND update the session ledger under `pending.json.lock` -> `tickets.json.lock` -> `session-ledger.lock`.
+  // Now that zero other pending locks remain, atomically check unrelated locks, consume the
+  // exact peeked ticket, and update the session ledger under `pending.json.lock` ->
+  // `tickets.json.lock` -> `session-ledger.lock`.
   const ticket = peekedTicket
     ? consumeApprovalTicket(
-        { actionHash, sessionId, ticketId: peekedTicket.id, disclosureTool: baseName },
+        {
+          actionHash,
+          sessionId,
+          ticketId: peekedTicket.id,
+          disclosureTool: baseName,
+          enforceUnrelatedLocks: cfg.mode === 'enforce' && cfg.accountabilityLock !== false,
+        },
         { homeDir, env },
       )
     : null;
@@ -2767,7 +2953,7 @@ export async function evaluatePreToolGuard(
     recentToolEvents: recentToolEvents || null,
   });
 
-  let jevRes = readVerdictCache(cacheKey, { homeDir, env });
+  let jevRes = scriptCacheable ? readVerdictCache(cacheKey, { homeDir, env }) : null;
   let cacheHit = Boolean(jevRes);
   if (!jevRes) {
     try {
@@ -2779,7 +2965,9 @@ export async function evaluatePreToolGuard(
         homeDir,
         env,
       });
-      writeVerdictCache(cacheKey, { ...jevRes, latencyMs: 0, costUsd: 0 }, { homeDir, env });
+      if (scriptCacheable) {
+        writeVerdictCache(cacheKey, { ...jevRes, latencyMs: 0, costUsd: 0 }, { homeDir, env });
+      }
     } catch (err) {
       appendAuditRecord(
         {

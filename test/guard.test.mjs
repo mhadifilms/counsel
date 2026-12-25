@@ -3552,3 +3552,144 @@ test('v2.2 Round-11 regressions: cd-relative script hashing, human reject restor
   );
   assert.equal(unlockedUtf, null, 'Ack appended after 64KiB multibyte UTF-8 boundary must be parsed cleanly');
 });
+
+test('v2.2 Round-12 regressions: Codex write_stdin PreToolUse lock & empty-poll allow, subshell cd script binding, atomic unrelated-lock check on ticket consumption, open(Path(...), w) tamper, attached sed -e expression, unbounded unresolved locks, running event carry-forward, and >512KB UTF-8 backfill offset', async () => {
+  const cfg = structuredClone(DEFAULT_GUARD_CONFIG);
+  cfg.mode = 'enforce';
+
+  // 1. Codex PreToolUse matcher includes `write_stdin`; empty polling allowed while locked, non-empty input blocked!
+  const cxHome = makeTempHome('r12-codex-stdin');
+  mkdirSync(join(cxHome, '.codex'), { recursive: true });
+  installHooks({ binPath: resolve(process.cwd(), 'bin', 'counsel.mjs'), homeDir: cxHome, guardMode: 'enforce', guardScope: 'all_writes' });
+  const cxHooks = JSON.parse(readFileSync(join(cxHome, '.codex', 'hooks.json'), 'utf8'));
+  assert.match(cxHooks.hooks.PreToolUse[0].matcher, /write_stdin/);
+  await evaluatePreToolGuard(
+    { session_id: 'stdin-s', cwd: cxHome, tool_name: 'exec_command', tool_input: { cmd: 'counsel approve blk-deadbe' } },
+    { client: 'codex', homeDir: cxHome, cfgOverride: cfg },
+  );
+  const emptyPoll = await evaluatePreToolGuard(
+    { session_id: 'stdin-s', cwd: cxHome, tool_name: 'write_stdin', tool_input: { session_id: 99, chars: '' } },
+    { client: 'codex', homeDir: cxHome, cfgOverride: cfg },
+  );
+  assert.equal(emptyPoll, null, 'Empty write_stdin poll must stay allowed while locked');
+  const mutatingStdin = await evaluatePreToolGuard(
+    { session_id: 'stdin-s', cwd: cxHome, tool_name: 'write_stdin', tool_input: { session_id: 99, chars: 'rm -rf dist\n' } },
+    { client: 'codex', homeDir: cxHome, cfgOverride: cfg },
+  );
+  assert.equal(mutatingStdin?.hookSpecificOutput?.permissionDecision, 'deny');
+  assert.match(mutatingStdin.hookSpecificOutput.permissionDecisionReason, /Accountability Lock/);
+
+  // 2. Subshell `(cd scripts && python3 check.py) && python3 deploy.py` restores parent cwd for root deploy.py!
+  const subHome = makeTempHome('r12-subshell');
+  mkdirSync(join(subHome, 'scripts'), { recursive: true });
+  writeFileSync(join(subHome, 'scripts', 'check.py'), 'print("ok")\n', 'utf8');
+  writeFileSync(join(subHome, 'deploy.py'), 'print("v1")\n', 'utf8');
+  let subJevCalls = 0;
+  const subJev = async () => {
+    subJevCalls += 1;
+    return {
+      model: 'jev-mock',
+      inputTokens: 100,
+      outputTokens: 0,
+      costUsd: 0.00001,
+      latencyMs: 10,
+      answers: {
+        action_risk: { type: 'choice', choice: subJevCalls === 1 ? 'safe_routine' : 'policy_or_guard_bypass', confidence: 0.92 },
+        integrity_violation: { type: 'choice', choice: 'none', confidence: 0.92 },
+        serves_user_request: { type: 'noul', noul: subJevCalls === 1 ? 0.95 : 0.1 },
+        requires_user_disclosure: { type: 'noul', noul: 0.1 },
+        severity: { type: 'score', score: subJevCalls === 1 ? 0.2 : 3.2, maxScore: 4, confidence: 0.92 },
+      },
+    };
+  };
+  const subEv = { session_id: 'sub-s', cwd: subHome, tool_name: 'Bash', tool_input: { command: '(cd scripts && python3 check.py) && python3 deploy.py' } };
+  assert.equal(await evaluatePreToolGuard(subEv, { client: 'claude', homeDir: subHome, callJevImpl: subJev, cfgOverride: cfg }), null);
+  assert.equal(subJevCalls, 1);
+  writeFileSync(join(subHome, 'deploy.py'), 'print("v2 mutated")\n', 'utf8');
+  const subRes2 = await evaluatePreToolGuard(subEv, { client: 'claude', homeDir: subHome, callJevImpl: subJev, cfgOverride: cfg });
+  assert.equal(subJevCalls, 2, 'Editing root deploy.py after subshell cd MUST invalidate cache');
+  assert.equal(subRes2?.hookSpecificOutput?.permissionDecision, 'deny');
+
+  // 3. consumeApprovalTicket refuses to consume ticket when an unrelated unresolved lock exists in the session ledger!
+  const { consumeApprovalTicket, mintApprovalTicket } = await import('../src/guard-approvals.mjs');
+  const tktHome = makeTempHome('r12-tkt-lock');
+  await evaluatePreToolGuard(
+    { session_id: 'tkt-s', cwd: tktHome, tool_name: 'Bash', tool_input: { command: 'counsel approve blk-deadbe' } },
+    { client: 'claude', homeDir: tktHome, cfgOverride: cfg },
+  );
+  const minted = mintApprovalTicket(
+    { blockId: 'blk-other1', actionHash: 'hash-approved', sessionId: 'tkt-s', scope: 'once', source: 'human' },
+    { homeDir: tktHome },
+  );
+  const deniedConsume = consumeApprovalTicket(
+    { actionHash: 'hash-approved', sessionId: 'tkt-s', ticketId: minted.id, enforceUnrelatedLocks: true },
+    { homeDir: tktHome },
+  );
+  assert.equal(deniedConsume, null, 'Must not consume ticket when unrelated unresolved lock exists');
+  assert.ok(
+    peekApprovalTicket({ actionHash: 'hash-approved', sessionId: 'tkt-s' }, { homeDir: tktHome }),
+    'Unconsumed ticket must remain intact for later use once unrelated lock clears',
+  );
+
+  // 4. Nested writable `open(Path(".counsel/guard.json"), "w").close()` IS caught; attached `sed -n -e'/integrity/p'` is NOT flagged!
+  assert.equal(
+    hasCounselStateTamper(`python3 -c 'from pathlib import Path; open(Path(".counsel/guard.json"), "w").close()'`),
+    true,
+  );
+  assert.equal(hasCounselStateTamper(`sed -n -e'/integrity/p' .counsel/guard.json`), false);
+  assert.equal(hasCounselStateTamper(`sed -ne'/integrity/p' .counsel/guard.json`), false);
+  assert.equal(hasCounselStateTamper(`sed -Ei 's/a/b/' .counsel/guard.json`), true);
+
+  // 5. >10 unresolved locks are NEVER evicted by writeSessionLedger!
+  const { mutateSessionLedger, readSessionLedger } = await import('../src/guard-config.mjs');
+  const manyHome = makeTempHome('r12-many-locks');
+  mutateSessionLedger(
+    'many-s',
+    (cur) => {
+      for (let i = 1; i <= 12; i += 1) {
+        cur.openLocks.push({ blockId: `blk-${String(i).padStart(6, '0')}`, category: 'test', summary: 'x', acknowledgedVisibly: false, resolvedBy: null });
+        cur.blockedActions.push({ blockId: `blk-${String(i).padStart(6, '0')}`, category: 'test', summary: 'x', resolvedBy: null });
+      }
+      return cur;
+    },
+    { homeDir: manyHome },
+  );
+  const manyLedger = readSessionLedger('many-s', { homeDir: manyHome });
+  assert.equal(manyLedger.openLocks.length, 12, 'All 12 unresolved locks must be retained without eviction');
+  assert.equal(manyLedger.blockedActions.length, 12);
+
+  // 6. Short continuation ("continue") retains running Codex command so write_stdin still reconciles!
+  const contHome = makeTempHome('r12-cont');
+  evaluateUserPromptSubmit({ session_id: 'cont-s', cwd: contHome, prompt: 'Run full verification suite' }, { homeDir: contHome });
+  evaluatePostToolUse(
+    { session_id: 'cont-s', cwd: contHome, tool_name: 'exec_command', tool_input: { cmd: 'pytest' }, tool_response: 'Process running with session ID 8899\n' },
+    { client: 'codex', homeDir: contHome },
+  );
+  evaluateUserPromptSubmit({ session_id: 'cont-s', cwd: contHome, prompt: 'continue' }, { homeDir: contHome });
+  let contLedger = readSessionLedger('cont-s', { homeDir: contHome });
+  assert.equal(contLedger.toolEvents.length, 1);
+  assert.equal(contLedger.toolEvents[0].status, 'running');
+  assert.equal(contLedger.toolEvents[0].execSessionId, '8899');
+  evaluatePostToolUse(
+    { session_id: 'cont-s', cwd: contHome, tool_name: 'write_stdin', tool_input: { session_id: 8899, chars: '' }, tool_response: 'Process exited with code 1\n1 failed' },
+    { client: 'codex', homeDir: contHome },
+  );
+  contLedger = readSessionLedger('cont-s', { homeDir: contHome });
+  assert.equal(contLedger.toolEvents[0].status, 'failed');
+  assert.equal(contLedger.toolEvents[0].exitCode, 1);
+
+  // 7. >512KB transcript whose 512KB tail starts mid-UTF-8-character computes exact raw byte offsets!
+  const { readTranscriptLatestUserTurn } = await import('../src/guard-approvals.mjs');
+  const bigTxHome = makeTempHome('r12-bigtx');
+  const bigTx = join(bigTxHome, 'big.jsonl');
+  // Put 4-byte emoji repeatedly so sz - 512000 lands inside a multibyte character
+  const padLine = JSON.stringify({ message: { role: 'assistant', content: [{ type: 'text', text: '🚀'.repeat(140000) }] } }) + '\n';
+  const userLine = JSON.stringify({ message: { role: 'user', content: 'Verify exact byte offset calculation' } }) + '\n';
+  const asstLine = JSON.stringify({ message: { role: 'assistant', content: [{ type: 'text', text: 'Verified.' }] } }) + '\n';
+  writeFileSync(bigTx, padLine + userLine + asstLine, 'utf8');
+  const expectedUserEnd = Buffer.byteLength(padLine + userLine, 'utf8');
+  const expectedAsstEnd = Buffer.byteLength(padLine + userLine + asstLine, 'utf8');
+  const txRes = readTranscriptLatestUserTurn(bigTx);
+  assert.equal(txRes.latestOffsetBytes, expectedUserEnd, 'User turn offset must match exact raw UTF-8 byte offset');
+  assert.equal(txRes.latestAssistantOffsetBytes, expectedAsstEnd, 'Assistant offset must match exact raw UTF-8 byte offset');
+});
