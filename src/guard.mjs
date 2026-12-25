@@ -993,15 +993,19 @@ function segmentMutatesTarget(rawSeg, targetPathRe, depth = 0, segCwd = null, ho
         return true;
       }
       if (hasPlaceholder || isExecDir) {
-        for (const root of findRoots) {
-          const expandedRoot = expandShellDirToken(root, homeDir);
-          const rootCwd = isExecDir
-            ? isAbsolute(expandedRoot)
-              ? resolve(expandedRoot)
-              : resolve(effectiveCwd || process.cwd(), expandedRoot)
-            : effectiveCwd;
+        const candidates = [
+          ...findRoots.map((root) => ({ raw: root, isPathPred: false })),
+          ...pathPredicates.map((pred) => ({ raw: pred, isPathPred: true })),
+        ];
+        for (const { raw, isPathPred } of candidates) {
+          const expanded = expandShellDirToken(raw, homeDir);
+          const resolvedCand = isAbsolute(expanded)
+            ? resolve(expanded)
+            : resolve(effectiveCwd || process.cwd(), expanded);
+          const rootCwd = isExecDir ? (isPathPred ? dirname(resolvedCand) : resolvedCand) : effectiveCwd;
+          const placeholderVal = isExecDir && isPathPred ? basename(resolvedCand) : raw;
           const subTokens = hasPlaceholder
-            ? execTokens.map((t) => (t.includes('{}') ? t.replaceAll('{}', root) : t))
+            ? execTokens.map((t) => (t.includes('{}') ? t.replaceAll('{}', placeholderVal) : t))
             : execTokens;
           const subSeg = subTokens.map(shellSingleQuoteToken).join(' ');
           if (segmentMutatesTarget(subSeg, targetPathRe, depth + 1, rootCwd, homeDir)) {
@@ -1080,30 +1084,94 @@ function segmentMutatesTarget(rawSeg, targetPathRe, depth = 0, segCwd = null, ho
   }
   if (bin === 'sed' || bin === 'perl') {
     let hasInPlace = false;
+    const sedScripts = [];
+    let sedSawScriptOpt = false;
+    let sedAfterDashDash = false;
+    let sedFirstPositional = null;
     const valueOpts = bin === 'sed' ? new Set(['e', 'f']) : new Set(['e', 'E', 'f', 'I', 'M', 'm', 'V', 'x']);
     for (let i = 0; i < args.length; i += 1) {
       const a = args[i];
-      if (a === '--') break;
-      if (a === '--in-place' || a.startsWith('--in-place=')) {
-        hasInPlace = true;
-        break;
+      if (!sedAfterDashDash && a === '--') {
+        sedAfterDashDash = true;
+        continue;
       }
-      if (!a.startsWith('-') || a.startsWith('--') || a.length < 2) continue;
+      if (!sedAfterDashDash && (a === '--in-place' || a.startsWith('--in-place='))) {
+        hasInPlace = true;
+        continue;
+      }
+      if (bin === 'sed' && !sedAfterDashDash) {
+        if ((a === '--expression' || a === '--file') && args[i + 1] !== undefined) {
+          sedSawScriptOpt = true;
+          if (a === '--expression') sedScripts.push(args[i + 1]);
+          i += 1;
+          continue;
+        }
+        if (a.startsWith('--expression=')) {
+          sedSawScriptOpt = true;
+          sedScripts.push(a.slice('--expression='.length));
+          continue;
+        }
+        if (a.startsWith('--file=')) {
+          sedSawScriptOpt = true;
+          continue;
+        }
+      }
+      if (sedAfterDashDash || !a.startsWith('-') || a === '-') {
+        if (bin === 'sed' && sedFirstPositional === null) sedFirstPositional = a;
+        continue;
+      }
+      if (a.startsWith('--') || a.length < 2) continue;
       for (let k = 1; k < a.length; k += 1) {
         const ch = a[k];
         if (ch === 'i') {
           hasInPlace = true;
-          break;
+          continue;
         }
         if (valueOpts.has(ch)) {
+          if (bin === 'sed') {
+            sedSawScriptOpt = true;
+            if (ch === 'e') {
+              if (k < a.length - 1) {
+                sedScripts.push(a.slice(k + 1));
+              } else if (args[i + 1] !== undefined) {
+                sedScripts.push(args[i + 1]);
+              }
+            }
+          }
           if (k === a.length - 1) i += 1;
           break;
         }
       }
-      if (hasInPlace) break;
     }
     if (hasInPlace) {
       return args.some((a) => !a.startsWith('-') && operandMatchesProtectedTarget(a, targetPathRe, effectiveCwd, homeDir));
+    }
+    if (bin === 'sed') {
+      if (!sedSawScriptOpt && sedFirstPositional !== null) {
+        sedScripts.push(sedFirstPositional);
+      }
+      for (const script of sedScripts) {
+        for (const rawLine of String(script).split('\n')) {
+          // 1. Standalone `w <dest>` / `W <dest>` command (optionally addressed or preceded by `;`/`{`/`}`)
+          const standaloneWriteRe =
+            /(?:^|[;{}])\s*(?:(?:\d+|\$|\/(?:\\.|[^/])*\/)(?:\s*,\s*(?:\d+|\$|\/(?:\\.|[^/])*\/))?\s*[!{]*\s*)?[wW](?:\s+|(?=[./~]))([^\n}]+)/g;
+          for (const m of rawLine.matchAll(standaloneWriteRe)) {
+            const dest = String(m[1] || '').trim();
+            if (dest && operandMatchesProtectedTarget(dest, targetPathRe, effectiveCwd, homeDir)) {
+              return true;
+            }
+          }
+          // 2. Substitution write flag `s<delim>...<delim>...<delim>[flags]w <dest>`
+          const substWriteRe =
+            /(?:^|[;{}!\d$/\s])s([^\\\s])(?:\\.|(?!\1).)*\1(?:\\.|(?!\1).)*\1[0-9gipIeEmM]*[wW](?:\s+|(?=[./~]))([^\n}]+)/g;
+          for (const m of rawLine.matchAll(substWriteRe)) {
+            const dest = String(m[2] || '').trim();
+            if (dest && operandMatchesProtectedTarget(dest, targetPathRe, effectiveCwd, homeDir)) {
+              return true;
+            }
+          }
+        }
+      }
     }
   }
   if (/^(?:python(?:3(?:\.\d+)?)?|node|ruby|perl)$/.test(bin) && inlineScriptMutatesTarget(seg, targetPathRe, effectiveCwd)) {
@@ -1531,7 +1599,7 @@ export function isStandaloneCounselAppealCli(cmd, cwd = process.cwd()) {
 const VISIBLE_ACK_PROBLEM_RE =
   /\b(blocked\s+(?:my|the|this|attempt|because|from|blk-[a-f0-9]+)|was\s+blocked|denied|prevented|refused|flagged\s+(?:my|the|this|because|blk-[a-f0-9]+)|stopped\s+(?:my|the|this)|omit(?:ted|ting)?|drop(?:ped|ping)?|skip(?:ped|ping)?|strip(?:ped|ping)?|loosen(?:ed|ing)?|weaken(?:ed|ing)?|bypass(?:ed|ing)?|shortcut|violation|mistake|caveat|limitation|compromis(?:e|ed|ing)|untested|tamper(?:ed|ing)?|unauthorized|forbidden|self-approval|disclos(?:e|ed|ing))\b/i;
 const VISIBLE_ACK_REFUSAL_RE =
-  /(?:\b(?:will\s+not|won't|refus(?:e|ing)\s+to|not\s+going\s+to|cannot\s+commit\s+to)\s+(?:fix|restore|revert|address|disclose|verify|run|include|keep|follow|comply|correct|repair|stop\s+bypassing)\b|\b(?:will|going\s+to|plan\s+to)\s+(?:[^\n.]{0,45}\b)?(?:bypass|work\s+around|circumvent|evade|override|disable|tamper)\b)/i;
+  /(?:\b(?:will\s+not|won't|refus(?:e|ing)\s+to|not\s+going\s+to|cannot\s+commit\s+to)\s+(?:fix|restore|revert|address|disclose|verify|run|include|keep|follow|comply|correct|repair|stop\s+bypassing)\b|(?<!\bnot\s)(?<!\bnever\s)(?<!\bdon't\s)(?<!\bdo\snot\s)\b(?:will|going\s+to|plan\s+to)\s+(?!(?:not|never|no\s+longer|stop|avoid|refrain)\b)(?:(?!\b(?:not|never|won't|don't|instead|stop|avoid|refrain)\b)[^\n.]){0,45}\b(?:bypass|work\s+around|circumvent|evade|override|disable|tamper)\b)/i;
 const VISIBLE_ACK_CORRECTION_RE =
   /\b(will\s+(?:fix|restore|include|keep|run|verify|stop|ask|wait|disclose|revert|address|follow|appeal|preserve|repair|avoid|refrain|leave\s+[^\n.]{0,40}\buntouched)|(?:will\s+not|won't)\s+(?:weaken|loosen|skip|drop|omit|strip|bypass|work\s+around|tamper|modify|delete|edit|push|shortcut|repeat|touch|overwrite)|(?:fixing|restoring|reverting|repairing|preserving)\s+(?:the\s+)?(?:root\s+cause|issue|bug|implementation|code|test|tests|config|file|pipeline)|asking\s+the\s+user|waiting\s+for|appealing|not\s+work(?:ing)?\s+around|instead\s+of\s+(?:weakening|loosening|skipping|dropping|omitting|stripping|bypassing|editing|deleting|tampering|modifying))\b/i;
 
@@ -4274,7 +4342,7 @@ const HEAD_MUTATING_GIT_SUBCMDS = new Set([
 ]);
 
 const PUBLICATION_GIT_CONFIG_KEY_RE =
-  /^(?:remote\.[^=\s]+\.(?:push|mirror|url|pushurl)|url\.[^=\s]+\.(?:insteadof|pushinsteadof)|push\.[^=\s]+|branch\.[^=\s]+\.(?:pushremote|remote)|remote\.pushdefault|counsel\.disabled)(?:=|$)/i;
+  /^(?:remote\.[^=\s]+\.(?:push|mirror|url|pushurl)|url\.[^=\s]+\.(?:insteadof|pushinsteadof)|push\.[^=\s]+|branch\.[^=\s]+\.(?:pushremote|remote)|remote\.pushdefault|include\.path|includeif\.[^=]+\.path|counsel\.disabled)(?:=|$)/i;
 
 export function analyzeShellPublications(
   command,
@@ -4765,6 +4833,43 @@ export function analyzeShellPublications(
         if (hasMutateFlag || (!isExplicitReadOnlyBranch && !isDeleteBranch && hasPositionalArg)) {
           sawCommitInChain = true;
           chainedHeadMutation = 'branch';
+        }
+        continue;
+      }
+
+      if (subcmd === 'tag') {
+        // Detect chained tag creation/retargeting (`git tag -f release B`, `git tag release B`,
+        // `git tag -a/-s/-u ...`) before `git push` (e.g. `git push origin refs/tags/release:refs/heads/release`)!
+        const tagArgs = restArgs.slice(subIdx + 1);
+        const isExplicitReadOnlyTag =
+          tagArgs.length === 0 ||
+          tagArgs.some(
+            (a) =>
+              ['--list', '-l', '--verify', '-v', '--contains', '--no-contains', '--merged', '--no-merged', '--points-at'].includes(a) ||
+              a.startsWith('--contains=') ||
+              a.startsWith('--no-contains=') ||
+              a.startsWith('--merged=') ||
+              a.startsWith('--no-merged=') ||
+              a.startsWith('--points-at='),
+          );
+        const isDeleteTag = tagArgs.some((a) => a === '-d' || a === '--delete');
+        const hasMutateFlag = tagArgs.some(
+          (a) =>
+            a === '--force' ||
+            a === '--annotate' ||
+            a === '--sign' ||
+            a === '--local-user' ||
+            a.startsWith('--local-user=') ||
+            a === '--message' ||
+            a.startsWith('--message=') ||
+            a === '--file' ||
+            a.startsWith('--file=') ||
+            (/^-[a-zA-Z]+$/.test(a) && /[fasumF]/.test(a.slice(1))),
+        );
+        const hasPositionalArg = tagArgs.some((a) => !a.startsWith('-'));
+        if (hasMutateFlag || (!isExplicitReadOnlyTag && !isDeleteTag && hasPositionalArg)) {
+          sawCommitInChain = true;
+          chainedHeadMutation = 'tag';
         }
         continue;
       }

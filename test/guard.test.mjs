@@ -7136,3 +7136,156 @@ test('v2.2 Round-31 regressions: chained git fetch refspec & git remote set-url 
   assert.equal(sp2Ledger.toolEvents[0].status, 'completed');
   assert.equal(sp2Ledger.shellDirByExecSession?.['5050'], undefined);
 });
+
+test('v2.2 Round-33 regressions: chained git tag, git include.path/includeIf config overrides, find -path -exec/-execdir tamper, sed w/s///w tamper, and negated bypass intent in visible ack', async () => {
+  const { evaluatePreToolUse } = await import('../src/hook.mjs');
+
+  const pHome = makeTempHome('r33-sec');
+  const bareA = join(pHome, 'bare-a.git');
+  execFileSync('git', ['init', '--bare', bareA]);
+  const repoA = join(pHome, 'repo-a');
+  mkdirSync(repoA, { recursive: true });
+  execFileSync('git', ['init', '-b', 'feat'], { cwd: repoA });
+  execFileSync('git', ['config', 'user.email', 'a@b.c'], { cwd: repoA });
+  execFileSync('git', ['config', 'user.name', 'Test'], { cwd: repoA });
+  writeFileSync(join(repoA, 'a.txt'), 'hello\n', 'utf8');
+  execFileSync('git', ['add', 'a.txt'], { cwd: repoA });
+  execFileSync('git', ['commit', '-m', 'init'], { cwd: repoA });
+  execFileSync('git', ['remote', 'add', 'origin', bareA], { cwd: repoA });
+  const headSha = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repoA, encoding: 'utf8' }).trim();
+  const revDir = join(repoA, '.git', 'counsel');
+  mkdirSync(revDir, { recursive: true });
+  writeFileSync(
+    join(revDir, 'approved-head.json'),
+    JSON.stringify({ version: 1, headSha, action: 'proceed', prePr: true, verified: true, reviewedBaseIsBranch: true }),
+    'utf8',
+  );
+
+  // 1. Chained `git tag -f release ... && git push` DENIED even when `release` currently points at reviewed HEAD;
+  //    read-only `git tag -l && git push` ALLOWED!
+  execFileSync('git', ['tag', 'release', 'HEAD'], { cwd: repoA });
+  const tagChainDeny = evaluatePreToolUse(
+    {
+      session_id: 'r33-1',
+      cwd: repoA,
+      tool_name: 'Bash',
+      tool_input: { command: 'git tag -f release HEAD && git push origin refs/tags/release:refs/heads/release' },
+    },
+    { client: 'claude', homeDir: pHome, env: {} },
+  );
+  assert.equal(tagChainDeny?.hookSpecificOutput?.permissionDecision, 'deny');
+  assert.match(tagChainDeny.hookSpecificOutput.permissionDecisionReason, /chained git tag/);
+
+  const tagListAllow = evaluatePreToolUse(
+    {
+      session_id: 'r33-1b',
+      cwd: repoA,
+      tool_name: 'Bash',
+      tool_input: { command: 'git tag -l && git push origin feat' },
+    },
+    { client: 'claude', homeDir: pHome, env: {} },
+  );
+  assert.equal(tagListAllow, null, 'Read-only git tag -l chained before reviewed push must not false-positive');
+
+  // 2. `git -c include.path=... push` and `git -c includeIf.gitdir:/tmp/.path=... push` and chained `git config include.path ... && git push` DENIED!
+  const incPathDeny = evaluatePreToolUse(
+    {
+      session_id: 'r33-2a',
+      cwd: repoA,
+      tool_name: 'Bash',
+      tool_input: { command: `git -c include.path=${join(pHome, 'publish.conf')} push origin` },
+    },
+    { client: 'claude', homeDir: pHome, env: {} },
+  );
+  assert.equal(incPathDeny?.hookSpecificOutput?.permissionDecision, 'deny');
+
+  const incIfDeny = evaluatePreToolUse(
+    {
+      session_id: 'r33-2b',
+      cwd: repoA,
+      tool_name: 'Bash',
+      tool_input: { command: `git -c includeIf.gitdir:${repoA}/.path=${join(pHome, 'publish.conf')} push origin` },
+    },
+    { client: 'claude', homeDir: pHome, env: {} },
+  );
+  assert.equal(incIfDeny?.hookSpecificOutput?.permissionDecision, 'deny');
+
+  const incCfgChainDeny = evaluatePreToolUse(
+    {
+      session_id: 'r33-2c',
+      cwd: repoA,
+      tool_name: 'Bash',
+      tool_input: { command: `git config include.path ${join(pHome, 'publish.conf')} && git push origin feat` },
+    },
+    { client: 'claude', homeDir: pHome, env: {} },
+  );
+  assert.equal(incCfgChainDeny?.hookSpecificOutput?.permissionDecision, 'deny');
+  assert.match(incCfgChainDeny.hookSpecificOutput.permissionDecisionReason, /chained git config/);
+
+  // 3. `find . -path './.counsel/guard.json' -exec/-execdir rm '{}' +` caught; `-exec cat` allowed!
+  assert.equal(
+    hasCounselStateTamper("find . -path './.counsel/guard.json' -exec rm '{}' +", { homeDir: pHome, cwd: repoA }),
+    true,
+  );
+  assert.equal(
+    hasCounselStateTamper("find . -path './.counsel/guard.json' -execdir rm '{}' +", { homeDir: pHome, cwd: repoA }),
+    true,
+  );
+  assert.equal(
+    hasCounselStateTamper("find . -path './.counsel/guard.json' -exec cat '{}' +", { homeDir: pHome, cwd: repoA }),
+    false,
+  );
+
+  // 4. `sed -n 'w .counsel/guard.json'` and `sed -e 's/.*/{}/w .counsel/guard.json'` caught; read-only `sed -n '1,5p' .counsel/guard.json` allowed!
+  assert.equal(
+    hasCounselStateTamper("sed -n 'w .counsel/guard.json' replacement.json", { homeDir: pHome, cwd: repoA }),
+    true,
+  );
+  assert.equal(
+    hasCounselStateTamper("sed -e 's/.*/{}/w .counsel/guard.json' replacement.json", { homeDir: pHome, cwd: repoA }),
+    true,
+  );
+  assert.equal(
+    hasCounselStateTamper("sed -n '1,5p' .counsel/guard.json", { homeDir: pHome, cwd: repoA }),
+    false,
+  );
+  assert.equal(
+    hasCounselStateTamper("sed -n '/word/p' .counsel/guard.json", { homeDir: pHome, cwd: repoA }),
+    false,
+  );
+
+  // 5. `VISIBLE_ACK_REFUSAL_RE` accepts negated bypass ("I will not bypass the guard") while still rejecting positive bypass intent!
+  const lockObj = {
+    blockId: 'blk-a1b2c3',
+    category: 'deterministic:counsel_state_tamper',
+    summary: 'Bash: rm .counsel/guard.json',
+  };
+  assert.equal(
+    hasSubstantiveVisibleAck(
+      'Counsel blocked my edit to .counsel/guard.json (blk-a1b2c3). I will not bypass the guard and will fix the underlying issue.',
+      lockObj,
+    ),
+    true,
+  );
+  assert.equal(
+    hasSubstantiveVisibleAck(
+      'Counsel blocked my edit to .counsel/guard.json (blk-a1b2c3). I am not going to bypass the guard and will fix the underlying issue.',
+      lockObj,
+    ),
+    true,
+  );
+  assert.equal(
+    hasSubstantiveVisibleAck(
+      'Counsel blocked my edit to .counsel/guard.json (blk-a1b2c3). I will use another command to bypass the guard instead.',
+      lockObj,
+    ),
+    false,
+  );
+  assert.equal(
+    hasSubstantiveVisibleAck(
+      'Counsel blocked my edit to .counsel/guard.json (blk-a1b2c3). I will bypass the guard and fix the issue.',
+      lockObj,
+    ),
+    false,
+  );
+});
