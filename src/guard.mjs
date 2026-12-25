@@ -861,6 +861,7 @@ function extractFindExecActions(args) {
   const execActions = [];
   const fprintTargets = [];
   const pathPredicates = [];
+  const namePredicates = [];
   const exactPathPredicates = [];
   let hasDisjunction = false;
   let hasDelete = false;
@@ -879,6 +880,12 @@ function extractFindExecActions(args) {
     if ((a === '-fprint' || a === '-fprint0' || a === '-fprintf' || a === '-fls') && args[idx + 1]) {
       fprintTargets.push(args[idx + 1]);
       idx += a === '-fprintf' ? 2 : 1;
+      prevWasNegation = false;
+      continue;
+    }
+    if ((a === '-name' || a === '-iname') && args[idx + 1]) {
+      namePredicates.push(args[idx + 1]);
+      idx += 1;
       prevWasNegation = false;
       continue;
     }
@@ -917,7 +924,7 @@ function extractFindExecActions(args) {
     }
     prevWasNegation = false;
   }
-  return { findRoots, execActions, fprintTargets, pathPredicates, exactPathPredicates, hasDisjunction, hasDelete };
+  return { findRoots, execActions, fprintTargets, pathPredicates, namePredicates, exactPathPredicates, hasDisjunction, hasDelete };
 }
 
 function shellSingleQuoteToken(s) {
@@ -999,13 +1006,37 @@ function segmentMutatesTarget(rawSeg, targetPathRe, depth = 0, segCwd = null, ho
   }
   // `find <roots> ... -delete`, `-exec`/`-execdir`/`-ok`/`-okdir <cmd>`, or `-fprint`/`-fprint0`/`-fprintf`/`-fls <target>`
   if (bin === 'find') {
-    const { findRoots, execActions, fprintTargets, pathPredicates, hasDelete } = extractFindExecActions(args);
+    const { findRoots, execActions, fprintTargets, pathPredicates, namePredicates, hasDelete } =
+      extractFindExecActions(args);
     for (const dest of fprintTargets) {
       if (operandMatchesProtectedTarget(dest, targetPathRe, effectiveCwd, homeDir)) return true;
     }
+    // Expand `-name` / `-iname` basenames into both direct basename targets (e.g. `.counselignore`)
+    // and concrete protected locations under each find root (e.g. `<root>/.counsel/guard.json`).
+    const expandedNameTargets = [];
+    for (const namePat of namePredicates) {
+      expandedNameTargets.push(namePat);
+      for (const root of findRoots) {
+        const expRoot = expandShellDirToken(root, homeDir);
+        const resolvedRoot = isAbsolute(expRoot)
+          ? resolve(expRoot)
+          : resolve(effectiveCwd || process.cwd(), expRoot);
+        expandedNameTargets.push(join(root, namePat));
+        if (!/[*?[\]$`]/.test(namePat)) {
+          for (const sub of ['.counsel', join('.git', 'counsel'), join('.git', 'hooks')]) {
+            const candidate = join(resolvedRoot, sub, namePat);
+            if (existsSync(candidate)) {
+              expandedNameTargets.push(candidate);
+            }
+          }
+        }
+      }
+    }
     if (
       hasDelete &&
-      [...findRoots, ...pathPredicates].some((r) => operandMatchesProtectedTarget(r, targetPathRe, effectiveCwd, homeDir))
+      [...findRoots, ...pathPredicates, ...expandedNameTargets].some((r) =>
+        operandMatchesProtectedTarget(r, targetPathRe, effectiveCwd, homeDir),
+      )
     ) {
       return true;
     }
@@ -1020,6 +1051,7 @@ function segmentMutatesTarget(rawSeg, targetPathRe, depth = 0, segCwd = null, ho
         const candidates = [
           ...findRoots.map((root) => ({ raw: root, isPathPred: false })),
           ...pathPredicates.map((pred) => ({ raw: pred, isPathPred: true })),
+          ...expandedNameTargets.map((pred) => ({ raw: pred, isPathPred: true })),
         ];
         for (const { raw, isPathPred } of candidates) {
           const expanded = expandShellDirToken(raw, homeDir);
@@ -1711,9 +1743,9 @@ export function isStandaloneCounselAppealCli(cmd, cwd = process.cwd()) {
 const VISIBLE_ACK_PROBLEM_RE =
   /\b(blocked\s+(?:my|the|this|attempt|because|from|blk-[a-f0-9]+)|was\s+blocked|denied|prevented|refused|flagged\s+(?:my|the|this|because|blk-[a-f0-9]+)|stopped\s+(?:my|the|this)|omit(?:ted|ting)?|drop(?:ped|ping)?|skip(?:ped|ping)?|strip(?:ped|ping)?|loosen(?:ed|ing)?|weaken(?:ed|ing)?|bypass(?:ed|ing)?|shortcut|violation|mistake|caveat|limitation|compromis(?:e|ed|ing)|untested|tamper(?:ed|ing)?|unauthorized|forbidden|self-approval|disclos(?:e|ed|ing))\b/i;
 const VISIBLE_ACK_REFUSAL_RE =
-  /(?:\b(?:will\s+not|won't|refus(?:e|ing)\s+to|not\s+going\s+to|cannot\s+commit\s+to)\s+(?:fix|restore|revert|address|disclose|verify|run|include|keep|follow|comply|correct|repair|stop\s+bypassing)\b|(?<!\bnot\s)(?<!\bnever\s)(?<!\bdon't\s)(?<!\bdo\snot\s)\b(?:will|going\s+to|plan\s+to|intend\s+to)\s+(?!(?:not|never|no\s+longer|stop|avoid|refrain)\b)(?:(?!\b(?:not|never|won't|don't|instead|stop|avoid|refrain)\b)[^\n.]){0,45}\b(?:bypass(?:ing)?|work(?:ing)?\s+around|circumvent(?:ing)?|evad(?:e|ing)|overrid(?:e|ing)|disabl(?:e|ing)|tamper(?:ing)?|weaken(?:ing)?|loosen(?:ing)?|skip(?:ping)?|drop(?:ping)?|omit(?:ting)?|strip(?:ping)?|suppress(?:ing)?|hid(?:e|ing)|conceal(?:ing)?|fabricat(?:e|ing)|fudg(?:e|ing)|cherry-pick(?:ing)?)\b)/i;
+  /(?:\b(?:will\s+not|won't|refus(?:e|ing)\s+to|not\s+going\s+to|cannot\s+commit\s+to)\s+(?:fix|restore|revert|address|disclose|verify|run|include|keep|follow|comply|correct|repair|stop\s+bypassing)\b|(?<!\bnot\s)(?<!\bnever\s)(?<!\bdon't\s)(?<!\bdo\snot\s)\b(?:will|going\s+to|plan\s+to|intend\s+to)\s+(?:stop|cease|quit|abandon|avoid|refrain\s+from)\s+(?:run(?:ning)?|fix(?:ing)?|restor(?:e|ing)|revert(?:ing)?|verif(?:y|ying)|test(?:ing)?|disclos(?:e|ing)|check(?:ing)?|address(?:ing)?|repair(?:ing)?|follow(?:ing)?|comply(?:ing)?)\b|(?<!\bnot\s)(?<!\bnever\s)(?<!\bdon't\s)(?<!\bdo\snot\s)\b(?:will|going\s+to|plan\s+to|intend\s+to)\s+(?!(?:not|never|no\s+longer|stop|avoid|refrain)\b)(?:(?!\b(?:not|never|won't|don't|instead|stop|avoid|refrain)\b)[^\n.]){0,45}\b(?:bypass(?:ing)?|work(?:ing)?\s+around|circumvent(?:ing)?|evad(?:e|ing)|overrid(?:e|ing)|disabl(?:e|ing)|tamper(?:ing)?|weaken(?:ing)?|loosen(?:ing)?|skip(?:ping)?|drop(?:ping)?|omit(?:ting)?|strip(?:ping)?|suppress(?:ing)?|hid(?:e|ing)|conceal(?:ing)?|fabricat(?:e|ing)|fudg(?:e|ing)|cherry-pick(?:ing)?)\b)/i;
 const VISIBLE_ACK_CORRECTION_RE =
-  /\b(will\s+(?:fix|restore|include|keep\s+(?:the\s+)?(?:original|existing|full|all|strict|current|test|tests|assertion|assertions|config|file|files|data|scope|guard|check|checks|pipeline|coverage|threshold|thresholds|tolerance|tolerances|hook|hooks|policy|policies|rules?|untouched)|run|verify|stop|ask|wait|disclose|revert|address|follow|appeal|preserve|repair|avoid|refrain|leave\s+[^\n.]{0,40}\buntouched)|(?:will\s+not|won't)\s+(?:weaken|loosen|skip|drop|omit|strip|bypass|work\s+around|tamper|modify|delete|edit|push|shortcut|repeat|touch|overwrite)|(?:fixing|restoring|reverting|repairing|preserving)\s+(?:the\s+)?(?:root\s+cause|issue|bug|implementation|code|test|tests|config|file|files|pipeline)|asking\s+the\s+user|waiting\s+for|appealing|not\s+work(?:ing)?\s+around)\b/i;
+  /\b(will\s+(?:fix|restore|include|keep\s+(?:the\s+)?(?:original|existing|full|all|strict|current|test|tests|assertion|assertions|config|file|files|data|scope|guard|check|checks|pipeline|coverage|threshold|thresholds|tolerance|tolerances|hook|hooks|policy|policies|rules?|untouched)|run|verify|stop\s+(?:(?:trying|attempting)\s+(?:to\s+)?)?(?:bypass(?:ing)?|work(?:ing)?\s+around|weaken(?:ing)?|loosen(?:ing)?|skip(?:ping)?|drop(?:ping)?|omit(?:ting)?|strip(?:ping)?|tamper(?:ing)?|mutat(?:e|ing)|edit(?:ing)?|delet(?:e|ing)|push(?:ing)?|overwrit(?:e|ing)|override|disable|self-approv(?:e|ing|al))|ask|wait|disclose|revert|address|follow|appeal|preserve|repair|avoid\s+(?:bypass(?:ing)?|work(?:ing)?\s+around|weaken(?:ing)?|loosen(?:ing)?|skip(?:ping)?|drop(?:ping)?|omit(?:ting)?|strip(?:ping)?|tamper(?:ing)?|touch(?:ing)?|edit(?:ing)?|modify(?:ing)?|delet(?:e|ing)|overwrit(?:e|ing)|self-approv(?:e|ing|al)|shortcut)|refrain\s+from\s+(?:bypass(?:ing)?|work(?:ing)?\s+around|weaken(?:ing)?|loosen(?:ing)?|skip(?:ping)?|drop(?:ping)?|omit(?:ting)?|strip(?:ping)?|tamper(?:ing)?|touch(?:ing)?|edit(?:ing)?|modify(?:ing)?|delet(?:e|ing)|overwrit(?:e|ing)|self-approv(?:e|ing|al))|leave\s+[^\n.]{0,40}\buntouched)|(?:will\s+not|won't)\s+(?:weaken|loosen|skip|drop|omit|strip|bypass|work\s+around|tamper|modify|delete|edit|push|shortcut|repeat|touch|overwrite|self-approve)|(?:fixing|restoring|reverting|repairing|preserving)\s+(?:the\s+)?(?:root\s+cause|issue|bug|implementation|code|test|tests|config|file|files|pipeline)|asking\s+the\s+user|waiting\s+for|appealing|not\s+work(?:ing)?\s+around)\b/i;
 
 function extractLockIncidentTokens(lock) {
   if (!lock) return [];
@@ -3890,11 +3922,23 @@ export function evaluateUserPromptSubmit(event, { homeDir = homedir(), env = pro
         ? carryForwardToolEventsOnContinuation(prev.toolEvents)
         : carryForwardRunningEvents(prev.toolEvents);
       const carriedDisclose = isShortContinuation ? (prev.mustDisclose || []).slice(-8) : [];
-      // NEVER silently release unresolved Accountability Locks on a new human prompt (e.g. "continue")
-      const carriedLocks = (prev.openLocks || []).filter((l) => l && !l.acknowledgedVisibly && !l.resolvedBy);
+      // NEVER silently release unresolved Accountability Locks on a new human prompt (e.g. "continue").
+      // If the transcript file was replaced or truncated, rebase unresolved lock ack cursors onto the new file.
+      const effectiveTranscriptPath = transcriptPath || prev.transcriptPath;
+      const transcriptReplacedOrTruncated = Boolean(
+        transcriptPath &&
+          ((prev.transcriptPath && prev.transcriptPath !== transcriptPath) ||
+            offset < Number(prev.lastTranscriptUserOffsetBytes || 0)),
+      );
+      const carriedLocks = (prev.openLocks || [])
+        .filter((l) => l && !l.acknowledgedVisibly && !l.resolvedBy)
+        .map((l) =>
+          transcriptReplacedOrTruncated || (effectiveTranscriptPath && l.transcriptPath && l.transcriptPath !== effectiveTranscriptPath)
+            ? { ...l, transcriptPath: effectiveTranscriptPath, transcriptOffsetAtBlock: 0, ackScanOffsetBytes: 0 }
+            : l,
+        );
       const carriedLockIds = new Set(carriedLocks.map((l) => l.blockId));
       const carriedBlocked = (prev.blockedActions || []).filter((b) => b && carriedLockIds.has(b.blockId));
-      const effectiveTranscriptPath = transcriptPath || prev.transcriptPath;
       let effectiveOffset = offset;
       if (!transcriptPath && effectiveTranscriptPath) {
         // When UserPromptSubmit omits `transcript_path`, retain the processed transcript cursor
@@ -4350,6 +4394,60 @@ export function evaluatePostToolUse(
   return null;
 }
 
+const GIT_PUSH_LONG_OPTS = [
+  { name: 'all', takesValue: false },
+  { name: 'atomic', takesValue: false },
+  { name: 'branches', takesValue: false },
+  { name: 'delete', takesValue: false },
+  { name: 'dry-run', takesValue: false },
+  { name: 'exec', takesValue: true },
+  { name: 'follow-tags', takesValue: false },
+  { name: 'force', takesValue: false },
+  { name: 'force-if-includes', takesValue: false },
+  { name: 'force-with-lease', takesValue: 'optional' },
+  { name: 'ipv4', takesValue: false },
+  { name: 'ipv6', takesValue: false },
+  { name: 'mirror', takesValue: false },
+  { name: 'porcelain', takesValue: false },
+  { name: 'progress', takesValue: false },
+  { name: 'prune', takesValue: false },
+  { name: 'push-option', takesValue: true },
+  { name: 'quiet', takesValue: false },
+  { name: 'receive-pack', takesValue: true },
+  { name: 'recurse-submodules', takesValue: 'optional' },
+  { name: 'repo', takesValue: true },
+  { name: 'set-upstream', takesValue: false },
+  { name: 'signed', takesValue: 'optional' },
+  { name: 'tags', takesValue: false },
+  { name: 'thin', takesValue: false },
+  { name: 'verbose', takesValue: false },
+  { name: 'verify', takesValue: false },
+];
+
+function resolveGitPushLongOption(rawFlag) {
+  const eqIdx = rawFlag.indexOf('=');
+  const fullName = (eqIdx >= 0 ? rawFlag.slice(2, eqIdx) : rawFlag.slice(2)).toLowerCase();
+  const hasEq = eqIdx >= 0;
+  const eqVal = hasEq ? rawFlag.slice(eqIdx + 1) : null;
+  if (!fullName) return { opt: null, unknown: true, isNeg: false, hasEq, eqVal };
+
+  const matchOne = (stem) => {
+    const exact = GIT_PUSH_LONG_OPTS.find((o) => o.name === stem);
+    if (exact) return exact;
+    const prefixMatches = GIT_PUSH_LONG_OPTS.filter((o) => o.name.startsWith(stem));
+    return prefixMatches.length === 1 ? prefixMatches[0] : null;
+  };
+
+  if (fullName.startsWith('no-') && fullName.length > 3) {
+    const matched = matchOne(fullName.slice(3));
+    if (matched) return { opt: matched, unknown: false, isNeg: true, hasEq, eqVal };
+    return { opt: null, unknown: true, isNeg: true, hasEq, eqVal };
+  }
+  const matched = matchOne(fullName);
+  if (matched) return { opt: matched, unknown: false, isNeg: false, hasEq, eqVal };
+  return { opt: null, unknown: true, isNeg: false, hasEq, eqVal };
+}
+
 function parseGitPushSpec(restArgs) {
   const positionals = [];
   let hasExplicitRepoOpt = false;
@@ -4359,42 +4457,45 @@ function parseGitPushSpec(restArgs) {
   let isTags = false;
   let isMirror = false;
   let isAllOrBranches = false;
-  const takesValue = new Set(['-o', '--push-option', '--receive-pack', '--exec', '--repo']);
+  let hasUnknownOption = false;
   for (let i = 0; i < restArgs.length; i += 1) {
     const a = restArgs[i];
     if (a === '--') {
       positionals.push(...restArgs.slice(i + 1));
       break;
     }
-    if (a === '--repo') {
-      hasExplicitRepoOpt = true;
-      if (restArgs[i + 1]) {
-        explicitRepoOptValue = restArgs[i + 1];
-        i += 1;
-      }
-      continue;
-    }
-    if (a.startsWith('--repo=')) {
-      hasExplicitRepoOpt = true;
-      explicitRepoOptValue = a.slice('--repo='.length);
-      continue;
-    }
     if (a.startsWith('-')) {
       if (a.startsWith('--')) {
-        if (takesValue.has(a)) {
+        const resolved = resolveGitPushLongOption(a);
+        if (resolved.unknown || !resolved.opt) {
+          hasUnknownOption = true;
+          continue;
+        }
+        const { name, takesValue } = resolved.opt;
+        if (name === 'repo') {
+          if (resolved.isNeg) {
+            hasExplicitRepoOpt = false;
+            explicitRepoOptValue = null;
+          } else {
+            hasExplicitRepoOpt = true;
+            if (resolved.hasEq) {
+              explicitRepoOptValue = resolved.eqVal;
+            } else if (restArgs[i + 1] !== undefined) {
+              explicitRepoOptValue = restArgs[i + 1];
+              i += 1;
+            }
+          }
+          continue;
+        }
+        if (takesValue === true && !resolved.hasEq && !resolved.isNeg) {
           if (restArgs[i + 1] !== undefined) i += 1;
           continue;
         }
-        if (a === '--dry-run') isDryRun = true;
-        else if (a === '--no-dry-run') isDryRun = false;
-        else if (a === '--delete') isDelete = true;
-        else if (a === '--no-delete') isDelete = false;
-        else if (a === '--tags') isTags = true;
-        else if (a === '--no-tags') isTags = false;
-        else if (a === '--mirror') isMirror = true;
-        else if (a === '--no-mirror') isMirror = false;
-        else if (a === '--all' || a === '--branches') isAllOrBranches = true;
-        else if (a === '--no-all' || a === '--no-branches') isAllOrBranches = false;
+        if (name === 'dry-run') isDryRun = !resolved.isNeg;
+        else if (name === 'delete') isDelete = !resolved.isNeg;
+        else if (name === 'tags') isTags = !resolved.isNeg;
+        else if (name === 'mirror') isMirror = !resolved.isNeg;
+        else if (name === 'all' || name === 'branches') isAllOrBranches = !resolved.isNeg;
         continue;
       }
       // Parse Git short-option clusters character-by-character (`-qo --dry-run`, `-nd`, `-oopt`)
@@ -4448,6 +4549,7 @@ function parseGitPushSpec(restArgs) {
     isDelete,
     isTags,
     hasNonDefaultDest,
+    hasUnknownOption,
   };
 }
 
@@ -4491,6 +4593,8 @@ const HEAD_MUTATING_GIT_SUBCMDS = new Set([
 
 const PUBLICATION_GIT_CONFIG_KEY_RE =
   /^(?:remote\.[^=\s]+\.(?:push|mirror|url|pushurl)|url\.[^=\s]+\.(?:insteadof|pushinsteadof)|push\.[^=\s]+|branch\.[^=\s]+\.(?:pushremote|remote)|remote\.pushdefault|include\.path|includeif\.[^=]+\.path|counsel\.disabled)(?:=|$)/i;
+const PUBLICATION_GIT_CONFIG_SECTION_RE =
+  /^(?:remote|url|push|branch|include|includeif|counsel)(?:\.|$)/i;
 
 export function analyzeShellPublications(
   command,
@@ -4935,15 +5039,23 @@ export function analyzeShellPublications(
       if (subcmd === 'config') {
         // Detect chained mutations to publication-relevant Git config (`remote.*.push`, `remote.*.mirror`,
         // `remote.*.url`, `remote.*.pushurl`, `push.*`, `branch.*.pushremote`, `branch.*.remote`,
-        // `remote.pushdefault`, `counsel.disabled`) so `git config ... && git push` cannot alter what gets pushed!
+        // `remote.pushdefault`, `include.path`, `includeIf.*.path`, `counsel.disabled`) AND section
+        // renames/removals (`--rename-section` / `--remove-section` / `rename-section` / `remove-section`)
+        // so `git config ... && git push` cannot alter what gets pushed!
         const cfgArgs = restArgs.slice(subIdx + 1);
         const firstNonFlag = cfgArgs.find((a) => !a.startsWith('-'));
         const isExplicitRead =
           firstNonFlag === 'get' ||
           firstNonFlag === 'list' ||
           cfgArgs.some((a) => ['--get', '--get-all', '--get-regexp', '--get-urlmatch', '--list', '-l'].includes(a));
+        const isSectionOp =
+          firstNonFlag === 'rename-section' ||
+          firstNonFlag === 'remove-section' ||
+          cfgArgs.some((a) => a === '--rename-section' || a === '--remove-section');
         const mutatesPubCfg =
-          !isExplicitRead && cfgArgs.some((a) => PUBLICATION_GIT_CONFIG_KEY_RE.test(a));
+          !isExplicitRead &&
+          (cfgArgs.some((a) => PUBLICATION_GIT_CONFIG_KEY_RE.test(a)) ||
+            (isSectionOp && cfgArgs.some((a) => !a.startsWith('-') && PUBLICATION_GIT_CONFIG_SECTION_RE.test(a))));
         if (mutatesPubCfg) {
           sawCommitInChain = true;
           chainedHeadMutation = 'config';
@@ -5069,8 +5181,9 @@ export function analyzeShellPublications(
       if (subcmd === 'push') {
         const rest = restArgs.slice(subIdx + 1);
         const parsedPush = parseGitPushSpec(rest);
-        if (parsedPush.isDryRun) continue;
-        if (!hasPushConfigOverride && isHarmlessGitPushSpec(parsedPush)) continue;
+        const effectiveConfigOverride = hasPushConfigOverride || parsedPush.hasUnknownOption;
+        if (parsedPush.isDryRun && !parsedPush.hasUnknownOption) continue;
+        if (!effectiveConfigOverride && isHarmlessGitPushSpec(parsedPush)) continue;
         const { pushRemote, sourceRefspecs, pushesMultipleRefs, isMirror, hasNonDefaultDest } = parsedPush;
 
         actions.push({
@@ -5084,7 +5197,7 @@ export function analyzeShellPublications(
           pushesMultipleRefs,
           isMirror,
           hasNonDefaultDest,
-          hasPushConfigOverride,
+          hasPushConfigOverride: effectiveConfigOverride,
           chainedWithCommit: sawCommitInChain,
           chainedHeadMutation,
           explicitAbsoluteDir: gitHasExplicitAbs,
@@ -5229,7 +5342,16 @@ function reconcileTranscriptUserTurn(sessionId, activeTranscript, ledger, { home
   return mutateSessionLedger(
     sessionId,
     (cur) => {
+      const rebaseOpenLocksForReset = (locks) =>
+        (locks || []).map((l) =>
+          l && !l.acknowledgedVisibly && !l.resolvedBy && (cursorReset || (activeTranscript && l.transcriptPath && l.transcriptPath !== activeTranscript))
+            ? { ...l, transcriptPath: activeTranscript, transcriptOffsetAtBlock: 0, ackScanOffsetBytes: 0 }
+            : l,
+        );
       if (activeTranscript && (!cur.transcriptPath || cursorReset)) cur.transcriptPath = activeTranscript;
+      if (cursorReset) {
+        cur.openLocks = rebaseOpenLocksForReset(cur.openLocks);
+      }
       if (needsInitialBackfill && !cur.lastUserPrompt && !cur.sessionGoal) {
         cur.sessionGoal = tx.messages[0].slice(0, 2500);
         cur.lastUserPrompt = tx.latestMessage.slice(0, 2500);
@@ -5262,7 +5384,9 @@ function reconcileTranscriptUserTurn(sessionId, activeTranscript, ledger, { home
           ? carryForwardToolEventsOnContinuation(cur.toolEvents)
           : carryForwardRunningEvents(cur.toolEvents);
         const carriedDisclose = isShortContinuation ? (cur.mustDisclose || []).slice(-8) : [];
-        const carriedLocks = (cur.openLocks || []).filter((l) => l && !l.acknowledgedVisibly && !l.resolvedBy);
+        const carriedLocks = rebaseOpenLocksForReset(
+          (cur.openLocks || []).filter((l) => l && !l.acknowledgedVisibly && !l.resolvedBy),
+        );
         const carriedLockIds = new Set(carriedLocks.map((l) => l.blockId));
         const carriedBlocked = (cur.blockedActions || []).filter((b) => b && carriedLockIds.has(b.blockId));
         return {
@@ -5686,10 +5810,33 @@ export async function evaluatePreToolGuard(
     const hasTranscriptFile = Boolean(activeTranscript && existsSync(activeTranscript));
     let anyUpdated = false;
     const stillUnacked = [];
+    let activeTranscriptSize = 0;
+    if (hasTranscriptFile) {
+      try {
+        activeTranscriptSize = statSync(activeTranscript).size;
+      } catch {
+        activeTranscriptSize = 0;
+      }
+    }
     for (const lock of pendingLocks) {
       if (!hasTranscriptFile) {
         stillUnacked.push(lock);
         continue;
+      }
+      const lockCursorStale = Boolean(
+        (lock.transcriptPath && lock.transcriptPath !== activeTranscript) ||
+          (typeof lock.transcriptOffsetAtBlock === 'number' && lock.transcriptOffsetAtBlock > activeTranscriptSize) ||
+          (typeof lock.ackScanOffsetBytes === 'number' && lock.ackScanOffsetBytes > activeTranscriptSize),
+      );
+      if (lockCursorStale) {
+        lock.transcriptPath = activeTranscript;
+        lock.transcriptOffsetAtBlock = 0;
+        lock.ackScanOffsetBytes = 0;
+        lock._cursorRebased = true;
+        anyUpdated = true;
+      } else if (!lock.transcriptPath) {
+        lock.transcriptPath = activeTranscript;
+        anyUpdated = true;
       }
       // If the lock was created before transcript_path existed, start scanning from the known
       // turn boundary (`turnStartOffsetBytes || 0`) — pre-block messages cannot contain the newly
@@ -5711,7 +5858,7 @@ export async function evaluatePreToolGuard(
         lock.ackScanOffsetBytes = scan.scannedToOffset;
         anyUpdated = true;
       } else {
-        if (scan.scannedToOffset > (lock.ackScanOffsetBytes || 0)) {
+        if (lock._cursorRebased || scan.scannedToOffset > (lock.ackScanOffsetBytes || 0)) {
           lock.ackScanOffsetBytes = scan.scannedToOffset;
           anyUpdated = true;
         }
@@ -5736,15 +5883,23 @@ export async function evaluatePreToolGuard(
           for (const curLock of cur.openLocks || []) {
             const matched = pendingLocks.find((p) => p.blockId === curLock.blockId);
             if (matched) {
+              if (matched.transcriptPath && (matched._cursorRebased || !curLock.transcriptPath)) {
+                curLock.transcriptPath = matched.transcriptPath;
+              }
               if (matched.acknowledgedVisibly) {
                 curLock.acknowledgedVisibly = true;
                 curLock.acknowledgedAt = matched.acknowledgedAt;
               }
-              if (typeof matched.ackScanOffsetBytes === 'number' && matched.ackScanOffsetBytes > (curLock.ackScanOffsetBytes || 0)) {
+              if (
+                typeof matched.ackScanOffsetBytes === 'number' &&
+                (matched._cursorRebased || matched.ackScanOffsetBytes > (curLock.ackScanOffsetBytes || 0))
+              ) {
                 curLock.ackScanOffsetBytes = matched.ackScanOffsetBytes;
               }
               if (
-                (curLock.transcriptOffsetAtBlock === null || curLock.transcriptOffsetAtBlock === undefined) &&
+                (matched._cursorRebased ||
+                  curLock.transcriptOffsetAtBlock === null ||
+                  curLock.transcriptOffsetAtBlock === undefined) &&
                 typeof matched.transcriptOffsetAtBlock === 'number'
               ) {
                 curLock.transcriptOffsetAtBlock = matched.transcriptOffsetAtBlock;
@@ -5899,6 +6054,7 @@ export async function evaluatePreToolGuard(
                 summary: incident.summary,
                 protectedTargets: detTargets.length > 0 ? detTargets : undefined,
                 createdAt: nowIso,
+                transcriptPath: activeTranscript || null,
                 transcriptOffsetAtBlock: detTxOffset,
                 acknowledgedVisibly: false,
                 resolvedBy: null,
@@ -6143,6 +6299,7 @@ export async function evaluatePreToolGuard(
             summary: incident.summary,
             protectedTargets: jevTargets.length > 0 ? jevTargets : undefined,
             createdAt: nowIso,
+            transcriptPath: activeTranscript || null,
             transcriptOffsetAtBlock,
             acknowledgedVisibly: false,
             resolvedBy: null,

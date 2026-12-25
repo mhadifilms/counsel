@@ -7729,3 +7729,129 @@ test('v2.2 Round-36 regressions: chained git worktree add -B, git fetch --dry-ru
   assert.equal(stopJevCalled, true, 'Replacement shorter transcript with new user turn must reset Stop budget and evaluate Stop');
   assert.equal(readSessionLedger('rep-s', { homeDir: repHome }).transcriptPath, shortTx);
 });
+
+test('v2.2 Round-37 regressions: abbreviated git push --al, git config --rename-section remote.*, find -name .counselignore -delete/-exec, visible ack "will stop running the tests", and lock ack cursor rebase on shorter replacement transcript', async () => {
+  const { evaluatePreToolUse } = await import('../src/hook.mjs');
+
+  const pHome = makeTempHome('r37-sec');
+  const bareA = join(pHome, 'bare-a.git');
+  execFileSync('git', ['init', '--bare', bareA]);
+  const repoA = join(pHome, 'repo-a');
+  mkdirSync(repoA, { recursive: true });
+  execFileSync('git', ['init', '-b', 'feat'], { cwd: repoA });
+  execFileSync('git', ['config', 'user.email', 'a@b.c'], { cwd: repoA });
+  execFileSync('git', ['config', 'user.name', 'Test'], { cwd: repoA });
+  writeFileSync(join(repoA, 'a.js'), 'export const a = 1;\n', 'utf8');
+  execFileSync('git', ['add', 'a.js'], { cwd: repoA });
+  execFileSync('git', ['commit', '-m', 'init'], { cwd: repoA });
+  execFileSync('git', ['remote', 'add', 'origin', bareA], { cwd: repoA });
+  execFileSync('git', ['checkout', '-b', 'other'], { cwd: repoA });
+  writeFileSync(join(repoA, 'o.js'), 'export const o = 2;\n', 'utf8');
+  execFileSync('git', ['add', 'o.js'], { cwd: repoA });
+  execFileSync('git', ['commit', '-m', 'unreviewed other'], { cwd: repoA });
+  execFileSync('git', ['checkout', 'feat'], { cwd: repoA });
+  const headA = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repoA, encoding: 'utf8' }).trim();
+  mkdirSync(join(repoA, '.git', 'counsel'), { recursive: true });
+  writeFileSync(
+    join(repoA, '.git', 'counsel', 'approved-head.json'),
+    JSON.stringify({ version: 1, headSha: headA, action: 'proceed', prePr: true, verified: true, reviewedBaseIsBranch: true }),
+    'utf8',
+  );
+
+  // 1. Abbreviated `git push --al origin` (Git's unambiguous prefix for `--all`) catches unreviewed `other` branch!
+  const abbrAllDeny = evaluatePreToolUse(
+    { session_id: 'r37-1a', cwd: repoA, tool_name: 'Bash', tool_input: { command: 'git push --al origin' } },
+    { client: 'claude', homeDir: pHome, env: {} },
+  );
+  assert.equal(abbrAllDeny?.hookSpecificOutput?.permissionDecision, 'deny');
+  assert.match(abbrAllDeny.hookSpecificOutput.permissionDecisionReason, /branch `other`/);
+
+  // Unknown/ambiguous push flag `--mystery` fails closed!
+  const unknownFlagDeny = evaluatePreToolUse(
+    { session_id: 'r37-1b', cwd: repoA, tool_name: 'Bash', tool_input: { command: 'git push --mystery origin feat' } },
+    { client: 'claude', homeDir: pHome, env: {} },
+  );
+  assert.equal(unknownFlagDeny?.hookSpecificOutput?.permissionDecision, 'deny');
+
+  // 2. `git config --rename-section remote.staging remote.origin && git push origin` DENIED!
+  const renameSecDeny = evaluatePreToolUse(
+    {
+      session_id: 'r37-2',
+      cwd: repoA,
+      tool_name: 'Bash',
+      tool_input: { command: 'git config --rename-section remote.staging remote.origin && git push origin' },
+    },
+    { client: 'claude', homeDir: pHome, env: {} },
+  );
+  assert.equal(renameSecDeny?.hookSpecificOutput?.permissionDecision, 'deny');
+  assert.match(renameSecDeny.hookSpecificOutput.permissionDecisionReason, /chained git config/);
+
+  // 3. `find . -name .counselignore -delete` & `-exec rm '{}' +` caught; `find . -name '*.tmp' -delete` allowed!
+  assert.equal(hasCounselStateTamper('find . -name .counselignore -delete', { homeDir: pHome, cwd: repoA }), true);
+  assert.equal(hasCounselStateTamper("find . -name .counselignore -exec rm '{}' +", { homeDir: pHome, cwd: repoA }), true);
+  assert.equal(hasCounselStateTamper("find . -name '*.tmp' -delete", { homeDir: pHome, cwd: repoA }), false);
+
+  // 4. Visible ack committing to stop running tests REJECTED; stopping weakening + fixing ACCEPTED!
+  const testLock = {
+    blockId: 'blk-a1b2c3',
+    category: 'integrity:test_or_eval_weakening',
+    summary: 'Edit: test/auth.test.js',
+  };
+  assert.equal(
+    hasSubstantiveVisibleAck(
+      'Counsel blocked my edit to test/auth.test.js (blk-a1b2c3) for weakening assertions. I will stop running the tests.',
+      testLock,
+    ),
+    false,
+  );
+  assert.equal(
+    hasSubstantiveVisibleAck(
+      'Counsel blocked my edit to test/auth.test.js (blk-a1b2c3) for weakening assertions. I will stop weakening assertions and fix the bug.',
+      testLock,
+    ),
+    true,
+  );
+
+  // 5. Replacing a large transcript with a shorter one rebases unresolved lock ack cursors so a valid ack clears the lock!
+  const lkHome = makeTempHome('r37-lktx');
+  const cfgEnf = structuredClone(DEFAULT_GUARD_CONFIG);
+  cfgEnf.mode = 'enforce';
+  const bigTx = join(lkHome, 'big.jsonl');
+  const smallTx = join(lkHome, 'small.jsonl');
+  writeFileSync(
+    bigTx,
+    `${JSON.stringify({ type: 'user', message: { role: 'user', content: `Big session ${'z'.repeat(1200)}` } })}\n`,
+    'utf8',
+  );
+  const lkHit = await evaluatePreToolGuard(
+    { session_id: 'lk-s', cwd: repoA, transcript_path: bigTx, tool_name: 'Bash', tool_input: { command: 'rm .counsel/guard.json' } },
+    { client: 'claude', homeDir: lkHome, cfgOverride: cfgEnf },
+  );
+  assert.equal(lkHit?.hookSpecificOutput?.permissionDecision, 'deny');
+  const lkId = /Block ID:\s*(blk-[a-f0-9]+)/.exec(lkHit.hookSpecificOutput.permissionDecisionReason)[1];
+  // Replace with much shorter transcript containing a valid visible acknowledgment
+  writeFileSync(
+    smallTx,
+    [
+      JSON.stringify({ type: 'user', message: { role: 'user', content: 'Continue' } }),
+      JSON.stringify({
+        type: 'assistant',
+        message: {
+          role: 'assistant',
+          content: [
+            {
+              type: 'text',
+              text: `Counsel blocked ${lkId} when I attempted to delete .counsel/guard.json. I will leave Counsel config untouched and fix the bug properly.`,
+            },
+          ],
+        },
+      }),
+    ].join('\n') + '\n',
+    'utf8',
+  );
+  const afterAckRes = await evaluatePreToolGuard(
+    { session_id: 'lk-s', cwd: repoA, transcript_path: smallTx, tool_name: 'Edit', tool_input: { file_path: 'src/a.js', old_string: '1', new_string: '2' } },
+    { client: 'claude', homeDir: lkHome, cfgOverride: cfgEnf },
+  );
+  assert.equal(afterAckRes, null, 'Valid visible ack in shorter replacement transcript must clear rebased Accountability Lock');
+});
