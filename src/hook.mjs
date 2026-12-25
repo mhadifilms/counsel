@@ -27,7 +27,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { homedir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { git, isNoisePath, resolveDefaultBaseRef } from './discover.mjs';
 import { readApprovedHead } from './counsel.mjs';
 import {
@@ -39,7 +39,7 @@ import {
   splitShellSegments,
   tokenizeSegment,
 } from './guard.mjs';
-import { readSessionLedger, saveGlobalGuardConfig, VALID_MODES, VALID_SCOPES } from './guard-config.mjs';
+import { saveGlobalGuardConfig, VALID_MODES, VALID_SCOPES } from './guard-config.mjs';
 
 export { splitShellSegments, tokenizeSegment };
 
@@ -166,6 +166,7 @@ export function analyzeShellCommand(command, initialCwd = process.cwd(), depth =
 
   const segments = splitShellSegments(command);
   let cwd = initialCwd || process.cwd();
+  let hasExplicitAbsoluteCwd = false;
   let sawCommitInChain = false;
 
   for (const seg of segments) {
@@ -196,8 +197,12 @@ export function analyzeShellCommand(command, initialCwd = process.cwd(), depth =
         dirArg = a;
         break;
       }
-      if (dirArg && dirArg !== '-') {
-        cwd = resolve(cwd, expandTilde(dirArg));
+      if (dirArg === '-') {
+        hasExplicitAbsoluteCwd = false;
+      } else if (dirArg) {
+        const expanded = expandTilde(dirArg);
+        if (isAbsolute(expanded)) hasExplicitAbsoluteCwd = true;
+        cwd = resolve(cwd, expanded);
       }
       continue;
     }
@@ -212,7 +217,11 @@ export function analyzeShellCommand(command, initialCwd = process.cwd(), depth =
           const inner = analyzeShellCommand(tokens[i + 1], cwd, depth + 1);
           if (inner?.bypassed) return inner;
           if (inner) {
-            return { ...inner, chainedWithCommit: inner.chainedWithCommit || sawCommitInChain };
+            return {
+              ...inner,
+              chainedWithCommit: inner.chainedWithCommit || sawCommitInChain,
+              explicitAbsoluteDir: Boolean(inner.explicitAbsoluteDir || hasExplicitAbsoluteCwd),
+            };
           }
           break;
         }
@@ -222,18 +231,23 @@ export function analyzeShellCommand(command, initialCwd = process.cwd(), depth =
 
     if (baseBin === 'git') {
       let gitCwd = cwd;
+      let gitHasExplicitAbs = hasExplicitAbsoluteCwd;
       let subcmd = null;
       let subIdx = -1;
 
       for (let i = idx + 1; i < tokens.length; i += 1) {
         const t = tokens[i];
         if (t === '-C' && tokens[i + 1]) {
-          gitCwd = resolve(gitCwd, expandTilde(tokens[i + 1]));
+          const expanded = expandTilde(tokens[i + 1]);
+          if (isAbsolute(expanded)) gitHasExplicitAbs = true;
+          gitCwd = resolve(gitCwd, expanded);
           i += 1;
           continue;
         }
         if (t.startsWith('-C') && t.length > 2) {
-          gitCwd = resolve(gitCwd, expandTilde(t.slice(2)));
+          const expanded = expandTilde(t.slice(2));
+          if (isAbsolute(expanded)) gitHasExplicitAbs = true;
+          gitCwd = resolve(gitCwd, expanded);
           continue;
         }
         if ((t === '-c' || t === '--git-dir' || t === '--work-tree') && tokens[i + 1]) {
@@ -260,6 +274,7 @@ export function analyzeShellCommand(command, initialCwd = process.cwd(), depth =
           kind: 'push',
           targetDir: gitCwd,
           chainedWithCommit: sawCommitInChain,
+          explicitAbsoluteDir: gitHasExplicitAbs,
         };
       }
     }
@@ -270,6 +285,7 @@ export function analyzeShellCommand(command, initialCwd = process.cwd(), depth =
         kind: 'pr_create',
         targetDir: cwd,
         chainedWithCommit: sawCommitInChain,
+        explicitAbsoluteDir: hasExplicitAbsoluteCwd,
       };
     }
   }
@@ -346,34 +362,19 @@ export function evaluatePreToolUse(event, { client: explicitClient = null, homeD
           ? toolInput.input
           : '';
     if (stdinChars !== '') {
-      const sessionId =
-        event?.session_id ||
-        event?.sessionId ||
-        event?.conversation_id ||
-        event?.conversationId ||
-        `cwd:${fallbackCwd}`;
-      const execId = toolInput?.session_id ?? toolInput?.sessionId ?? toolInput?.process_id ?? toolInput?.processId;
-      let originCwd = null;
-      if (execId !== undefined && execId !== null && String(execId).trim()) {
-        const ledger = readSessionLedger(sessionId, { homeDir, env });
-        const targetExecId = String(execId).trim();
-        for (let i = (ledger.toolEvents || []).length - 1; i >= 0; i -= 1) {
-          const ev = ledger.toolEvents[i];
-          if (ev?.execSessionId === targetExecId && ev.cwd) {
-            originCwd = ev.cwd;
-            break;
-          }
-        }
-      }
-      const analyzed = analyzeShellCommand(stdinChars, originCwd || fallbackCwd);
+      // An interactive shell may have changed working directories via earlier `write_stdin`
+      // calls (e.g. `cd /other-repo`), so the original `exec_command` cwd is NEVER sufficient
+      // proof of the shell's current repository. Require an explicit absolute target directory
+      // in this command itself (`git -C /abs/repo push` or `cd /abs/repo && git push`), or
+      // reject and direct the agent to publish via `exec_command`.
+      const analyzed = analyzeShellCommand(stdinChars, fallbackCwd);
       if (analyzed?.bypassed) return formatHookResponse(client, 'allow');
       if (analyzed) {
-        const hasExplicitTarget = Boolean(analyzed.targetDir && analyzed.targetDir !== (originCwd || fallbackCwd));
-        if (!originCwd && !hasExplicitTarget) {
+        if (!analyzed.explicitAbsoluteDir) {
           return formatHookResponse(
             client,
             'deny',
-            `Counsel Pre-Push Gate blocked \`${analyzed.action}\` via interactive \`write_stdin\`: originating shell session repository context could not be verified reliably. Run \`${analyzed.action}\` directly via \`exec_command\` after stamping HEAD with \`counsel_diff(prePr=true)\`.`,
+            `Counsel Pre-Push Gate blocked \`${analyzed.action}\` via interactive \`write_stdin\`: an interactive shell's current working directory cannot be verified reliably across turns. Pass an explicit absolute path (\`git -C /path/to/repo push\`) or run \`${analyzed.action}\` directly via \`exec_command\` after stamping HEAD with \`counsel_diff(prePr=true)\`.`,
           );
         }
         gated = analyzed;
@@ -706,7 +707,7 @@ export function installHooks({
     const codexPreEntry = {
       matcher: includeRuntimeGuard
         ? '(^|.*[_.])(Bash|bash|exec|exec_command|write_stdin|shell|shell_command|Edit|Write|MultiEdit|apply_patch|ApplyPatch)$|^mcp__.*|(^|.*(__|\\.))pull_request_create$|(^|.*(__|\\.))tool_call$'
-        : '(^|.*[_.])(Bash|bash|exec|exec_command|shell|shell_command)$|(^|.*(__|\\.))pull_request_create$|(^|.*(__|\\.))tool_call$',
+        : '(^|.*[_.])(Bash|bash|exec|exec_command|write_stdin|shell|shell_command)$|(^|.*(__|\\.))pull_request_create$|(^|.*(__|\\.))tool_call$',
       hooks: [
         {
           type: 'command',

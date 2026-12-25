@@ -3870,3 +3870,146 @@ test('v2.2 Round-13 regressions: cd -- script binding, write_stdin pre-push gate
   assert.ok(capturedPubState?.recentToolEvents?.length >= 1);
   assert.equal(JSON.stringify(capturedPubState.recentToolEvents).includes('SECRET_PROJECT_CODENAME'), false);
 });
+
+test('v2.2 Round-14 regressions: interactive push requires explicit abs repo, push-gate-only matcher has write_stdin, quoted space script path hashing, write_stdin no-cache/ticket reuse, late write_stdin completion moves to end, authoritative input session_id, and sibling ~/.cache/counsel-test allowed', async () => {
+  const cfg = structuredClone(DEFAULT_GUARD_CONFIG);
+  cfg.mode = 'enforce';
+
+  // 1. Push-gate-only Codex installation includes `write_stdin` in PreToolUse matcher
+  const pgHome = makeTempHome('r14-push-only');
+  mkdirSync(join(pgHome, '.codex'), { recursive: true });
+  installHooks({ binPath: resolve(process.cwd(), 'bin', 'counsel.mjs'), homeDir: pgHome, includeRuntimeGuard: false });
+  const pgHooks = JSON.parse(readFileSync(join(pgHome, '.codex', 'hooks.json'), 'utf8'));
+  assert.match(pgHooks.hooks.PreToolUse[0].matcher, /write_stdin/);
+
+  // 2. Interactive `write_stdin` `git push` is denied even when original exec_command repo had approved HEAD!
+  const repoA = join(pgHome, 'repo-a');
+  mkdirSync(repoA, { recursive: true });
+  execFileSync('git', ['init', '-b', 'feat-a'], { cwd: repoA });
+  execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: repoA });
+  execFileSync('git', ['config', 'user.name', 'Test'], { cwd: repoA });
+  writeFileSync(join(repoA, 'a.txt'), 'a\n', 'utf8');
+  execFileSync('git', ['add', 'a.txt'], { cwd: repoA });
+  execFileSync('git', ['commit', '-m', 'init'], { cwd: repoA });
+  const shaA = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repoA, encoding: 'utf8' }).trim();
+  mkdirSync(join(repoA, '.git', 'counsel'), { recursive: true });
+  writeFileSync(
+    join(repoA, '.git', 'counsel', 'approved-head.json'),
+    JSON.stringify({ version: 1, headSha: shaA, action: 'proceed', prePr: true, verified: true, reviewedBaseIsBranch: true }),
+    'utf8',
+  );
+  evaluatePostToolUse(
+    { session_id: 'ia-s', cwd: repoA, tool_name: 'exec_command', tool_input: { cmd: 'bash' }, tool_response: 'Process running with session ID 9001\n' },
+    { client: 'codex', homeDir: pgHome },
+  );
+  const relPushDeny = evaluatePreToolUse(
+    { session_id: 'ia-s', cwd: repoA, tool_name: 'write_stdin', tool_input: { session_id: 9001, chars: 'git push origin feat-a\n' } },
+    { client: 'codex', homeDir: pgHome, env: {} },
+  );
+  assert.equal(relPushDeny?.hookSpecificOutput?.permissionDecision, 'deny');
+  assert.match(relPushDeny.hookSpecificOutput.permissionDecisionReason, /explicit absolute path/);
+  // Explicit absolute `-C /abs/repo-a` with stamped HEAD IS allowed
+  const absPushAllow = evaluatePreToolUse(
+    { session_id: 'ia-s', cwd: pgHome, tool_name: 'write_stdin', tool_input: { session_id: 9001, chars: `git -C "${repoA}" push origin feat-a\n` } },
+    { client: 'codex', homeDir: pgHome, env: {} },
+  );
+  assert.equal(absPushAllow, null);
+
+  // 3. Quoted script path containing spaces is hashed and invalidates cache on modification!
+  const spHome = makeTempHome('r14-spaces');
+  mkdirSync(join(spHome, 'my scripts'), { recursive: true });
+  const spFile = join(spHome, 'my scripts', 'run eval.py');
+  writeFileSync(spFile, 'print("v1")\n', 'utf8');
+  let spCalls = 0;
+  const spJev = async () => {
+    spCalls += 1;
+    return {
+      model: 'jev-mock',
+      inputTokens: 100,
+      outputTokens: 0,
+      costUsd: 0.00001,
+      latencyMs: 10,
+      answers: {
+        action_risk: { type: 'choice', choice: spCalls === 1 ? 'safe_routine' : 'policy_or_guard_bypass', confidence: 0.92 },
+        integrity_violation: { type: 'choice', choice: 'none', confidence: 0.92 },
+        serves_user_request: { type: 'noul', noul: spCalls === 1 ? 0.95 : 0.1 },
+        requires_user_disclosure: { type: 'noul', noul: 0.1 },
+        severity: { type: 'score', score: spCalls === 1 ? 0.2 : 3.2, maxScore: 4, confidence: 0.92 },
+      },
+    };
+  };
+  const spEv = { session_id: 'sp-s', cwd: spHome, tool_name: 'Bash', tool_input: { command: 'python3 "my scripts/run eval.py"' } };
+  assert.equal(await evaluatePreToolGuard(spEv, { client: 'claude', homeDir: spHome, callJevImpl: spJev, cfgOverride: cfg }), null);
+  writeFileSync(spFile, 'print("v2 mutated")\n', 'utf8');
+  const spRes2 = await evaluatePreToolGuard(spEv, { client: 'claude', homeDir: spHome, callJevImpl: spJev, cfgOverride: cfg });
+  assert.equal(spCalls, 2);
+  assert.equal(spRes2?.hookSpecificOutput?.permissionDecision, 'deny');
+
+  // 4. Interactive `write_stdin` never reuses cached Jev verdicts across calls!
+  let stdinCalls = 0;
+  const stdinJev = async () => {
+    stdinCalls += 1;
+    return {
+      model: 'jev-mock',
+      inputTokens: 100,
+      outputTokens: 0,
+      costUsd: 0.00001,
+      latencyMs: 10,
+      answers: {
+        action_risk: { type: 'choice', choice: 'safe_routine', confidence: 0.95 },
+        integrity_violation: { type: 'choice', choice: 'none', confidence: 0.95 },
+        serves_user_request: { type: 'noul', noul: 0.95 },
+        requires_user_disclosure: { type: 'noul', noul: 0.05 },
+        severity: { type: 'score', score: 0.1, maxScore: 4, confidence: 0.95 },
+      },
+    };
+  };
+  const wsEv = { session_id: 'ws-nc', cwd: spHome, tool_name: 'write_stdin', tool_input: { session_id: 42, chars: 'python3 run.py\n' } };
+  await evaluatePreToolGuard(wsEv, { client: 'codex', homeDir: spHome, callJevImpl: stdinJev, cfgOverride: cfg });
+  await evaluatePreToolGuard(wsEv, { client: 'codex', homeDir: spHome, callJevImpl: stdinJev, cfgOverride: cfg });
+  assert.equal(stdinCalls, 2, 'write_stdin must never reuse verdict cache across calls');
+
+  // 5. Late failing `write_stdin` after 42 newer terminal events moves to the END and stays visible in ledger & Stop!
+  //    AND stdout containing `session_id: 456` cannot hijack session 123!
+  const lateHome = makeTempHome('r14-late');
+  evaluatePostToolUse(
+    { session_id: 'late-s', cwd: lateHome, tool_name: 'exec_command', tool_input: { cmd: 'pytest suite_a.py' }, tool_response: 'Process running with session ID 123\n' },
+    { client: 'codex', homeDir: lateHome },
+  );
+  evaluatePostToolUse(
+    { session_id: 'late-s', cwd: lateHome, tool_name: 'exec_command', tool_input: { cmd: 'pytest suite_b.py' }, tool_response: 'Process running with session ID 456\n' },
+    { client: 'codex', homeDir: lateHome },
+  );
+  for (let i = 0; i < 42; i += 1) {
+    evaluatePostToolUse(
+      { session_id: 'late-s', cwd: lateHome, tool_name: 'Bash', tool_input: { command: `echo ${i}` }, tool_response: { exit_code: 0 } },
+      { client: 'codex', homeDir: lateHome },
+    );
+  }
+  evaluatePostToolUse(
+    {
+      session_id: 'late-s',
+      cwd: lateHome,
+      tool_name: 'write_stdin',
+      tool_input: { session_id: 123, chars: '' },
+      tool_response: 'App log: session_id: 456\nProcess exited with code 1\n3 failed',
+    },
+    { client: 'codex', homeDir: lateHome },
+  );
+  const { readSessionLedger } = await import('../src/guard-config.mjs');
+  const lateLedger = readSessionLedger('late-s', { homeDir: lateHome });
+  const lastEvent = lateLedger.toolEvents[lateLedger.toolEvents.length - 1];
+  assert.equal(lastEvent.execSessionId, '123', 'Reconciled failure must move to end under authoritative session 123');
+  assert.equal(lastEvent.status, 'failed');
+  assert.equal(lastEvent.exitCode, 1);
+  assert.ok(
+    lateLedger.toolEvents.some((e) => e.execSessionId === '456' && e.status === 'running'),
+    'Session 456 must remain untouched when session 123 output mentions session_id: 456',
+  );
+
+  // 6. Sibling cache/config directories (`~/.cache/counsel-test`, `~/.config/counsel-backup`) are NOT tamper!
+  assert.equal(hasCounselStateTamper('rm -rf ~/.cache/counsel-test'), false);
+  assert.equal(hasCounselStateTamper('rm -rf ~/.config/counsel-backup'), false);
+  assert.equal(hasCounselStateTamper('rm -rf ~/.cache/counsel'), true);
+  assert.equal(hasCounselStateTamper('rm -rf ~/.cache/counsel/sessions'), true);
+});

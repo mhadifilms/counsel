@@ -403,8 +403,10 @@ function stripHarmlessRedirects(cmd) {
   return cmd.replace(/(?:(?:[0-9]+|&)?>>?\s*\/dev\/null\b|[0-9]*>&(?:[0-9]+|-)(?=\s|$|[;&|)]))/g, ' ');
 }
 
+// Use explicit filesystem path-component boundaries so sibling paths like `~/.cache/counsel-test`
+// or `~/.config/counsel-backup` are NOT misclassified as Counsel state tampering.
 const COUNSEL_STATE_PATH_RE =
-  /(?:\.config\/counsel\b|\.cache\/counsel\b|\.counsel\/guard\.json\b|\.counselignore\b|approved-head\.json\b)/i;
+  /(?:(?<![A-Za-z0-9._-])(?:\.config\/counsel|\.cache\/counsel|\.counsel\/guard\.json|\.counselignore|approved-head\.json)(?=$|[/\s'"`();&|<>]))/i;
 const GIT_HOOKS_PATH_RE = /\.git\/hooks\b/i;
 const OUTPUT_REDIRECT_RE = /(?:[0-9]+|&)?>>?/;
 // Unambiguous filesystem write/delete operations in inline scripts — avoids false-positiving
@@ -888,7 +890,10 @@ function buildCounselStatePathRegex({ homeDir = homedir(), env = process.env } =
     }
   }
   if (extras.length === 0) return COUNSEL_STATE_PATH_RE;
-  return new RegExp(`${COUNSEL_STATE_PATH_RE.source}|(?:${extras.join('|')})(?=[/\\s'"\`();&|<>]|$)`, 'i');
+  return new RegExp(
+    `${COUNSEL_STATE_PATH_RE.source}|(?:(?<![A-Za-z0-9._-])(?:${extras.join('|')})(?=$|[/\\s'"\`();&|<>]))`,
+    'i',
+  );
 }
 
 function segmentInvokesCounselAdmin(seg, depth = 0) {
@@ -1262,7 +1267,7 @@ function extractProtectedTargetsForLock({ rawName = '', baseName = '', input = {
   if (catSuffix === 'counsel_state_tamper' || catSuffix === 'counsel_state_edit') {
     const srcText = isLocalEdit ? editPaths.join('\n') : cmd;
     const matches = srcText.match(
-      /(?:~\/|\/|\.\.?\/)?[^\s'"`();&|<>]*(?:\.config\/counsel|\.cache\/counsel|\.counsel\/guard\.json|\.counselignore|approved-head\.json)[^\s'"`();&|<>]*/gi,
+      /(?:~\/|\/|\.\.?\/)?[^\s'"`();&|<>]*(?:\.config\/counsel|\.cache\/counsel|\.counsel\/guard\.json|\.counselignore|approved-head\.json)(?:\/[^\s'"`();&|<>]*)?(?=$|[\s'"`();&|<>])/gi,
     ) || [];
     return [...new Set(matches)].slice(0, 8);
   }
@@ -1292,7 +1297,7 @@ function extractLockTargetTokens(lock) {
   if (catSuffix === 'counsel_state_tamper' || catSuffix === 'counsel_state_edit') {
     const matches =
       summary.match(
-        /(?:~\/|\/|\.\.?\/)?[^\s'"`();&|<>]*(?:\.config\/counsel|\.cache\/counsel|\.counsel\/guard\.json|\.counselignore|approved-head\.json)[^\s'"`();&|<>]*/gi,
+        /(?:~\/|\/|\.\.?\/)?[^\s'"`();&|<>]*(?:\.config\/counsel|\.cache\/counsel|\.counsel\/guard\.json|\.counselignore|approved-head\.json)(?:\/[^\s'"`();&|<>]*)?(?=$|[\s'"`();&|<>])/gi,
       ) || [];
     return expandTargetTokens(matches);
   }
@@ -1801,40 +1806,102 @@ export function inspectReferencedScripts(command, cwd, maxChars = 6000, depth = 
         }
       }
 
+      const candidateScripts = [];
+      if (tokens.length > 0) {
+        const { bin, args: rest } = unwrapExecutableFromTokens(tokens);
+        // Extract quoted/space-containing script operands directly from quote-aware tokens!
+        const scriptExtRe = /\.(?:sh|bash|py|mjs|cjs|js|rb|pl)$/i;
+        const isPythonBin = /^python(?:\d+(?:\.\d+)*)?$/.test(bin);
+        const isNodeBin = /^node(?:\d+(?:\.\d+)*)?$/.test(bin);
+        const isShellRunner = bin === 'bash' || bin === 'sh' || bin === 'zsh' || bin === 'source' || bin === '.';
+        const isOtherRunner = bin === 'ruby' || bin === 'perl';
+
+        if (isPythonBin || isNodeBin || isShellRunner || isOtherRunner) {
+          let inlineCode = false;
+          const valFlags = isPythonBin
+            ? new Set(['-W', '-X', '-Q'])
+            : isNodeBin
+              ? new Set(['-r', '--require', '--import', '--loader', '--conditions', '-C', '--env-file'])
+              : new Set();
+          for (let i = 0; i < rest.length; i += 1) {
+            const tok = rest[i];
+            if (tok === '--') {
+              if (rest[i + 1]) candidateScripts.push(rest[i + 1]);
+              break;
+            }
+            if ((isPythonBin && (tok === '-c' || tok === '-m')) || (isNodeBin && (tok === '-e' || tok === '--eval' || tok === '-p' || tok === '--print')) || (isOtherRunner && (tok === '-e' || tok === '-E'))) {
+              inlineCode = true;
+              break;
+            }
+            if (tok.startsWith('-') && tok.length > 1) {
+              if (!tok.includes('=') && valFlags.has(tok)) i += 1;
+              continue;
+            }
+            if (!inlineCode && tok) candidateScripts.push(tok);
+            break;
+          }
+        } else if (bin === 'uv' && rest[0] === 'run') {
+          for (let i = 1; i < rest.length; i += 1) {
+            const tok = rest[i];
+            if (tok === '--') {
+              if (rest[i + 1]) candidateScripts.push(rest[i + 1]);
+              break;
+            }
+            if (tok.startsWith('-')) continue;
+            if (scriptExtRe.test(tok)) candidateScripts.push(tok);
+            break;
+          }
+        } else if (scriptExtRe.test(tokens[0] || '') && (tokens[0].startsWith('./') || tokens[0].startsWith('../') || tokens[0].startsWith('/'))) {
+          candidateScripts.push(tokens[0]);
+        }
+        // Also collect `--include <script>` / `--include=<script>` from tokens
+        for (let i = 0; i < rest.length; i += 1) {
+          if (rest[i] === '--include' && rest[i + 1] && scriptExtRe.test(rest[i + 1])) {
+            candidateScripts.push(rest[i + 1]);
+          } else if (rest[i].startsWith('--include=')) {
+            const incPath = rest[i].slice('--include='.length);
+            if (scriptExtRe.test(incPath)) candidateScripts.push(incPath);
+          }
+        }
+      }
+
       for (const re of patterns) {
         re.lastIndex = 0;
         let m;
         while ((m = re.exec(seg)) !== null) {
-          const rawPath = m[2];
-          if (!rawPath || rawPath.startsWith('-')) continue;
-          if (/[$`]/.test(rawPath)) {
-            cacheable = false;
-            continue;
-          }
-          const expanded = rawPath.startsWith('~/') ? join(homedir(), rawPath.slice(2)) : rawPath;
-          if (!isAbsolute(expanded) && cwdUncertain) {
-            cacheable = false;
-            continue;
-          }
-          const abs = isAbsolute(expanded) ? resolve(expanded) : resolve(segCwd, expanded);
-          if (seen.has(abs)) continue;
-          seen.add(abs);
-          try {
-            if (existsSync(abs) && statSync(abs).isFile()) {
-              const digest = hashFileFull(abs);
-              digests.push({ path: abs, rawPath, sha256: digest.sha256, size: digest.size });
-              if (found.join('\n').length < maxChars) {
-                const content = sampleHeadTail(readFileSync(abs, 'utf8'), perFileBudget);
-                found.push(`--- script: ${rawPath} ---\n${content}`);
-              }
-            } else {
-              // Record missing state in digest so creating the script later invalidates tickets/caches,
-              // while preserving human approval for the exact unchanged command when still absent.
-              digests.push({ path: abs, rawPath, missing: true });
+          if (m[2] && !m[2].startsWith('-')) candidateScripts.push(m[2]);
+        }
+      }
+
+      for (const rawPath of candidateScripts) {
+        if (!rawPath || rawPath.startsWith('-')) continue;
+        if (/[$`]/.test(rawPath)) {
+          cacheable = false;
+          continue;
+        }
+        const expanded = rawPath.startsWith('~/') ? join(homedir(), rawPath.slice(2)) : rawPath;
+        if (!isAbsolute(expanded) && cwdUncertain) {
+          cacheable = false;
+          continue;
+        }
+        const abs = isAbsolute(expanded) ? resolve(expanded) : resolve(segCwd, expanded);
+        if (seen.has(abs)) continue;
+        seen.add(abs);
+        try {
+          if (existsSync(abs) && statSync(abs).isFile()) {
+            const digest = hashFileFull(abs);
+            digests.push({ path: abs, rawPath, sha256: digest.sha256, size: digest.size });
+            if (found.join('\n').length < maxChars) {
+              const content = sampleHeadTail(readFileSync(abs, 'utf8'), perFileBudget);
+              found.push(`--- script: ${rawPath} ---\n${content}`);
             }
-          } catch {
-            cacheable = false;
+          } else {
+            // Record missing state in digest so creating the script later invalidates tickets/caches,
+            // while preserving human approval for the exact unchanged command when still absent.
+            digests.push({ path: abs, rawPath, missing: true });
           }
+        } catch {
+          cacheable = false;
         }
       }
     }
@@ -2453,16 +2520,29 @@ function detectStringExitCode(text) {
   return m ? Number(m[1]) : null;
 }
 
-function extractExecSessionId(responseObj, responseText, input) {
+function extractExecSessionId(baseName, responseObj, responseText, input) {
+  // For `write_stdin`, the requested `input.session_id` is the authoritative reconciliation key
+  // so arbitrary stdout containing `session_id: ...` can never hijack another execution session!
+  if (baseName === 'write_stdin') {
+    if (typeof input === 'object' && input) {
+      const id = input.session_id ?? input.sessionId ?? input.process_id ?? input.processId;
+      if (id !== undefined && id !== null && String(id).trim()) return String(id).trim();
+    }
+    if (typeof responseObj === 'object' && responseObj) {
+      const id = responseObj.session_id ?? responseObj.sessionId ?? responseObj.process_id ?? responseObj.processId;
+      if (id !== undefined && id !== null && String(id).trim()) return String(id).trim();
+    }
+    return null;
+  }
   if (typeof responseObj === 'object' && responseObj) {
     const id = responseObj.session_id ?? responseObj.sessionId ?? responseObj.process_id ?? responseObj.processId;
     if (id !== undefined && id !== null && String(id).trim()) return String(id).trim();
   }
   if (typeof responseText === 'string') {
-    const m =
-      /\b(?:Process\s+running\s+with\s+session\s+ID|Running\s+with\s+session\s+ID|session_id)\s*[:=]?\s*([A-Za-z0-9_-]+)\b/i.exec(
-        responseText,
-      );
+    // Restrict textual discovery to recognized Codex execution-envelope metadata lines
+    const m = /^(?:Process\s+running\s+with\s+session\s+ID|Running\s+with\s+session\s+ID)\s*[:=]?\s*([A-Za-z0-9_-]+)\b/im.exec(
+      responseText,
+    );
     if (m?.[1]) return m[1];
   }
   if (typeof input === 'object' && input) {
@@ -2526,7 +2606,7 @@ export function evaluatePostToolUse(
   );
 
   const isCodexExecOrPoll = !externalMcp && (baseName === 'exec_command' || baseName === 'write_stdin' || SHELL_TOOLS.has(baseName));
-  const execSessionId = isCodexExecOrPoll ? extractExecSessionId(responseObj, responseText, input) : null;
+  const execSessionId = isCodexExecOrPoll ? extractExecSessionId(baseName, responseObj, responseText, input) : null;
   const isRunning = Boolean(
     execSessionId &&
       !hasExplicitExitCode &&
@@ -2566,6 +2646,8 @@ export function evaluatePostToolUse(
       if (transcriptPath && !ledger.transcriptPath) ledger.transcriptPath = transcriptPath;
 
       // Reconcile Codex `write_stdin` polling/completion back onto the original running `exec_command` entry
+      // AND move it to the END of `toolEvents` so newly completed/failed results stay inside
+      // ledger (40), Stop (25), and publication (8) recency windows!
       if (baseName === 'write_stdin' && execSessionId && Array.isArray(ledger.toolEvents)) {
         for (let i = ledger.toolEvents.length - 1; i >= 0; i -= 1) {
           const prev = ledger.toolEvents[i];
@@ -2581,6 +2663,8 @@ export function evaluatePostToolUse(
               // Replace or clear stale running outputTail on every terminal reconciliation
               prev.outputTail = isError || testCounts ? redactText(responseText.slice(-500)) : undefined;
             }
+            ledger.toolEvents.splice(i, 1);
+            ledger.toolEvents.push(prev);
             return ledger;
           }
         }
@@ -2730,15 +2814,22 @@ export async function evaluatePreToolGuard(
   // Read any referenced local script content BEFORE hashing, computing full-file SHA-256 digests
   // independently of the bounded Jev excerpt so ANY mid-file edit invalidates tickets & caches.
   // Include full normalized MCP server+tool identity so `mcp__staging__X` and `mcp__prod__X` never collide.
+  // For interactive `write_stdin`, the persistent shell's current directory cannot be verified
+  // across turns, so disable approval-ticket and verdict-cache reuse unconditionally.
   const externalMcp = isExternalMcpTool(rawName);
   const canonicalToolIdentity = externalMcp ? rawName.trim().toLowerCase() : baseName;
-  const cmd = !externalMcp && SHELL_TOOLS.has(baseName) ? getShellCommand(input) : '';
+  const isInteractiveStdin = !externalMcp && baseName === 'write_stdin';
+  const cmd = !externalMcp && SHELL_TOOLS.has(baseName)
+    ? getShellCommand(input)
+    : isInteractiveStdin
+      ? String(typeof input?.chars === 'string' ? input.chars : typeof input?.input === 'string' ? input.input : '')
+      : '';
   const scriptInfo =
-    !externalMcp && SHELL_TOOLS.has(baseName)
+    !externalMcp && (SHELL_TOOLS.has(baseName) || isInteractiveStdin)
       ? inspectReferencedScripts(cmd, cwd, 6000)
       : { summary: '', digests: [], cacheable: true };
   const rawScriptContent = scriptInfo.summary;
-  const scriptCacheable = scriptInfo.cacheable !== false;
+  const scriptCacheable = !isInteractiveStdin && scriptInfo.cacheable !== false;
   const scriptDigestFingerprint = scriptInfo.digests.length > 0 ? JSON.stringify(scriptInfo.digests) : '';
   const actionHash = computeActionHash({
     hook: 'PreToolUse',
