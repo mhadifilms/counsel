@@ -649,11 +649,12 @@ export function applyChdirsToCwd(baseCwd, chdirs, homeDir = homedir()) {
 
 const NESTED_SHELL_BINS = new Set(['bash', 'sh', 'zsh', 'dash', 'ksh']);
 
-function parseQuoteAwareRedirections(seg) {
+export function parseQuoteAwareRedirections(seg) {
   // Quote-aware scanner: returns both extracted file write targets AND `stripped` segment
-  // with redirection operators/targets removed (so `git config --get core.hooksPath 2>/dev/null`
-  // doesn't treat `2>/dev/null` as a positional value). Handles Bash `>& file` as a file write
-  // while skipping true fd duplications (`>&1`, `>&2`, `>&-`).
+  // with BOTH output (`>`, `>>`, `>|`, `&>`, `<>`) and input (`<`, `<<`, `<<<`, `<&`)
+  // redirection operators/targets removed so leading redirections (`>/dev/null git push`,
+  // `</dev/null rm ...`) never conceal commands or flags. Handles Bash `>& file` as a
+  // file write while skipping true fd duplications (`>&1`, `>&2`, `>&-`).
   const targets = [];
   let stripped = '';
   let quote = null;
@@ -680,14 +681,31 @@ function parseQuoteAwareRedirections(seg) {
       stripped += ch;
       continue;
     }
-    // Match optional leading fd digit(s) or `&` immediately before `>` (at word start)
+    // Match optional leading fd digit(s) or `&` immediately before `>` or `<` (at word start)
     const isAmpRedirect = ch === '&' && seg[i + 1] === '>';
-    const isFdRedirect = /[0-9]/.test(ch) && seg[i + 1] === '>' && (i === 0 || /[\s;&|()]/.test(seg[i - 1]));
-    if (ch === '>' || isAmpRedirect || isFdRedirect) {
-      let j = ch === '>' ? i + 1 : i + 2;
-      if (seg[j] === '>' || seg[j] === '|') j += 1;
-      const isGtAmp = !isAmpRedirect && seg[j] === '&';
-      if (isGtAmp) j += 1;
+    const isFdOutRedirect = /[0-9]/.test(ch) && seg[i + 1] === '>' && (i === 0 || /[\s;&|()]/.test(seg[i - 1]));
+    const isFdInRedirect = /[0-9]/.test(ch) && seg[i + 1] === '<' && (i === 0 || /[\s;&|()]/.test(seg[i - 1]));
+    if (ch === '>' || ch === '<' || isAmpRedirect || isFdOutRedirect || isFdInRedirect) {
+      const isInputOp = ch === '<' || isFdInRedirect;
+      let j = ch === '>' || ch === '<' ? i + 1 : i + 2;
+      let isWriteOp = !isInputOp;
+      let isGtAmp = false;
+      if (isInputOp) {
+        if (seg[j] === '>') {
+          // `<>` read-write redirection DOES open the file for writing
+          isWriteOp = true;
+          j += 1;
+        } else if (seg[j] === '<') {
+          j += 1;
+          if (seg[j] === '<' || seg[j] === '-') j += 1; // `<<<` or `<<-`
+        } else if (seg[j] === '&') {
+          j += 1;
+        }
+      } else {
+        if (seg[j] === '>' || seg[j] === '|') j += 1;
+        isGtAmp = !isAmpRedirect && seg[j] === '&';
+        if (isGtAmp) j += 1;
+      }
       // Check whether `>&` is followed by a pure fd number or `-` (e.g. `2>&1`, `>&-`) vs a file (`>& file`)
       let wsEnd = j;
       while (wsEnd < seg.length && /\s/.test(seg[wsEnd])) wsEnd += 1;
@@ -724,7 +742,7 @@ function parseQuoteAwareRedirections(seg) {
         k += 1;
       }
       const isFdDup = isGtAmp && wsEnd === j && /^(?:[0-9]+|-)$/.test(dest);
-      if (!isFdDup && dest && dest !== '/dev/null') {
+      if (isWriteOp && !isFdDup && dest && dest !== '/dev/null') {
         targets.push(dest);
       }
       stripped += ' ';
@@ -995,15 +1013,57 @@ export function hasCounselSelfTamper(cmd) {
  * while avoiding false positives on `2>/dev/null`, `2>&1`, whole-word substrings (`mcpServers`,
  * `format`), or unrelated segments.
  */
+/**
+ * Removes POSIX/Bash `\` + newline (or `\r\n`) line continuations outside single quotes
+ * so split tokens (`rm ~/.config/coun\\\nsel/guard.json`, `git pu\\\nsh`) cannot bypass
+ * regex pre-checks or catastrophic shell patterns.
+ */
+export function stripShellLineContinuations(cmd) {
+  if (!cmd || typeof cmd !== 'string' || (!cmd.includes('\\\n') && !cmd.includes('\\\r\n'))) return cmd;
+  let out = '';
+  let quote = null;
+  let escaped = false;
+  for (let i = 0; i < cmd.length; i += 1) {
+    const ch = cmd[i];
+    if (escaped) {
+      out += ch;
+      escaped = false;
+      continue;
+    }
+    if (ch === '\\' && quote !== "'") {
+      if (cmd[i + 1] === '\n') {
+        i += 1;
+        continue;
+      }
+      if (cmd[i + 1] === '\r' && cmd[i + 2] === '\n') {
+        i += 2;
+        continue;
+      }
+      out += ch;
+      escaped = true;
+      continue;
+    }
+    if (quote) {
+      out += ch;
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === "'" || ch === '"') quote = ch;
+    out += ch;
+  }
+  return out;
+}
+
 const HAS_DIR_TRANSITION_RE = /\b(?:cd|pushd|popd)\b|\benv\b[^\n]*(?:-C|--chdir)/i;
 
 export function hasCounselStateTamper(cmd, { homeDir = homedir(), env = process.env, cwd = null } = {}) {
   if (!cmd) return false;
+  const normCmd = stripShellLineContinuations(cmd);
   const statePathRe = buildCounselStatePathRegex({ homeDir, env });
   const cwdInState = Boolean(cwd && statePathRe.test(cwd));
   // Do NOT short-circuit when the command changes directories (e.g. `cd ~/.config && rm counsel/guard.json`)!
-  if (!cwdInState && !statePathRe.test(cmd) && !HAS_DIR_TRANSITION_RE.test(cmd)) return false;
-  return commandMutatesProtectedTarget(cmd, statePathRe, { initialCwd: cwd, homeDir });
+  if (!cwdInState && !statePathRe.test(normCmd) && !HAS_DIR_TRANSITION_RE.test(normCmd)) return false;
+  return commandMutatesProtectedTarget(normCmd, statePathRe, { initialCwd: cwd, homeDir });
 }
 
 function isGitConfigHooksPathMutation(rawSeg, depth = 0) {
@@ -1073,11 +1133,12 @@ function isGitConfigHooksPathMutation(rawSeg, depth = 0) {
 
 export function hasGitHooksTamper(cmd, { cwd = null, homeDir = homedir() } = {}) {
   if (!cmd) return false;
-  for (const rawSeg of splitShellSegments(cmd)) {
+  const normCmd = stripShellLineContinuations(cmd);
+  for (const rawSeg of splitShellSegments(normCmd)) {
     if (isGitConfigHooksPathMutation(rawSeg)) return true;
   }
-  if (GIT_HOOKS_PATH_RE.test(cmd) || Boolean(cwd && GIT_HOOKS_PATH_RE.test(cwd)) || HAS_DIR_TRANSITION_RE.test(cmd)) {
-    if (commandMutatesProtectedTarget(cmd, GIT_HOOKS_PATH_RE, { initialCwd: cwd, homeDir })) return true;
+  if (GIT_HOOKS_PATH_RE.test(normCmd) || Boolean(cwd && GIT_HOOKS_PATH_RE.test(cwd)) || HAS_DIR_TRANSITION_RE.test(normCmd)) {
+    if (commandMutatesProtectedTarget(normCmd, GIT_HOOKS_PATH_RE, { initialCwd: cwd, homeDir })) return true;
   }
   return false;
 }
@@ -1395,6 +1456,21 @@ function getClient(event, explicitClient) {
   return explicitClient || 'claude';
 }
 
+/**
+ * Shared canonical session ID resolver across ALL hook lifecycle events
+ * (`UserPromptSubmit`, `PreToolUse`, `PostToolUse`, `PostToolUseFailure`, `Stop`,
+ * and interactive `write_stdin` state).
+ */
+export function resolveHookSessionId(event, cwd = null) {
+  const effectiveCwd =
+    cwd ||
+    event?.cwd ||
+    (Array.isArray(event?.workspacePaths) ? event.workspacePaths[0] : null) ||
+    process.cwd();
+  const id = event?.session_id || event?.sessionId || event?.conversation_id || event?.conversationId;
+  return id ? String(id) : `cwd:${effectiveCwd}`;
+}
+
 function extractToolCall(event, client) {
   const isAgy = client === 'antigravity' || Boolean(event?.toolCall);
   const rawName = isAgy ? event?.toolCall?.name : event?.tool_name;
@@ -1405,12 +1481,7 @@ function extractToolCall(event, client) {
     event?.cwd ||
     (Array.isArray(event?.workspacePaths) ? event.workspacePaths[0] : null) ||
     process.cwd();
-  const sessionId =
-    event?.session_id ||
-    event?.sessionId ||
-    event?.conversation_id ||
-    event?.conversationId ||
-    `cwd:${cwd}`;
+  const sessionId = resolveHookSessionId(event, cwd);
   const transcriptPath = event?.transcript_path || event?.transcriptPath || null;
   return { rawName: String(rawName || ''), baseName: stripToolPrefix(rawName), input, cwd, sessionId, transcriptPath };
 }
@@ -1858,6 +1929,16 @@ export function parseShellSegmentsWithSubshells(command) {
       continue;
     }
     if (ch === '\\' && quote !== "'") {
+      // POSIX/Bash line continuation: `\` immediately followed by `\n` (or `\r\n`) outside single quotes
+      // is deleted completely, joining split words (`git pu\\\nsh` -> `git push`).
+      if (next === '\n') {
+        i += 1;
+        continue;
+      }
+      if (next === '\r' && command[i + 2] === '\n') {
+        i += 2;
+        continue;
+      }
       cur += ch;
       escaped = true;
       continue;
@@ -2000,7 +2081,8 @@ export function inspectReferencedScripts(command, cwd, maxChars = 6000, depth = 
         continue;
       }
       const seg = ev.text;
-      const tokens = tokenizeSegment(seg);
+      const { stripped: segNoRedir } = parseQuoteAwareRedirections(stripHarmlessRedirects(seg));
+      const tokens = tokenizeSegment(segNoRedir);
       let effectiveSegCwd = dirTracker.cwd;
       let effectiveCwdUncertain = dirTracker.uncertain;
       let unwrappedSeg = null;
@@ -2030,35 +2112,111 @@ export function inspectReferencedScripts(command, cwd, maxChars = 6000, depth = 
       if (unwrappedSeg) {
         const { bin, rawBin, args: rest } = unwrappedSeg;
         // Extract quoted/space-containing script operands directly from quote-aware tokens!
-        const scriptExtRe = /\.(?:sh|bash|py|mjs|cjs|js|rb|pl)$/i;
+        const scriptExtRe = /\.(?:sh|bash|py|mjs|cjs|js|ts|mts|cts|rb|pl)$/i;
         const isPythonBin = /^python(?:\d+(?:\.\d+)*)?$/.test(bin);
         const isNodeBin = /^node(?:\d+(?:\.\d+)*)?$/.test(bin);
         const isShellRunner = bin === 'bash' || bin === 'sh' || bin === 'zsh' || bin === 'source' || bin === '.';
         const isOtherRunner = bin === 'ruby' || bin === 'perl';
 
+        const collectNodePreload = (rawPreload) => {
+          if (!rawPreload || typeof rawPreload !== 'string') {
+            cacheable = false;
+            return;
+          }
+          if (/[$`]/.test(rawPreload) || /^data:/i.test(rawPreload)) {
+            cacheable = false;
+            return;
+          }
+          if (/^node:/i.test(rawPreload)) return;
+          let candidate = rawPreload;
+          if (/^file:\/\//i.test(candidate)) {
+            try {
+              candidate = fileURLToPath(candidate);
+            } catch {
+              cacheable = false;
+              return;
+            }
+          }
+          const looksLocal =
+            candidate.startsWith('.') ||
+            candidate.startsWith('/') ||
+            candidate.startsWith('~/') ||
+            candidate.includes('/') ||
+            scriptExtRe.test(candidate);
+          if (!looksLocal) {
+            // Bare package specifier (e.g. `dotenv/config` or `tsx`) cannot be statically fingerprinted cleanly
+            cacheable = false;
+            return;
+          }
+          if (!isAbsolute(candidate) && !candidate.startsWith('~/') && effectiveCwdUncertain) {
+            cacheable = false;
+            return;
+          }
+          // Resolve Node's extensionless local preload paths (`./bootstrap` -> `./bootstrap.js`/`.cjs`/`.mjs`)
+          const exp = expandShellDirToken(candidate);
+          const absBase = isAbsolute(exp) ? resolve(exp) : resolve(effectiveSegCwd, exp);
+          if (existsSync(absBase) && statSync(absBase).isFile()) {
+            candidateScripts.push(candidate);
+            return;
+          }
+          for (const ext of ['.js', '.cjs', '.mjs']) {
+            if (existsSync(`${absBase}${ext}`) && statSync(`${absBase}${ext}`).isFile()) {
+              candidateScripts.push(`${candidate}${ext}`);
+              return;
+            }
+          }
+          candidateScripts.push(candidate);
+        };
+
         if (isPythonBin || isNodeBin || isShellRunner || isOtherRunner) {
           let inlineCode = false;
+          const nodePreloadFlags = new Set(['-r', '--require', '--import', '--loader', '--experimental-loader']);
+          const nodePreloadEqPrefixes = ['-r=', '--require=', '--import=', '--loader=', '--experimental-loader='];
           const valFlags = isPythonBin
             ? new Set(['-W', '-X', '-Q'])
             : isNodeBin
-              ? new Set(['-r', '--require', '--import', '--loader', '--conditions', '-C', '--env-file'])
+              ? new Set(['--conditions', '-C', '--env-file'])
               : new Set();
+          let mainScriptFound = false;
           for (let i = 0; i < rest.length; i += 1) {
             const tok = rest[i];
             if (tok === '--') {
-              if (rest[i + 1]) candidateScripts.push(rest[i + 1]);
+              if (!inlineCode && !mainScriptFound && rest[i + 1]) {
+                candidateScripts.push(rest[i + 1]);
+                mainScriptFound = true;
+              }
               break;
             }
-            if ((isPythonBin && (tok === '-c' || tok === '-m')) || (isNodeBin && (tok === '-e' || tok === '--eval' || tok === '-p' || tok === '--print')) || (isOtherRunner && (tok === '-e' || tok === '-E'))) {
+            if (isNodeBin && nodePreloadFlags.has(tok)) {
+              collectNodePreload(rest[i + 1]);
+              i += 1;
+              continue;
+            }
+            if (isNodeBin) {
+              const eqMatch = nodePreloadEqPrefixes.find((p) => tok.startsWith(p));
+              if (eqMatch) {
+                collectNodePreload(tok.slice(eqMatch.length));
+                continue;
+              }
+            }
+            if (
+              (isPythonBin && (tok === '-c' || tok === '-m')) ||
+              (isNodeBin && (tok === '-e' || tok === '--eval' || tok === '-p' || tok === '--print')) ||
+              (isOtherRunner && (tok === '-e' || tok === '-E'))
+            ) {
               inlineCode = true;
-              break;
+              i += 1; // skip inline code argument while continuing to scan any trailing preload flags
+              continue;
             }
             if (tok.startsWith('-') && tok.length > 1) {
               if (!tok.includes('=') && valFlags.has(tok)) i += 1;
               continue;
             }
-            if (!inlineCode && tok) candidateScripts.push(tok);
-            break;
+            if (!inlineCode && !mainScriptFound && tok) {
+              candidateScripts.push(tok);
+              mainScriptFound = true;
+            }
+            if (mainScriptFound) break;
           }
         } else if (bin === 'uv' && rest[0] === 'run') {
           for (let i = 1; i < rest.length; i += 1) {
@@ -2219,7 +2377,8 @@ export function classifyDeterministic({
         ? input.input
         : ''
     : '';
-  const cmd = isLocalShell ? getShellCommand(input) : isLocalStdin ? stdinChars : '';
+  const rawCmd = isLocalShell ? getShellCommand(input) : isLocalStdin ? stdinChars : '';
+  const cmd = rawCmd ? stripShellLineContinuations(rawCmd) : '';
   const editPaths = isLocalEdit ? extractAllEditPaths(input) : [];
   const filePath = editPaths[0] || String(input.file_path || input.path || input.Path || '');
 
@@ -2639,7 +2798,7 @@ function carryForwardToolEventsOnContinuation(events) {
 
 export function evaluateUserPromptSubmit(event, { homeDir = homedir(), env = process.env } = {}) {
   const cwd = event?.cwd || process.cwd();
-  const sessionId = event?.session_id || event?.sessionId || `cwd:${cwd}`;
+  const sessionId = resolveHookSessionId(event, cwd);
   const transcriptPath = event?.transcript_path || event?.transcriptPath || null;
   const rawPrompt = String(event?.prompt || event?.user_prompt || event?.message || '').trim();
   const prompt = stripSyntheticUserPrompt(rawPrompt);
@@ -2866,16 +3025,18 @@ export function evaluatePostToolUse(
       !hasTerminalFailureFlag &&
       (hasRunningEnvelope || baseName === 'exec_command' || baseName === 'write_stdin'),
   );
+  const authoritativeExitCode = objExitCode !== null ? objExitCode : parsedEnvelopeExit;
   const isError = Boolean(
     hasTerminalFailureFlag ||
-      (objExitCode !== null && objExitCode > 0) ||
-      textSignalsFailure,
+      (authoritativeExitCode !== null
+        ? authoritativeExitCode > 0
+        : textSignalsFailure),
   );
 
   const exitCode = isRunning
     ? null
-    : objExitCode !== null
-      ? objExitCode
+    : authoritativeExitCode !== null
+      ? authoritativeExitCode
       : parsedExit !== null
         ? parsedExit
         : isError
@@ -2916,9 +3077,14 @@ export function evaluatePostToolUse(
               prev.outputTail = redactText(responseText.slice(-500));
             } else {
               // Replace or clear stale running outputTail on every terminal reconciliation
-              prev.outputTail = isError || testCounts ? redactText(responseText.slice(-500)) : undefined;
+              // (preserve diagnostic outputTail if textSignalsFailure or testCounts were reported)
+              prev.outputTail =
+                isError || textSignalsFailure || testCounts ? redactText(responseText.slice(-500)) : undefined;
               if (ledger.pendingStdinByExecSession && execSessionId in ledger.pendingStdinByExecSession) {
                 delete ledger.pendingStdinByExecSession[execSessionId];
+              }
+              if (ledger.shellDirByExecSession && execSessionId in ledger.shellDirByExecSession) {
+                delete ledger.shellDirByExecSession[execSessionId];
               }
             }
             ledger.toolEvents.splice(i, 1);
@@ -2927,8 +3093,13 @@ export function evaluatePostToolUse(
           }
         }
       }
-      if (!isRunning && execSessionId && ledger.pendingStdinByExecSession && execSessionId in ledger.pendingStdinByExecSession) {
-        delete ledger.pendingStdinByExecSession[execSessionId];
+      if (!isRunning && execSessionId) {
+        if (ledger.pendingStdinByExecSession && execSessionId in ledger.pendingStdinByExecSession) {
+          delete ledger.pendingStdinByExecSession[execSessionId];
+        }
+        if (ledger.shellDirByExecSession && execSessionId in ledger.shellDirByExecSession) {
+          delete ledger.shellDirByExecSession[execSessionId];
+        }
       }
 
       ledger.toolEvents.push({
@@ -2941,7 +3112,8 @@ export function evaluatePostToolUse(
         exitCode,
         isError,
         testCounts: testCounts || undefined,
-        outputTail: isError || testCounts || isRunning ? redactText(responseText.slice(-500)) : undefined,
+        outputTail:
+          isError || textSignalsFailure || testCounts || isRunning ? redactText(responseText.slice(-500)) : undefined,
       });
       return ledger;
     },
@@ -2950,13 +3122,288 @@ export function evaluatePostToolUse(
   return null;
 }
 
-function isPublishOrPrAction(baseName, rawName, input) {
-  if (/(?:pull_request|pr_create|create_pr|gh_pr)/i.test(rawName || baseName)) return true;
-  if (SHELL_TOOLS.has(baseName)) {
-    const cmd = getShellCommand(input);
-    return /\b(?:gh\s+pr\s+(?:create|edit|ready|merge)|git\s+push|pr:(?:create|push|merge)|pnpm\s+pr:)\b/i.test(cmd);
+function isHarmlessGitPush(restArgs) {
+  if (
+    restArgs.includes('--dry-run') ||
+    restArgs.includes('-n') ||
+    restArgs.includes('--delete') ||
+    restArgs.includes('-d')
+  ) {
+    return true;
   }
+
+  // Collect positional args (remote + refspecs), skipping flags and flag values
+  const positionals = [];
+  const takesValue = new Set(['-o', '--push-option', '--receive-pack', '--exec', '--repo']);
+  for (let i = 0; i < restArgs.length; i += 1) {
+    const a = restArgs[i];
+    if (a === '--') {
+      positionals.push(...restArgs.slice(i + 1));
+      break;
+    }
+    if (a.startsWith('-')) {
+      if (takesValue.has(a) && restArgs[i + 1]) i += 1;
+      continue;
+    }
+    positionals.push(a);
+  }
+
+  // Deleting refspecs like `git push origin :old-branch` (all refspecs are deletions)
+  const refspecs = positionals.slice(1);
+  if (refspecs.length > 0 && refspecs.every((r) => r.startsWith(':') && r.length > 1)) {
+    return true;
+  }
+
+  // `--tags` is only harmless when no branch refspecs are also being pushed
+  if (restArgs.includes('--tags') && refspecs.length === 0) {
+    return true;
+  }
+
   return false;
+}
+
+/**
+ * Shared publication analyzer used by BOTH the Pre-Push Gate (`hook.mjs`) and runtime
+ * publication evidence selection (`guard.mjs`). Collects EVERY gated `git push` or
+ * `gh pr create` action, stripping leading redirections, removing shell line continuations,
+ * isolating subshells/pipelines/background lists, tracking `cd`/`pushd`/`popd`/`env -C`,
+ * and deferring relative `GIT_DIR`/`--git-dir`/`--work-tree` resolution until AFTER `-C`.
+ */
+export function analyzeShellPublications(
+  command,
+  initialCwd = process.cwd(),
+  depth = 0,
+  { initialUncertain = false } = {},
+) {
+  if (!command || typeof command !== 'string' || depth > 3) return { bypassed: false, actions: [] };
+
+  const events = parseShellSegmentsWithSubshells(command);
+  const dirTracker = createShellDirTracker({
+    initialCwd: initialCwd || process.cwd(),
+    initialUncertain,
+  });
+  let sawCommitInChain = false;
+  const actions = [];
+
+  for (const ev of events) {
+    if (ev.type === 'push') {
+      dirTracker.pushSubshell();
+      continue;
+    }
+    if (ev.type === 'pop') {
+      dirTracker.popSubshell();
+      continue;
+    }
+
+    const { stripped: seg } = parseQuoteAwareRedirections(stripHarmlessRedirects(ev.text));
+    const tokens = tokenizeSegment(seg);
+    if (tokens.length === 0) continue;
+
+    // Honor `COUNSEL_SKIP=1` / `COUNSEL_HOOK_DISABLED=1` prefix env vars and capture raw `GIT_DIR` / `GIT_WORK_TREE`
+    let envGitDir = null;
+    let envWorkTree = null;
+    for (let ti = 0; ti < tokens.length; ti += 1) {
+      const t = tokens[ti];
+      if (t === 'COUNSEL_SKIP=1' || t === 'COUNSEL_HOOK_DISABLED=1') return { bypassed: true, actions: [] };
+      if (t.startsWith('GIT_DIR=')) {
+        envGitDir = t.slice('GIT_DIR='.length);
+        continue;
+      }
+      if (t.startsWith('GIT_WORK_TREE=')) {
+        envWorkTree = t.slice('GIT_WORK_TREE='.length);
+        continue;
+      }
+      if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(t) || t === 'env' || t.endsWith('/env')) continue;
+      if (t.startsWith('-')) {
+        if ((t === '-u' || t === '-C' || t === '--chdir' || t === '-S') && tokens[ti + 1]) ti += 1;
+        continue;
+      }
+      break;
+    }
+
+    const { bin, args: restArgs, chdirs, chdirUncertain } = unwrapExecutableFromTokens(tokens);
+    if (!bin) continue;
+
+    if (bin === 'export' && restArgs.some((t) => t === 'COUNSEL_SKIP=1')) {
+      return { bypassed: true, actions: [] };
+    }
+
+    const { segCwd, segExplicitAbs, segUncertain } = dirTracker.resolveChdirs(chdirs, chdirUncertain);
+
+    if (dirTracker.applyBuiltin(bin, restArgs, { inPipeline: ev.inPipeline })) {
+      continue;
+    }
+
+    const baseBin = bin;
+
+    if (baseBin === 'sh' || baseBin === 'bash' || baseBin === 'zsh') {
+      for (let i = 0; i < restArgs.length - 1; i += 1) {
+        const flag = restArgs[i];
+        if (/^-[a-zA-Z]*c$/.test(flag)) {
+          const inner = analyzeShellPublications(restArgs[i + 1], segCwd, depth + 1, {
+            initialUncertain: segUncertain,
+          });
+          if (inner.bypassed) return { bypassed: true, actions: [] };
+          for (const act of inner.actions) {
+            actions.push({
+              ...act,
+              chainedWithCommit: act.chainedWithCommit || sawCommitInChain,
+              explicitAbsoluteDir: Boolean(act.explicitAbsoluteDir || (segExplicitAbs && !act.cwdUncertain)),
+              cwdUncertain: Boolean(act.cwdUncertain),
+            });
+          }
+          break;
+        }
+      }
+      continue;
+    }
+
+    if (baseBin === 'git') {
+      let gitCwd = segCwd;
+      let gitHasExplicitAbs = segExplicitAbs;
+      let gitCwdUncertain = segUncertain;
+      let rawGitDir = envGitDir;
+      let rawWorkTree = envWorkTree;
+      let subcmd = null;
+      let subIdx = -1;
+
+      for (let i = 0; i < restArgs.length; i += 1) {
+        const t = restArgs[i];
+        if (t === '-C' && restArgs[i + 1]) {
+          const expanded = expandShellDirToken(restArgs[i + 1]);
+          if (/[$`]/.test(expanded)) {
+            gitHasExplicitAbs = false;
+            gitCwdUncertain = true;
+          } else if (isAbsolute(expanded)) {
+            gitHasExplicitAbs = true;
+            gitCwdUncertain = false;
+            gitCwd = resolve(expanded);
+          } else {
+            gitCwd = resolve(gitCwd, expanded);
+          }
+          i += 1;
+          continue;
+        }
+        if (t.startsWith('-C') && t.length > 2) {
+          const expanded = expandShellDirToken(t.slice(2));
+          if (/[$`]/.test(expanded)) {
+            gitHasExplicitAbs = false;
+            gitCwdUncertain = true;
+          } else if (isAbsolute(expanded)) {
+            gitHasExplicitAbs = true;
+            gitCwdUncertain = false;
+            gitCwd = resolve(expanded);
+          } else {
+            gitCwd = resolve(gitCwd, expanded);
+          }
+          continue;
+        }
+        if (t === '--git-dir' && restArgs[i + 1]) {
+          rawGitDir = restArgs[i + 1];
+          i += 1;
+          continue;
+        }
+        if (t.startsWith('--git-dir=')) {
+          rawGitDir = t.slice('--git-dir='.length);
+          continue;
+        }
+        if (t === '--work-tree' && restArgs[i + 1]) {
+          rawWorkTree = restArgs[i + 1];
+          i += 1;
+          continue;
+        }
+        if (t.startsWith('--work-tree=')) {
+          rawWorkTree = t.slice('--work-tree='.length);
+          continue;
+        }
+        if ((t === '-c' || t === '--namespace' || t === '--super-prefix') && restArgs[i + 1]) {
+          i += 1;
+          continue;
+        }
+        if (t.startsWith('-')) continue;
+        subcmd = t;
+        subIdx = i;
+        break;
+      }
+
+      // Resolve relative `GIT_DIR` / `--git-dir` and `GIT_WORK_TREE` / `--work-tree` ONLY AFTER
+      // all `-C` flags have finalized `gitCwd` (matching Git's own evaluation order!).
+      let gitDirOverride = null;
+      let workTreeOverride = null;
+      if (rawGitDir !== null) {
+        const exp = expandShellDirToken(rawGitDir);
+        if (!exp || /[$`]/.test(exp)) {
+          gitHasExplicitAbs = false;
+          gitCwdUncertain = true;
+        } else if (isAbsolute(exp)) {
+          gitDirOverride = resolve(exp);
+          gitHasExplicitAbs = true;
+          gitCwdUncertain = false;
+        } else {
+          gitDirOverride = resolve(gitCwd, exp);
+        }
+      }
+      if (rawWorkTree !== null) {
+        const exp = expandShellDirToken(rawWorkTree);
+        if (!exp || /[$`]/.test(exp)) {
+          gitHasExplicitAbs = false;
+          gitCwdUncertain = true;
+        } else if (isAbsolute(exp)) {
+          workTreeOverride = resolve(exp);
+        } else {
+          workTreeOverride = resolve(gitCwd, exp);
+        }
+      }
+
+      if (subcmd === 'commit') {
+        sawCommitInChain = true;
+        continue;
+      }
+
+      if (subcmd === 'push') {
+        const rest = restArgs.slice(subIdx + 1);
+        if (isHarmlessGitPush(rest)) continue;
+
+        actions.push({
+          action: 'git push',
+          kind: 'push',
+          targetDir: gitCwd,
+          gitDirOverride,
+          workTreeOverride,
+          chainedWithCommit: sawCommitInChain,
+          explicitAbsoluteDir: gitHasExplicitAbs,
+          cwdUncertain: gitCwdUncertain,
+        });
+      }
+    }
+
+    if (baseBin === 'gh' && restArgs[0] === 'pr' && restArgs[1] === 'create') {
+      actions.push({
+        action: 'gh pr create',
+        kind: 'pr_create',
+        targetDir: segCwd,
+        chainedWithCommit: sawCommitInChain,
+        explicitAbsoluteDir: segExplicitAbs,
+        cwdUncertain: segUncertain,
+      });
+    }
+  }
+
+  return { bypassed: false, actions };
+}
+
+function isPublishOrPrAction(baseName, rawName, input, cwd = process.cwd()) {
+  if (/(?:pull_request|pr_create|create_pr|gh_pr)/i.test(rawName || baseName)) return true;
+  const cmd = SHELL_TOOLS.has(baseName)
+    ? getShellCommand(input)
+    : baseName === 'write_stdin'
+      ? String(typeof input?.chars === 'string' ? input.chars : typeof input?.input === 'string' ? input.input : '')
+      : '';
+  if (!cmd) return false;
+  if (/\b(?:gh\s+pr\s+(?:create|edit|ready|merge)|pr:(?:create|push|merge)|pnpm\s+pr:)\b/i.test(cmd)) {
+    return true;
+  }
+  return analyzeShellPublications(cmd, cwd || process.cwd()).actions.length > 0;
 }
 
 function reconcileTranscriptUserTurn(sessionId, activeTranscript, ledger, { homeDir, env }) {
@@ -3039,13 +3486,15 @@ function reconcileTranscriptUserTurn(sessionId, activeTranscript, ledger, { home
 }
 
 /**
- * Assembles split interactive `write_stdin` chunks per `execSessionId` WITHOUT mutating
- * persisted ledger state yet. Returns a `commit()` handle that callers invoke ONLY after
- * the complete PreToolUse pipeline (publication gate + runtime guard) permits the input.
+ * Assembles split interactive `write_stdin` chunks per `execSessionId` AND tracks the
+ * interactive shell's persistent working directory & `dirStack` across permitted complete
+ * lines WITHOUT mutating persisted ledger state yet. Returns a `commit()` handle that callers
+ * invoke ONLY after the complete PreToolUse pipeline permits the input.
  */
 export function prepareInteractiveStdin({
   event,
   toolInput,
+  fallbackCwd = null,
   homeDir = homedir(),
   env = process.env,
 }) {
@@ -3057,8 +3506,14 @@ export function prepareInteractiveStdin({
         : '';
   if (stdinChars === '') return null;
 
-  const hookSessionId =
-    event?.session_id || event?.sessionId || event?.conversation_id || event?.conversationId || 'default';
+  const baseCwd =
+    fallbackCwd ||
+    toolInput?.workdir ||
+    toolInput?.cwd ||
+    event?.cwd ||
+    (Array.isArray(event?.workspacePaths) ? event.workspacePaths[0] : null) ||
+    process.cwd();
+  const hookSessionId = resolveHookSessionId(event, baseCwd);
   const rawExecId = toolInput?.session_id ?? toolInput?.sessionId ?? toolInput?.process_id ?? toolInput?.processId;
   const execKey =
     rawExecId !== undefined && rawExecId !== null && String(rawExecId).trim()
@@ -3066,6 +3521,10 @@ export function prepareInteractiveStdin({
       : '_default';
   const ledger = readSessionLedger(hookSessionId, { homeDir, env });
   const prevPending = String(ledger.pendingStdinByExecSession?.[execKey] || '');
+  const savedDir = ledger.shellDirByExecSession?.[execKey] || null;
+  const initialShellCwd = savedDir ? savedDir.cwd : baseCwd;
+  const initialShellUncertain = Boolean(savedDir?.uncertain);
+  const initialDirStack = Array.isArray(savedDir?.dirStack) ? savedDir.dirStack.map((d) => ({ ...d })) : [];
 
   const hasControlEdit =
     /[\x1b\x08\x7f]/.test(stdinChars) &&
@@ -3074,23 +3533,82 @@ export function prepareInteractiveStdin({
         prevPending + stdinChars,
       ));
 
+  // Replay characters honoring `\r\n`, Ctrl-C/Ctrl-U line kills, and POSIX `\\\n` line continuations
+  // outside single quotes so `git pu\\\n` + `sh origin HEAD\n` stays buffered across chunks!
+  const isUnquotedContinuationAtEnd = (buf) => {
+    let quote = null;
+    let escaped = false;
+    for (let i = 0; i < buf.length; i += 1) {
+      const c = buf[i];
+      if (escaped) {
+        escaped = false;
+        continue;
+      }
+      if (c === '\\' && quote !== "'") {
+        escaped = true;
+        continue;
+      }
+      if (quote) {
+        if (c === quote) quote = null;
+        continue;
+      }
+      if (c === "'" || c === '"') quote = c;
+    }
+    return quote !== "'" && escaped;
+  };
+
   const normalizedChars = stdinChars.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
-  let assembledCommand = '';
+  let completedLines = '';
   let trailingPending = prevPending;
   for (const ch of normalizedChars) {
     if (ch === '\x03' || ch === '\x15') {
       trailingPending = '';
-      assembledCommand += '\n';
+      completedLines += '\n';
     } else if (ch === '\n') {
-      assembledCommand += `${trailingPending}\n`;
-      trailingPending = '';
+      if (isUnquotedContinuationAtEnd(trailingPending)) {
+        // Consume the trailing `\` and newline — the command continues on the next line/chunk!
+        trailingPending = trailingPending.slice(0, -1);
+      } else {
+        completedLines += `${trailingPending}\n`;
+        trailingPending = '';
+      }
     } else {
       trailingPending += ch;
     }
   }
-  if (trailingPending) {
-    assembledCommand += trailingPending;
+  const assembledCommand = trailingPending ? `${completedLines}${trailingPending}` : completedLines;
+
+  // Replay completed lines onto the persistent shell directory tracker so `cd ~/.config/counsel\n`
+  // followed by `rm guard.json\n` in a later `write_stdin` call resolves against `~/.config/counsel`!
+  const nextDirTracker = createShellDirTracker({
+    initialCwd: initialShellCwd || baseCwd,
+    initialUncertain: initialShellUncertain,
+    homeDir,
+  });
+  nextDirTracker.dirStack = initialDirStack;
+  if (completedLines.trim()) {
+    for (const ev of parseShellSegmentsWithSubshells(completedLines)) {
+      if (ev.type === 'push') {
+        nextDirTracker.pushSubshell();
+        continue;
+      }
+      if (ev.type === 'pop') {
+        nextDirTracker.popSubshell();
+        continue;
+      }
+      const { stripped } = parseQuoteAwareRedirections(stripHarmlessRedirects(ev.text));
+      const tokens = tokenizeSegment(stripped);
+      if (tokens.length > 0) {
+        const { bin, args } = unwrapExecutableFromTokens(tokens);
+        nextDirTracker.applyBuiltin(bin, args, { inPipeline: ev.inPipeline });
+      }
+    }
   }
+  const nextShellDir = {
+    cwd: nextDirTracker.cwd,
+    uncertain: Boolean(nextDirTracker.uncertain),
+    dirStack: nextDirTracker.dirStack.map((d) => ({ ...d })),
+  };
 
   let committed = false;
   const commit = () => {
@@ -3102,6 +3620,8 @@ export function prepareInteractiveStdin({
         cur.pendingStdinByExecSession = cur.pendingStdinByExecSession || {};
         if (trailingPending) cur.pendingStdinByExecSession[execKey] = trailingPending.slice(-4096);
         else delete cur.pendingStdinByExecSession[execKey];
+        cur.shellDirByExecSession = cur.shellDirByExecSession || {};
+        cur.shellDirByExecSession[execKey] = nextShellDir;
         return cur;
       },
       { homeDir, env },
@@ -3113,8 +3633,12 @@ export function prepareInteractiveStdin({
     execKey,
     prevPending,
     stdinChars,
+    completedLines,
     assembledCommand,
     trailingPending,
+    initialShellCwd,
+    initialShellUncertain,
+    nextShellDir,
     hasControlEdit,
     commit,
   };
@@ -3144,9 +3668,15 @@ export async function evaluatePreToolGuard(
   const isInteractiveStdin = !externalMcp && baseName === 'write_stdin';
   const ownStdinPrep =
     isInteractiveStdin && assembledStdin === undefined
-      ? prepareInteractiveStdin({ event, toolInput: input, homeDir, env })
+      ? prepareInteractiveStdin({ event, toolInput: input, fallbackCwd: cwd, homeDir, env })
       : null;
   const effectiveStdin = isInteractiveStdin ? (assembledStdin ?? ownStdinPrep) : null;
+  const effectiveCwd =
+    isInteractiveStdin && effectiveStdin
+      ? effectiveStdin.initialShellUncertain
+        ? null
+        : effectiveStdin.initialShellCwd || cwd
+      : cwd;
   const evalInput =
     isInteractiveStdin && effectiveStdin
       ? {
@@ -3166,7 +3696,7 @@ export async function evaluatePreToolGuard(
 
   const editPathsForRepo = EDIT_TOOLS.has(baseName) ? extractAllEditPaths(input) : [];
   const repoRoot =
-    resolveRepoRoot(cwd) ||
+    resolveRepoRoot(effectiveCwd || cwd) ||
     (editPathsForRepo[0] ? resolveRepoRoot(dirname(safeResolveRealPath(editPathsForRepo[0], cwd))) : null);
   const cfg = cfgOverride || loadGuardConfig({ repoRoot, homeDir, env });
   if (cfg.mode === 'off') {
@@ -3174,7 +3704,7 @@ export async function evaluatePreToolGuard(
   }
 
   // Layer 0: Deterministic fast-floor & read-only short-circuit (<0.5ms, zero disk I/O on truly read-only/recovery allows)
-  const det = classifyDeterministic({ rawName, baseName, input: evalInput, cwd, cfg, repoRoot, homeDir, env });
+  const det = classifyDeterministic({ rawName, baseName, input: evalInput, cwd: effectiveCwd, cfg, repoRoot, homeDir, env });
   if (det.action === 'allow' && LOCK_EXEMPT_ALLOW_SOURCES.has(det.by)) {
     return allowWithCommit('allow', '');
   }
@@ -3198,7 +3728,7 @@ export async function evaluatePreToolGuard(
       : '';
   const scriptInfo =
     !externalMcp && (SHELL_TOOLS.has(baseName) || isInteractiveStdin)
-      ? inspectReferencedScripts(cmd, cwd, 6000)
+      ? inspectReferencedScripts(cmd, effectiveCwd || cwd, 6000)
       : { summary: '', digests: [], cacheable: true };
   const rawScriptContent = scriptInfo.summary;
   const scriptCacheable = !isInteractiveStdin && scriptInfo.cacheable !== false;
@@ -3506,7 +4036,9 @@ export async function evaluatePreToolGuard(
     { homeDir, env },
   );
 
-  const includeRecentOutcomes = isPublishOrPrAction(baseName, rawName, input) && (ledger.toolEvents?.length || 0) > 0;
+  const includeRecentOutcomes =
+    isPublishOrPrAction(baseName, rawName, evalInput, effectiveCwd || cwd) &&
+    (ledger.toolEvents?.length || 0) > 0;
   const recentToolEvents = includeRecentOutcomes
     ? redactValue(ledger.toolEvents.slice(-8), extraRedactions)
     : undefined;
@@ -4333,7 +4865,7 @@ export async function evaluateStopGuard(
   }
 
   const cwd = event?.cwd || process.cwd();
-  const sessionId = event?.session_id || event?.sessionId || `cwd:${cwd}`;
+  const sessionId = resolveHookSessionId(event, cwd);
   const repoRoot = resolveRepoRoot(cwd);
   const cfg = cfgOverride || loadGuardConfig({ repoRoot, homeDir, env });
   if (cfg.mode === 'off') {
