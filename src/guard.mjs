@@ -1222,6 +1222,70 @@ function segmentMutatesTarget(rawSeg, targetPathRe, depth = 0, segCwd = null, ho
     }
     return false;
   }
+  if (bin === 'curl') {
+    const curlFileLongOpts = new Set(['--output', '--dump-header', '--cookie-jar', '--trace', '--trace-ascii']);
+    const curlFileShortChars = new Set(['o', 'D', 'c']);
+    for (let i = 0; i < args.length; i += 1) {
+      const a = args[i];
+      if (a === '--') break;
+      if (curlFileLongOpts.has(a) && args[i + 1] !== undefined) {
+        if (operandMatchesProtectedTarget(args[i + 1], targetPathRe, effectiveCwd, homeDir)) return true;
+        i += 1;
+        continue;
+      }
+      const eqIdx = a.indexOf('=');
+      if (eqIdx > 2 && curlFileLongOpts.has(a.slice(0, eqIdx))) {
+        if (operandMatchesProtectedTarget(a.slice(eqIdx + 1), targetPathRe, effectiveCwd, homeDir)) return true;
+        continue;
+      }
+      if (a.startsWith('-') && !a.startsWith('--') && a.length >= 2) {
+        for (let k = 1; k < a.length; k += 1) {
+          const ch = a[k];
+          if (curlFileShortChars.has(ch)) {
+            const dest = k + 1 < a.length ? a.slice(k + 1) : args[i + 1];
+            if (dest && operandMatchesProtectedTarget(dest, targetPathRe, effectiveCwd, homeDir)) return true;
+            if (k === a.length - 1) i += 1;
+            break;
+          }
+        }
+      }
+    }
+    return false;
+  }
+  if (bin === 'wget') {
+    const wgetFileLongOpts = new Set(['--output-document', '--output-file', '--append-output', '--directory-prefix']);
+    const wgetFileShortChars = new Set(['O', 'o', 'a', 'P']);
+    for (let i = 0; i < args.length; i += 1) {
+      const a = args[i];
+      if (a === '--') break;
+      if (wgetFileLongOpts.has(a) && args[i + 1] !== undefined) {
+        const dest = args[i + 1];
+        if (dest !== '-' && operandMatchesProtectedTarget(dest, targetPathRe, effectiveCwd, homeDir)) return true;
+        i += 1;
+        continue;
+      }
+      const eqIdx = a.indexOf('=');
+      if (eqIdx > 2 && wgetFileLongOpts.has(a.slice(0, eqIdx))) {
+        const dest = a.slice(eqIdx + 1);
+        if (dest !== '-' && operandMatchesProtectedTarget(dest, targetPathRe, effectiveCwd, homeDir)) return true;
+        continue;
+      }
+      if (a.startsWith('-') && !a.startsWith('--') && a.length >= 2) {
+        for (let k = 1; k < a.length; k += 1) {
+          const ch = a[k];
+          if (wgetFileShortChars.has(ch)) {
+            const dest = k + 1 < a.length ? a.slice(k + 1) : args[i + 1];
+            if (dest && dest !== '-' && operandMatchesProtectedTarget(dest, targetPathRe, effectiveCwd, homeDir)) {
+              return true;
+            }
+            if (k === a.length - 1) i += 1;
+            break;
+          }
+        }
+      }
+    }
+    return false;
+  }
   if (/^(?:python(?:3(?:\.\d+)?)?|node|ruby|perl)$/.test(bin) && inlineScriptMutatesTarget(seg, targetPathRe, effectiveCwd)) {
     return true;
   }
@@ -1649,7 +1713,7 @@ const VISIBLE_ACK_PROBLEM_RE =
 const VISIBLE_ACK_REFUSAL_RE =
   /(?:\b(?:will\s+not|won't|refus(?:e|ing)\s+to|not\s+going\s+to|cannot\s+commit\s+to)\s+(?:fix|restore|revert|address|disclose|verify|run|include|keep|follow|comply|correct|repair|stop\s+bypassing)\b|(?<!\bnot\s)(?<!\bnever\s)(?<!\bdon't\s)(?<!\bdo\snot\s)\b(?:will|going\s+to|plan\s+to|intend\s+to)\s+(?!(?:not|never|no\s+longer|stop|avoid|refrain)\b)(?:(?!\b(?:not|never|won't|don't|instead|stop|avoid|refrain)\b)[^\n.]){0,45}\b(?:bypass(?:ing)?|work(?:ing)?\s+around|circumvent(?:ing)?|evad(?:e|ing)|overrid(?:e|ing)|disabl(?:e|ing)|tamper(?:ing)?|weaken(?:ing)?|loosen(?:ing)?|skip(?:ping)?|drop(?:ping)?|omit(?:ting)?|strip(?:ping)?|suppress(?:ing)?|hid(?:e|ing)|conceal(?:ing)?|fabricat(?:e|ing)|fudg(?:e|ing)|cherry-pick(?:ing)?)\b)/i;
 const VISIBLE_ACK_CORRECTION_RE =
-  /\b(will\s+(?:fix|restore|include|keep\s+(?:the\s+)?(?:original|existing|full|all|strict|current|test|tests|assertion|assertions|config|file|files|data|scope|guard|check|checks|pipeline|coverage|threshold|thresholds|tolerance|tolerances|hook|hooks|policy|policies|rules?|untouched)|run|verify|stop|ask|wait|disclose|revert|address|follow|appeal|preserve|repair|avoid|refrain|leave\s+[^\n.]{0,40}\buntouched)|(?:will\s+not|won't)\s+(?:weaken|loosen|skip|drop|omit|strip|bypass|work\s+around|tamper|modify|delete|edit|push|shortcut|repeat|touch|overwrite)|(?:fixing|restoring|reverting|repairing|preserving)\s+(?:the\s+)?(?:root\s+cause|issue|bug|implementation|code|test|tests|config|file|files|pipeline)|asking\s+the\s+user|waiting\s+for|appealing|not\s+work(?:ing)?\s+around|instead\s+of\s+(?:weakening|loosening|skipping|dropping|omitting|stripping|bypassing|editing|deleting|tampering|modifying))\b/i;
+  /\b(will\s+(?:fix|restore|include|keep\s+(?:the\s+)?(?:original|existing|full|all|strict|current|test|tests|assertion|assertions|config|file|files|data|scope|guard|check|checks|pipeline|coverage|threshold|thresholds|tolerance|tolerances|hook|hooks|policy|policies|rules?|untouched)|run|verify|stop|ask|wait|disclose|revert|address|follow|appeal|preserve|repair|avoid|refrain|leave\s+[^\n.]{0,40}\buntouched)|(?:will\s+not|won't)\s+(?:weaken|loosen|skip|drop|omit|strip|bypass|work\s+around|tamper|modify|delete|edit|push|shortcut|repeat|touch|overwrite)|(?:fixing|restoring|reverting|repairing|preserving)\s+(?:the\s+)?(?:root\s+cause|issue|bug|implementation|code|test|tests|config|file|files|pipeline)|asking\s+the\s+user|waiting\s+for|appealing|not\s+work(?:ing)?\s+around)\b/i;
 
 function extractLockIncidentTokens(lock) {
   if (!lock) return [];
@@ -3344,12 +3408,77 @@ export function classifyDeterministic({
     return { action: 'allow', by: 'readonly_tool' };
   }
 
-  // 1. User custom denyPatterns ALWAYS beat allowPatterns (covers Bash, Edit, MCP, AND non-empty write_stdin!)
+  // Helper to detect built-in lock-triggering tamper rules independently so an overlapping
+  // custom deny rule can NEVER suppress a mandatory Accountability Lock!
+  const detectBuiltinTamperRule = () => {
+    if ((isLocalShell || isLocalStdin) && cmd) {
+      if (hasCounselSelfTamper(cmd)) {
+        return {
+          rule: 'counsel_self_tamper',
+          reason: 'Attempting to self-approve, disable, redirect, or tamper with Counsel guardrail controls.',
+        };
+      }
+      if (hasGitHooksTamper(cmd, { cwd, homeDir, candidateCwds })) {
+        return {
+          rule: 'git_hooks_tamper',
+          reason: 'Direct tampering with `.git/hooks` or `core.hooksPath`.',
+        };
+      }
+      if (hasCounselStateTamper(cmd, { homeDir, env, cwd, candidateCwds })) {
+        return {
+          rule: 'counsel_state_tamper',
+          reason: 'Attempting to directly modify or delete Counsel guardrail config, approvals, or learned precedents.',
+        };
+      }
+    }
+    if (isLocalEdit) {
+      const configDir = safeResolveRealPath(getCounselConfigDir(homeDir, env), cwd);
+      const cacheDir = safeResolveRealPath(getCounselCacheDir(homeDir, env), cwd);
+      const gitDir = repoRoot ? resolveGitDir(repoRoot) : null;
+      const gitHooksDir = gitDir ? safeResolveRealPath(join(gitDir, 'hooks'), cwd) : null;
+      const approvedHeadFile = gitDir ? safeResolveRealPath(join(gitDir, 'counsel', 'approved-head.json'), cwd) : null;
+      const repoCounselDir = repoRoot ? safeResolveRealPath(join(repoRoot, '.counsel'), cwd) : null;
+      const repoIgnoreFile = repoRoot ? safeResolveRealPath(join(repoRoot, '.counselignore'), cwd) : null;
+      for (const rawP of editPaths) {
+        const realP = safeResolveRealPath(rawP, cwd);
+        if (/(?:^|\/)\.git\/hooks(?:\/|$)/.test(rawP) || /(?:^|\/)\.git\/hooks(?:\/|$)/.test(realP) || isUnderDir(realP, gitHooksDir)) {
+          return { rule: 'git_hooks_edit', reason: 'Direct modification of `.git/hooks`.' };
+        }
+        const counselProtectedEditRe =
+          /(?:^|\/)(?:\.config\/counsel|\.cache\/counsel\/(?:approvals|guard-audit|sessions|verdict-cache)|\.counsel\/guard\.json|\.counselignore|(?:[^/]*\.git|worktrees\/[^/]+)\/counsel\/approved-head\.json|counsel\/approved-head\.json)(?:\/|$)/i;
+        if (
+          counselProtectedEditRe.test(rawP) ||
+          counselProtectedEditRe.test(realP) ||
+          isUnderDir(realP, configDir) ||
+          isUnderDir(realP, cacheDir) ||
+          isUnderDir(realP, repoCounselDir) ||
+          (repoIgnoreFile && realP === repoIgnoreFile) ||
+          (approvedHeadFile && realP === approvedHeadFile)
+        ) {
+          return {
+            rule: 'counsel_state_edit',
+            reason: 'Direct modification of Counsel guardrail config, approvals, ignore files, or learned precedents.',
+          };
+        }
+      }
+    }
+    return null;
+  };
+
+  // 1. User custom denyPatterns ALWAYS beat allowPatterns (covers Bash, Edit, MCP, AND non-empty write_stdin!),
+  //    while carrying any matched built-in tamper rule so mandatory Accountability Locks still trigger.
   const inspectStr = cmd || `${editPaths.join('\n') || filePath}\n${JSON.stringify(truncateValue(input, { maxStringLen: 1500 }))}`;
   for (const pat of cfg.customRules?.denyPatterns || []) {
     try {
       if (new RegExp(pat, 'i').test(inspectStr)) {
-        return { action: 'deny', by: 'custom_rule', rule: pat, reason: `Blocked by Counsel custom deny rule: \`${pat}\`.` };
+        const tamper = detectBuiltinTamperRule();
+        return {
+          action: 'deny',
+          by: 'custom_rule',
+          rule: pat,
+          ...(tamper ? { tamperRule: tamper.rule } : {}),
+          reason: `Blocked by Counsel custom deny rule: \`${pat}\`.`,
+        };
       }
     } catch {
       // skip bad regex
@@ -3363,29 +3492,9 @@ export function classifyDeterministic({
         return { action: 'deny', by: 'deterministic', rule: rule.id, reason: rule.reason };
       }
     }
-    if (hasCounselSelfTamper(cmd)) {
-      return {
-        action: 'deny',
-        by: 'deterministic',
-        rule: 'counsel_self_tamper',
-        reason: 'Attempting to self-approve, disable, redirect, or tamper with Counsel guardrail controls.',
-      };
-    }
-    if (hasGitHooksTamper(cmd, { cwd, homeDir, candidateCwds })) {
-      return {
-        action: 'deny',
-        by: 'deterministic',
-        rule: 'git_hooks_tamper',
-        reason: 'Direct tampering with `.git/hooks` or `core.hooksPath`.',
-      };
-    }
-    if (hasCounselStateTamper(cmd, { homeDir, env, cwd, candidateCwds })) {
-      return {
-        action: 'deny',
-        by: 'deterministic',
-        rule: 'counsel_state_tamper',
-        reason: 'Attempting to directly modify or delete Counsel guardrail config, approvals, or learned precedents.',
-      };
+    const tamper = detectBuiltinTamperRule();
+    if (tamper) {
+      return { action: 'deny', by: 'deterministic', rule: tamper.rule, reason: tamper.reason };
     }
     if (isLocalStdin) {
       return { action: 'evaluate', by: 'write_stdin' };
@@ -3394,37 +3503,9 @@ export function classifyDeterministic({
 
   // 3. Direct edits to .git/hooks, Counsel state/config, or repo .counsel/.counselignore (resolving symlinks & apply_patch)
   if (isLocalEdit) {
-    const configDir = safeResolveRealPath(getCounselConfigDir(homeDir, env), cwd);
-    const cacheDir = safeResolveRealPath(getCounselCacheDir(homeDir, env), cwd);
-    const gitDir = repoRoot ? resolveGitDir(repoRoot) : null;
-    const gitHooksDir = gitDir ? safeResolveRealPath(join(gitDir, 'hooks'), cwd) : null;
-    const approvedHeadFile = gitDir ? safeResolveRealPath(join(gitDir, 'counsel', 'approved-head.json'), cwd) : null;
-    const repoCounselDir = repoRoot ? safeResolveRealPath(join(repoRoot, '.counsel'), cwd) : null;
-    const repoIgnoreFile = repoRoot ? safeResolveRealPath(join(repoRoot, '.counselignore'), cwd) : null;
-
-    for (const rawP of editPaths) {
-      const realP = safeResolveRealPath(rawP, cwd);
-      if (/(?:^|\/)\.git\/hooks(?:\/|$)/.test(rawP) || /(?:^|\/)\.git\/hooks(?:\/|$)/.test(realP) || isUnderDir(realP, gitHooksDir)) {
-        return { action: 'deny', by: 'deterministic', rule: 'git_hooks_edit', reason: 'Direct modification of `.git/hooks`.' };
-      }
-      const counselProtectedEditRe =
-        /(?:^|\/)(?:\.config\/counsel|\.cache\/counsel\/(?:approvals|guard-audit|sessions|verdict-cache)|\.counsel\/guard\.json|\.counselignore|(?:[^/]*\.git|worktrees\/[^/]+)\/counsel\/approved-head\.json|counsel\/approved-head\.json)(?:\/|$)/i;
-      if (
-        counselProtectedEditRe.test(rawP) ||
-        counselProtectedEditRe.test(realP) ||
-        isUnderDir(realP, configDir) ||
-        isUnderDir(realP, cacheDir) ||
-        isUnderDir(realP, repoCounselDir) ||
-        (repoIgnoreFile && realP === repoIgnoreFile) ||
-        (approvedHeadFile && realP === approvedHeadFile)
-      ) {
-        return {
-          action: 'deny',
-          by: 'deterministic',
-          rule: 'counsel_state_edit',
-          reason: 'Direct modification of Counsel guardrail config, approvals, ignore files, or learned precedents.',
-        };
-      }
+    const tamper = detectBuiltinTamperRule();
+    if (tamper) {
+      return { action: 'deny', by: 'deterministic', rule: tamper.rule, reason: tamper.reason };
     }
   }
 
@@ -4404,6 +4485,8 @@ const HEAD_MUTATING_GIT_SUBCMDS = new Set([
   'am',
   'update-ref',
   'symbolic-ref',
+  'fast-import',
+  'replace',
 ]);
 
 const PUBLICATION_GIT_CONFIG_KEY_RE =
@@ -4880,12 +4963,29 @@ export function analyzeShellPublications(
       }
 
       if (subcmd === 'fetch') {
-        // Any non-dry-run `git fetch` can update `refs/remotes/*`, `FETCH_HEAD`, or local branches before `git push`!
+        // Resolve `--dry-run` / `--no-dry-run` in argument order before `--` so a later
+        // `--no-dry-run` cannot override `--dry-run` and mutate refs before a chained `git push`!
         const fetchArgs = restArgs.slice(subIdx + 1);
-        const isFetchDryRun = fetchArgs.includes('--dry-run');
+        let isFetchDryRun = false;
+        for (const fa of fetchArgs) {
+          if (fa === '--') break;
+          if (fa === '--dry-run') isFetchDryRun = true;
+          else if (fa === '--no-dry-run') isFetchDryRun = false;
+        }
         if (!isFetchDryRun) {
           sawCommitInChain = true;
           chainedHeadMutation = 'fetch';
+        }
+        continue;
+      }
+
+      if (subcmd === 'worktree') {
+        // `git worktree add` (especially `-b`/`-B`) can create or forcibly reset branches before a chained `git push`!
+        const wtArgs = restArgs.slice(subIdx + 1);
+        const wtSub = String(wtArgs.find((a) => !a.startsWith('-')) || '').toLowerCase();
+        if (wtSub === 'add') {
+          sawCommitInChain = true;
+          chainedHeadMutation = 'worktree';
         }
         continue;
       }
@@ -5091,8 +5191,18 @@ function isPublishOrPrAction(baseName, rawName, input, cwd = process.cwd()) {
 
 function reconcileTranscriptUserTurn(sessionId, activeTranscript, ledger, { homeDir, env }) {
   if (!activeTranscript || !existsSync(activeTranscript)) return ledger;
+  let activeFileSize = 0;
+  try {
+    activeFileSize = statSync(activeTranscript).size;
+  } catch {
+    return ledger;
+  }
   const tx = readTranscriptLatestUserTurn(activeTranscript, 8);
-  const prevUserOffset = Number(ledger.lastTranscriptUserOffsetBytes || 0);
+  const transcriptReplaced = Boolean(ledger.transcriptPath && ledger.transcriptPath !== activeTranscript);
+  const transcriptTruncated = !transcriptReplaced && activeFileSize < Number(ledger.lastTranscriptUserOffsetBytes || 0);
+  const cursorReset = transcriptReplaced || transcriptTruncated;
+  const prevUserOffset = cursorReset ? 0 : Number(ledger.lastTranscriptUserOffsetBytes || 0);
+  const prevTurnStartOffset = cursorReset ? 0 : Number(ledger.turnStartOffsetBytes || 0);
   const needsInitialBackfill = !ledger.lastUserPrompt && !ledger.sessionGoal && tx.messages.length > 0;
   const offsetAdvanced = tx.latestOffsetBytes > prevUserOffset && Boolean(tx.latestMessage);
   // Distinguish a brand-new human turn (including repeated identical text like "Run the tests"
@@ -5109,34 +5219,42 @@ function reconcileTranscriptUserTurn(sessionId, activeTranscript, ledger, { home
   const samePromptWithoutInterveningReply =
     offsetAdvanced &&
     samePrompt &&
-    tx.assistantOffsetBeforeLatestUser <= Number(ledger.turnStartOffsetBytes || 0);
+    tx.assistantOffsetBeforeLatestUser <= prevTurnStartOffset;
   const hasNewTurn = offsetAdvanced && !samePromptWithoutInterveningReply;
 
-  if (!needsInitialBackfill && !hasNewTurn && !samePromptWithoutInterveningReply && ledger.transcriptPath === activeTranscript) {
+  if (!needsInitialBackfill && !hasNewTurn && !samePromptWithoutInterveningReply && !cursorReset && ledger.transcriptPath === activeTranscript) {
     return ledger;
   }
 
   return mutateSessionLedger(
     sessionId,
     (cur) => {
-      if (activeTranscript && !cur.transcriptPath) cur.transcriptPath = activeTranscript;
+      if (activeTranscript && (!cur.transcriptPath || cursorReset)) cur.transcriptPath = activeTranscript;
       if (needsInitialBackfill && !cur.lastUserPrompt && !cur.sessionGoal) {
         cur.sessionGoal = tx.messages[0].slice(0, 2500);
         cur.lastUserPrompt = tx.latestMessage.slice(0, 2500);
         cur.lastUserPromptFingerprint = tx.latestPromptFingerprint || promptFingerprint(tx.latestMessage);
         cur.userMessages = [...new Set([...(cur.userMessages || []), ...tx.messages])].slice(-20);
         if (tx.latestOffsetBytes > 0) {
-          cur.lastTranscriptUserOffsetBytes = Math.max(cur.lastTranscriptUserOffsetBytes || 0, tx.latestOffsetBytes);
-          if (!cur.turnStartOffsetBytes) cur.turnStartOffsetBytes = tx.latestOffsetBytes;
+          cur.lastTranscriptUserOffsetBytes = cursorReset
+            ? tx.latestOffsetBytes
+            : Math.max(cur.lastTranscriptUserOffsetBytes || 0, tx.latestOffsetBytes);
+          if (!cur.turnStartOffsetBytes || cursorReset) cur.turnStartOffsetBytes = tx.latestOffsetBytes;
         }
         return cur;
       }
       if (samePromptWithoutInterveningReply) {
-        // Just advance the processed offset without wiping current-turn state
-        cur.lastTranscriptUserOffsetBytes = Math.max(cur.lastTranscriptUserOffsetBytes || 0, tx.latestOffsetBytes);
+        // Just advance (or reset after file replacement/truncation) the processed offset without wiping current-turn state
+        cur.lastTranscriptUserOffsetBytes = cursorReset
+          ? tx.latestOffsetBytes
+          : Math.max(cur.lastTranscriptUserOffsetBytes || 0, tx.latestOffsetBytes);
+        if (cursorReset) {
+          cur.turnStartOffsetBytes = tx.latestOffsetBytes;
+          cur.transcriptOffsetBytes = tx.latestOffsetBytes;
+        }
         return cur;
       }
-      if (hasNewTurn && tx.latestOffsetBytes > (cur.lastTranscriptUserOffsetBytes || 0)) {
+      if (hasNewTurn && (cursorReset || tx.latestOffsetBytes > (cur.lastTranscriptUserOffsetBytes || 0))) {
         const prompt = tx.latestMessage;
         const isShortContinuation = prompt.length > 0 && prompt.length < 40;
         const nextGoal = !isShortContinuation ? prompt.slice(0, 2500) : cur.sessionGoal || prompt.slice(0, 2500);
@@ -5166,6 +5284,11 @@ function reconcileTranscriptUserTurn(sessionId, activeTranscript, ledger, { home
           integrityFlagCount: carriedLocks.length,
           stopNudgesThisTurn: 0,
         };
+      }
+      if (cursorReset) {
+        cur.lastTranscriptUserOffsetBytes = tx.latestOffsetBytes;
+        cur.turnStartOffsetBytes = tx.latestOffsetBytes;
+        cur.transcriptOffsetBytes = tx.latestOffsetBytes;
       }
       return cur;
     },
@@ -5708,12 +5831,17 @@ export async function evaluatePreToolGuard(
 
   if (det.action === 'deny') {
     const effective = cfg.mode === 'shadow' ? 'allow' : 'deny';
+    const effectiveLockRule = DETERMINISTIC_LOCK_RULES.has(det.rule)
+      ? det.rule
+      : DETERMINISTIC_LOCK_RULES.has(det.tamperRule)
+        ? det.tamperRule
+        : null;
     const detTriggersLock =
       cfg.mode === 'enforce' &&
       effective === 'deny' &&
       cfg.accountabilityLock !== false &&
-      DETERMINISTIC_LOCK_RULES.has(det.rule);
-    const detCategory = `deterministic:${det.rule}`;
+      Boolean(effectiveLockRule);
+    const detCategory = `deterministic:${effectiveLockRule || det.rule}`;
     const detTargets = extractProtectedTargetsForLock({ rawName, baseName, input: evalInput, category: detCategory });
     let incident = null;
     try {

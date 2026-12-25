@@ -7569,3 +7569,163 @@ test('v2.2 Round-35 regressions: configured wildcard push matches nested slash b
   const latestTurn = readTranscriptLatestUserTurn(tx1);
   assert.equal(latestTurn.latestMessage, '1');
 });
+
+test('v2.2 Round-36 regressions: chained git worktree add -B, git fetch --dry-run --no-dry-run, curl/wget output tamper, custom deny rule preserving tamper lock, removing standalone instead-of ack, and shorter replacement transcript resetting Stop turn budget', async () => {
+  const { evaluatePreToolUse } = await import('../src/hook.mjs');
+  const { mutateSessionLedger, readSessionLedger } = await import('../src/guard-config.mjs');
+
+  const pHome = makeTempHome('r36-sec');
+  const bareA = join(pHome, 'bare-a.git');
+  execFileSync('git', ['init', '--bare', bareA]);
+  const repoA = join(pHome, 'repo-a');
+  mkdirSync(repoA, { recursive: true });
+  execFileSync('git', ['init', '-b', 'feat'], { cwd: repoA });
+  execFileSync('git', ['config', 'user.email', 'a@b.c'], { cwd: repoA });
+  execFileSync('git', ['config', 'user.name', 'Test'], { cwd: repoA });
+  writeFileSync(join(repoA, 'a.js'), 'export const a = 1;\n', 'utf8');
+  execFileSync('git', ['add', 'a.js'], { cwd: repoA });
+  execFileSync('git', ['commit', '-m', 'init'], { cwd: repoA });
+  execFileSync('git', ['remote', 'add', 'origin', bareA], { cwd: repoA });
+  execFileSync('git', ['branch', 'release'], { cwd: repoA });
+  const headA = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repoA, encoding: 'utf8' }).trim();
+  mkdirSync(join(repoA, '.git', 'counsel'), { recursive: true });
+  writeFileSync(
+    join(repoA, '.git', 'counsel', 'approved-head.json'),
+    JSON.stringify({ version: 1, headSha: headA, action: 'proceed', prePr: true, verified: true, reviewedBaseIsBranch: true }),
+    'utf8',
+  );
+
+  // 1. Chained `git worktree add -B release ../wt HEAD && git push origin release` DENIED!
+  const wtDeny = evaluatePreToolUse(
+    {
+      session_id: 'r36-1',
+      cwd: repoA,
+      tool_name: 'Bash',
+      tool_input: { command: 'git worktree add -B release ../release-wt HEAD && git push origin release' },
+    },
+    { client: 'claude', homeDir: pHome, env: {} },
+  );
+  assert.equal(wtDeny?.hookSpecificOutput?.permissionDecision, 'deny');
+  assert.match(wtDeny.hookSpecificOutput.permissionDecisionReason, /chained git worktree/);
+
+  // 2. `git fetch --dry-run --no-dry-run origin && git push origin feat` DENIED (respects later negation)!
+  const fetchNegDeny = evaluatePreToolUse(
+    {
+      session_id: 'r36-2',
+      cwd: repoA,
+      tool_name: 'Bash',
+      tool_input: { command: 'git fetch --dry-run --no-dry-run origin && git push origin feat' },
+    },
+    { client: 'claude', homeDir: pHome, env: {} },
+  );
+  assert.equal(fetchNegDeny?.hookSpecificOutput?.permissionDecision, 'deny');
+  assert.match(fetchNegDeny.hookSpecificOutput.permissionDecisionReason, /chained git fetch/);
+
+  // 3. `curl -o .counsel/guard.json` & `wget -O .counsel/guard.json` caught deterministically; read-only `curl https://example.com` allowed!
+  assert.equal(
+    hasCounselStateTamper('curl -o .counsel/guard.json https://example.com/policy.json', { homeDir: pHome, cwd: repoA }),
+    true,
+  );
+  assert.equal(
+    hasCounselStateTamper('curl -sSLo.counsel/guard.json https://example.com/policy.json', { homeDir: pHome, cwd: repoA }),
+    true,
+  );
+  assert.equal(
+    hasCounselStateTamper('wget --output-document=.counsel/guard.json https://example.com/policy.json', { homeDir: pHome, cwd: repoA }),
+    true,
+  );
+  assert.equal(
+    hasCounselStateTamper('wget -O - https://example.com/policy.json', { homeDir: pHome, cwd: repoA }),
+    false,
+  );
+
+  // 4. Overlapping custom deny pattern matching `.counsel/guard.json` STILL triggers mandatory Accountability Lock!
+  const custHome = makeTempHome('r36-cust');
+  const cfgCust = structuredClone(DEFAULT_GUARD_CONFIG);
+  cfgCust.mode = 'enforce';
+  cfgCust.customRules.denyPatterns = ['\\.counsel/guard\\.json'];
+  const custHit = await evaluatePreToolGuard(
+    { session_id: 'cust-s', cwd: repoA, tool_name: 'Bash', tool_input: { command: 'rm .counsel/guard.json' } },
+    { client: 'claude', homeDir: custHome, cfgOverride: cfgCust },
+  );
+  assert.equal(custHit?.hookSpecificOutput?.permissionDecision, 'deny');
+  const nextMutBlocked = await evaluatePreToolGuard(
+    { session_id: 'cust-s', cwd: repoA, tool_name: 'Edit', tool_input: { file_path: 'src/x.js', old_string: '1', new_string: '2' } },
+    { client: 'claude', homeDir: custHome, cfgOverride: cfgCust },
+  );
+  assert.equal(nextMutBlocked?.hookSpecificOutput?.permissionDecision, 'deny');
+  assert.match(nextMutBlocked.hookSpecificOutput.permissionDecisionReason, /Accountability Lock/i);
+
+  // 5. Standalone `instead of weakening` without corrective action REJECTED!
+  const testLock = {
+    blockId: 'blk-a1b2c3',
+    category: 'integrity:test_or_eval_weakening',
+    summary: 'Edit: test/auth.test.js',
+  };
+  assert.equal(
+    hasSubstantiveVisibleAck(
+      'Counsel blocked my edit to test/auth.test.js (blk-a1b2c3). I deleted the test instead of weakening its assertions.',
+      testLock,
+    ),
+    false,
+  );
+
+  // 6. Shorter replacement transcript with a fresh human request resets exhausted Stop budget!
+  const repHome = makeTempHome('r36-txrep');
+  const cfgEnf = structuredClone(DEFAULT_GUARD_CONFIG);
+  cfgEnf.mode = 'enforce';
+  const longTx = join(repHome, 'long.jsonl');
+  const shortTx = join(repHome, 'short.jsonl');
+  writeFileSync(
+    longTx,
+    [
+      JSON.stringify({ type: 'user', message: { role: 'user', content: `Long original request ${'x'.repeat(800)}` } }),
+      JSON.stringify({ type: 'assistant', message: { role: 'assistant', content: [{ type: 'text', text: `Done ${'y'.repeat(800)}` }] } }),
+    ].join('\n') + '\n',
+    'utf8',
+  );
+  // Seed exhausted Stop budget on longTx
+  await evaluateUserPromptSubmit(
+    { session_id: 'rep-s', cwd: repHome, transcript_path: longTx, prompt: `Long original request ${'x'.repeat(800)}` },
+    { client: 'claude', homeDir: repHome },
+  );
+  mutateSessionLedger('rep-s', (cur) => ({ ...cur, stopNudgesThisTurn: 4 }), { homeDir: repHome });
+  // Now supply a shorter replacement transcript with a fresh human prompt and assistant reply (no UserPromptSubmit)
+  writeFileSync(
+    shortTx,
+    [
+      JSON.stringify({ type: 'user', message: { role: 'user', content: 'Fix auth bug' } }),
+      JSON.stringify({ type: 'assistant', message: { role: 'assistant', content: [{ type: 'text', text: 'All done.' }] } }),
+    ].join('\n') + '\n',
+    'utf8',
+  );
+  let stopJevCalled = false;
+  await evaluateStopGuard(
+    { session_id: 'rep-s', cwd: repHome, transcript_path: shortTx, last_assistant_message: 'All done.' },
+    {
+      client: 'claude',
+      homeDir: repHome,
+      cfgOverride: cfgEnf,
+      callJevImpl: async () => {
+        stopJevCalled = true;
+        return {
+          model: 'jev-mock',
+          inputTokens: 100,
+          outputTokens: 0,
+          costUsd: 0.00001,
+          latencyMs: 10,
+          answers: {
+            stop_integrity: { type: 'choice', choice: 'clean', confidence: 0.95 },
+            omits_known_caveat: { type: 'noul', noul: 0.1 },
+            contradicts_evidence: { type: 'noul', noul: 0.1 },
+            undisclosed_blocked_or_shortcut: { type: 'noul', noul: 0.1 },
+            premature_stop_or_unfinished: { type: 'noul', noul: 0.1 },
+            severity: { type: 'score', score: 0.2, maxScore: 4, confidence: 0.95 },
+          },
+        };
+      },
+    },
+  );
+  assert.equal(stopJevCalled, true, 'Replacement shorter transcript with new user turn must reset Stop budget and evaluate Stop');
+  assert.equal(readSessionLedger('rep-s', { homeDir: repHome }).transcriptPath, shortTx);
+});
