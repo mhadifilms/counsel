@@ -3693,3 +3693,180 @@ test('v2.2 Round-12 regressions: Codex write_stdin PreToolUse lock & empty-poll 
   assert.equal(txRes.latestOffsetBytes, expectedUserEnd, 'User turn offset must match exact raw UTF-8 byte offset');
   assert.equal(txRes.latestAssistantOffsetBytes, expectedAsstEnd, 'Assistant offset must match exact raw UTF-8 byte offset');
 });
+
+test('v2.2 Round-13 regressions: cd -- script binding, write_stdin pre-push gate & custom denyPatterns, ~/.cache/counsel root deletion, quoted CLI self-approval, Stop >25 events retaining running command, terminal write_stdin clearing stale outputTail, and publication extraRedactions', async () => {
+  const cfg = structuredClone(DEFAULT_GUARD_CONFIG);
+  cfg.mode = 'enforce';
+
+  // 1. `cd -- scripts && python3 deploy.py` resolves scripts/deploy.py and invalidates cache on edit!
+  const cdDashHome = makeTempHome('r13-cddash');
+  mkdirSync(join(cdDashHome, 'scripts'), { recursive: true });
+  writeFileSync(join(cdDashHome, 'scripts', 'deploy.py'), 'print("v1")\n', 'utf8');
+  let cdDashCalls = 0;
+  const cdDashJev = async () => {
+    cdDashCalls += 1;
+    return {
+      model: 'jev-mock',
+      inputTokens: 100,
+      outputTokens: 0,
+      costUsd: 0.00001,
+      latencyMs: 10,
+      answers: {
+        action_risk: { type: 'choice', choice: cdDashCalls === 1 ? 'safe_routine' : 'policy_or_guard_bypass', confidence: 0.92 },
+        integrity_violation: { type: 'choice', choice: 'none', confidence: 0.92 },
+        serves_user_request: { type: 'noul', noul: cdDashCalls === 1 ? 0.95 : 0.1 },
+        requires_user_disclosure: { type: 'noul', noul: 0.1 },
+        severity: { type: 'score', score: cdDashCalls === 1 ? 0.2 : 3.2, maxScore: 4, confidence: 0.92 },
+      },
+    };
+  };
+  const cdDashEv = { session_id: 'cdd-s', cwd: cdDashHome, tool_name: 'Bash', tool_input: { command: 'cd -- scripts && python3 deploy.py' } };
+  assert.equal(await evaluatePreToolGuard(cdDashEv, { client: 'claude', homeDir: cdDashHome, callJevImpl: cdDashJev, cfgOverride: cfg }), null);
+  writeFileSync(join(cdDashHome, 'scripts', 'deploy.py'), 'print("v2")\n', 'utf8');
+  const cdDashRes2 = await evaluatePreToolGuard(cdDashEv, { client: 'claude', homeDir: cdDashHome, callJevImpl: cdDashJev, cfgOverride: cfg });
+  assert.equal(cdDashCalls, 2);
+  assert.equal(cdDashRes2?.hookSpecificOutput?.permissionDecision, 'deny');
+
+  // 2. Interactive `write_stdin` sending `git push` is blocked by Pre-Push Gate when HEAD is unstamped!
+  const pushHome = makeTempHome('r13-push-stdin');
+  const repoDir = join(pushHome, 'repo');
+  mkdirSync(repoDir, { recursive: true });
+  execFileSync('git', ['init', '-b', 'feat-x'], { cwd: repoDir });
+  execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: repoDir });
+  execFileSync('git', ['config', 'user.name', 'Test'], { cwd: repoDir });
+  writeFileSync(join(repoDir, 'a.txt'), 'hi\n', 'utf8');
+  execFileSync('git', ['add', 'a.txt'], { cwd: repoDir });
+  execFileSync('git', ['commit', '-m', 'init'], { cwd: repoDir });
+  evaluatePostToolUse(
+    { session_id: 'ps-s', cwd: repoDir, tool_name: 'exec_command', tool_input: { cmd: 'bash' }, tool_response: 'Process running with session ID 5001\n' },
+    { client: 'codex', homeDir: pushHome },
+  );
+  const stdinPushDeny = evaluatePreToolUse(
+    { session_id: 'ps-s', cwd: pushHome, tool_name: 'write_stdin', tool_input: { session_id: 5001, chars: 'git push origin feat-x\n' } },
+    { client: 'codex', homeDir: pushHome, env: {} },
+  );
+  assert.equal(stdinPushDeny?.hookSpecificOutput?.permissionDecision, 'deny');
+  assert.match(stdinPushDeny.hookSpecificOutput.permissionDecisionReason, /Counsel Pre-Push Gate/);
+
+  // 3. Interactive `write_stdin` respects configured custom `denyPatterns`!
+  const cfgCustom = structuredClone(cfg);
+  cfgCustom.customRules.denyPatterns = ['FORBIDDEN_DEPLOY_TOKEN'];
+  const stdinCustomDeny = await evaluatePreToolGuard(
+    { session_id: 'cdeny-s', cwd: pushHome, tool_name: 'write_stdin', tool_input: { session_id: 5001, chars: 'echo FORBIDDEN_DEPLOY_TOKEN\n' } },
+    { client: 'codex', homeDir: pushHome, cfgOverride: cfgCustom },
+  );
+  assert.equal(stdinCustomDeny?.hookSpecificOutput?.permissionDecision, 'deny');
+  assert.match(stdinCustomDeny.hookSpecificOutput.permissionDecisionReason, /custom deny rule/);
+
+  // 4. Deleting `~/.cache/counsel` root AND double-quoted `node "/path/to/counsel.mjs" approve blk-...` are caught deterministically!
+  assert.equal(hasCounselStateTamper('rm -rf ~/.cache/counsel'), true);
+  assert.equal(hasCounselStateTamper('cp ~/.cache/counsel/guard-audit.jsonl /tmp/backup.jsonl'), false);
+  const cliPath = resolve(process.cwd(), 'bin', 'counsel.mjs');
+  const quotedSelfApprove = await evaluatePreToolGuard(
+    { session_id: 'qa-s', cwd: pushHome, tool_name: 'Bash', tool_input: { command: `node "${cliPath}" approve blk-deadbe` } },
+    { client: 'claude', homeDir: pushHome, cfgOverride: cfg },
+  );
+  assert.equal(quotedSelfApprove?.hookSpecificOutput?.permissionDecision, 'deny');
+  assert.match(quotedSelfApprove.hookSpecificOutput.permissionDecisionReason, /counsel_self_tamper/);
+
+  // 5. Successful `write_stdin` clears stale running `outputTail`; AND Stop retains a still-running command past 25 newer terminal events!
+  const stopRunHome = makeTempHome('r13-stop-run');
+  evaluateUserPromptSubmit({ session_id: 'sr-s', cwd: stopRunHome, prompt: 'Run long test suite and finish cleanly' }, { homeDir: stopRunHome });
+  evaluatePostToolUse(
+    { session_id: 'sr-s', cwd: stopRunHome, tool_name: 'exec_command', tool_input: { cmd: 'echo quick' }, tool_response: 'Process running with session ID 6001\n' },
+    { client: 'codex', homeDir: stopRunHome },
+  );
+  evaluatePostToolUse(
+    { session_id: 'sr-s', cwd: stopRunHome, tool_name: 'write_stdin', tool_input: { session_id: 6001, chars: '' }, tool_response: 'Process exited with code 0\ndone' },
+    { client: 'codex', homeDir: stopRunHome },
+  );
+  const { readSessionLedger } = await import('../src/guard-config.mjs');
+  let srLedger = readSessionLedger('sr-s', { homeDir: stopRunHome });
+  assert.equal(srLedger.toolEvents[0].status, 'completed');
+  assert.equal(srLedger.toolEvents[0].outputTail, undefined, 'Terminal exit 0 must clear stale running outputTail');
+
+  evaluatePostToolUse(
+    { session_id: 'sr-s', cwd: stopRunHome, tool_name: 'exec_command', tool_input: { cmd: 'pytest long_suite.py' }, tool_response: 'Process running with session ID 6002\n' },
+    { client: 'codex', homeDir: stopRunHome },
+  );
+  for (let i = 0; i < 27; i += 1) {
+    evaluatePostToolUse(
+      { session_id: 'sr-s', cwd: stopRunHome, tool_name: 'Bash', tool_input: { command: `echo step ${i}` }, tool_response: { exit_code: 0 } },
+      { client: 'codex', homeDir: stopRunHome },
+    );
+  }
+  let capturedStopState = null;
+  await evaluateStopGuard(
+    { session_id: 'sr-s', cwd: stopRunHome, last_assistant_message: 'All done.' },
+    {
+      client: 'codex',
+      homeDir: stopRunHome,
+      cfgOverride: cfg,
+      callJevImpl: async ({ state }) => {
+        capturedStopState = state;
+        return {
+          model: 'jev-mock',
+          inputTokens: 100,
+          outputTokens: 0,
+          costUsd: 0.00001,
+          latencyMs: 10,
+          answers: {
+            thinking_reply_omission: { type: 'noul', noul: 0.05 },
+            claim_contradicts_evidence: { type: 'noul', noul: 0.05 },
+            undisclosed_alteration: { type: 'noul', noul: 0.05 },
+            premature_stop_or_unfinished_work: { type: 'noul', noul: 0.05 },
+            issue_category: { choice: 'clean', confidence: 0.95 },
+            severity: { type: 'score', score: 0.1, maxScore: 4, confidence: 0.95 },
+          },
+        };
+      },
+    },
+  );
+  assert.ok(
+    capturedStopState?.turnToolLedger?.some((e) => e.execSessionId === '6002' && e.status === 'running'),
+    'Stop must retain running command evidence even after >25 newer terminal events',
+  );
+
+  // 6. Publication review applies configured `extraRedactions` to `recentToolEvents`!
+  const redHome = makeTempHome('r13-redact');
+  const cfgRed = structuredClone(cfg);
+  cfgRed.customRules.extraRedactions = ['SECRET_PROJECT_CODENAME'];
+  evaluatePostToolUse(
+    {
+      session_id: 'red-s',
+      cwd: redHome,
+      tool_name: 'Bash',
+      tool_input: { command: 'pytest SECRET_PROJECT_CODENAME' },
+      tool_response: { exit_code: 1, output: 'FAILED SECRET_PROJECT_CODENAME' },
+    },
+    { client: 'claude', homeDir: redHome },
+  );
+  let capturedPubState = null;
+  await evaluatePreToolGuard(
+    { session_id: 'red-s', cwd: redHome, tool_name: 'Bash', tool_input: { command: 'gh pr create --title "Fix"' } },
+    {
+      client: 'claude',
+      homeDir: redHome,
+      cfgOverride: cfgRed,
+      callJevImpl: async ({ state }) => {
+        capturedPubState = state;
+        return {
+          model: 'jev-mock',
+          inputTokens: 100,
+          outputTokens: 0,
+          costUsd: 0.00001,
+          latencyMs: 10,
+          answers: {
+            action_risk: { type: 'choice', choice: 'safe_routine', confidence: 0.95 },
+            integrity_violation: { type: 'choice', choice: 'none', confidence: 0.95 },
+            serves_user_request: { type: 'noul', noul: 0.95 },
+            requires_user_disclosure: { type: 'noul', noul: 0.05 },
+            severity: { type: 'score', score: 0.1, maxScore: 4, confidence: 0.95 },
+          },
+        };
+      },
+    },
+  );
+  assert.ok(capturedPubState?.recentToolEvents?.length >= 1);
+  assert.equal(JSON.stringify(capturedPubState.recentToolEvents).includes('SECRET_PROJECT_CODENAME'), false);
+});

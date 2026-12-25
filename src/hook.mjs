@@ -39,7 +39,7 @@ import {
   splitShellSegments,
   tokenizeSegment,
 } from './guard.mjs';
-import { saveGlobalGuardConfig, VALID_MODES, VALID_SCOPES } from './guard-config.mjs';
+import { readSessionLedger, saveGlobalGuardConfig, VALID_MODES, VALID_SCOPES } from './guard-config.mjs';
 
 export { splitShellSegments, tokenizeSegment };
 
@@ -184,10 +184,20 @@ export function analyzeShellCommand(command, initialCwd = process.cwd(), depth =
     const bin = tokens[idx];
     if (!bin) continue;
 
-    if (bin === 'cd' && tokens[idx + 1]) {
-      const target = expandTilde(tokens[idx + 1]);
-      if (target !== '-') {
-        cwd = resolve(cwd, target);
+    if (bin === 'cd') {
+      let dirArg = '';
+      for (let i = idx + 1; i < tokens.length; i += 1) {
+        const a = tokens[i];
+        if (a === '--') {
+          dirArg = tokens[i + 1] || '';
+          break;
+        }
+        if (a.startsWith('-') && a.length > 1) continue;
+        dirArg = a;
+        break;
+      }
+      if (dirArg && dirArg !== '-') {
+        cwd = resolve(cwd, expandTilde(dirArg));
       }
       continue;
     }
@@ -303,7 +313,7 @@ function hasSourceChangesSince(repoRoot, baseRef) {
  * Evaluates a PreToolUse hook event from Claude Code, Codex, or Antigravity.
  * Returns null (allow for Claude/Codex) or a protocol-appropriate JSON object.
  */
-export function evaluatePreToolUse(event, { client: explicitClient = null, env = process.env } = {}) {
+export function evaluatePreToolUse(event, { client: explicitClient = null, homeDir = homedir(), env = process.env } = {}) {
   const isAntigravity = explicitClient === 'antigravity' || Boolean(event?.toolCall);
   const client = isAntigravity ? 'antigravity' : explicitClient || 'claude-codex';
 
@@ -328,6 +338,47 @@ export function evaluatePreToolUse(event, { client: explicitClient = null, env =
     const analyzed = analyzeShellCommand(cmd, fallbackCwd);
     if (analyzed?.bypassed) return formatHookResponse(client, 'allow');
     gated = analyzed;
+  } else if (toolBase === 'write_stdin') {
+    const stdinChars =
+      typeof toolInput?.chars === 'string'
+        ? toolInput.chars
+        : typeof toolInput?.input === 'string'
+          ? toolInput.input
+          : '';
+    if (stdinChars !== '') {
+      const sessionId =
+        event?.session_id ||
+        event?.sessionId ||
+        event?.conversation_id ||
+        event?.conversationId ||
+        `cwd:${fallbackCwd}`;
+      const execId = toolInput?.session_id ?? toolInput?.sessionId ?? toolInput?.process_id ?? toolInput?.processId;
+      let originCwd = null;
+      if (execId !== undefined && execId !== null && String(execId).trim()) {
+        const ledger = readSessionLedger(sessionId, { homeDir, env });
+        const targetExecId = String(execId).trim();
+        for (let i = (ledger.toolEvents || []).length - 1; i >= 0; i -= 1) {
+          const ev = ledger.toolEvents[i];
+          if (ev?.execSessionId === targetExecId && ev.cwd) {
+            originCwd = ev.cwd;
+            break;
+          }
+        }
+      }
+      const analyzed = analyzeShellCommand(stdinChars, originCwd || fallbackCwd);
+      if (analyzed?.bypassed) return formatHookResponse(client, 'allow');
+      if (analyzed) {
+        const hasExplicitTarget = Boolean(analyzed.targetDir && analyzed.targetDir !== (originCwd || fallbackCwd));
+        if (!originCwd && !hasExplicitTarget) {
+          return formatHookResponse(
+            client,
+            'deny',
+            `Counsel Pre-Push Gate blocked \`${analyzed.action}\` via interactive \`write_stdin\`: originating shell session repository context could not be verified reliably. Run \`${analyzed.action}\` directly via \`exec_command\` after stamping HEAD with \`counsel_diff(prePr=true)\`.`,
+          );
+        }
+        gated = analyzed;
+      }
+    }
   } else if (
     isPullRequestCreateTool(rawToolName) ||
     (isToolCallWrapper(rawToolName) && isPullRequestCreateTool(toolInput.name))
@@ -609,7 +660,7 @@ export async function evaluateHookEvent(
   }
 
   // Default: PreToolUse — enforce Pre-Push/PR Gate first, then run Jev Runtime Guardrail
-  const pushDecision = evaluatePreToolUse(event, { client, env });
+  const pushDecision = evaluatePreToolUse(event, { client, homeDir, env });
   const pushDenied =
     pushDecision?.decision === 'deny' ||
     pushDecision?.hookSpecificOutput?.permissionDecision === 'deny';

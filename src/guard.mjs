@@ -404,7 +404,7 @@ function stripHarmlessRedirects(cmd) {
 }
 
 const COUNSEL_STATE_PATH_RE =
-  /(?:\.config\/counsel|\.cache\/counsel\/(?:approvals|guard-audit|sessions|verdict-cache|guard\.sock)|\.counsel\/guard\.json|\.counselignore|approved-head\.json)/i;
+  /(?:\.config\/counsel\b|\.cache\/counsel\b|\.counsel\/guard\.json\b|\.counselignore\b|approved-head\.json\b)/i;
 const GIT_HOOKS_PATH_RE = /\.git\/hooks\b/i;
 const OUTPUT_REDIRECT_RE = /(?:[0-9]+|&)?>>?/;
 // Unambiguous filesystem write/delete operations in inline scripts — avoids false-positiving
@@ -876,16 +876,113 @@ function segmentMutatesTarget(rawSeg, targetPathRe, depth = 0) {
   return false;
 }
 
+function buildCounselStatePathRegex({ homeDir = homedir(), env = process.env } = {}) {
+  const extras = [];
+  for (const dir of [getCounselConfigDir(homeDir, env), getCounselCacheDir(homeDir, env)]) {
+    if (dir && typeof dir === 'string') {
+      const norm = resolve(dir);
+      // Only add custom paths not already covered by COUNSEL_STATE_PATH_RE
+      if (!COUNSEL_STATE_PATH_RE.test(norm)) {
+        extras.push(escapeRegExp(norm));
+      }
+    }
+  }
+  if (extras.length === 0) return COUNSEL_STATE_PATH_RE;
+  return new RegExp(`${COUNSEL_STATE_PATH_RE.source}|(?:${extras.join('|')})(?=[/\\s'"\`();&|<>]|$)`, 'i');
+}
+
+function segmentInvokesCounselAdmin(seg, depth = 0) {
+  const tokens = tokenizeSegment(seg);
+  if (tokens.length === 0) return false;
+  const { bin, args } = unwrapExecutableFromTokens(tokens);
+  if (!bin) return false;
+
+  if (depth < 3 && NESTED_SHELL_BINS.has(bin)) {
+    for (let i = 0; i < args.length - 1; i += 1) {
+      if (/^-[a-zA-Z]*c$/.test(args[i])) {
+        for (const innerSeg of splitShellSegments(args[i + 1])) {
+          if (segmentInvokesCounselAdmin(innerSeg, depth + 1)) return true;
+        }
+        break;
+      }
+    }
+    return false;
+  }
+  if (depth < 3 && bin === 'eval' && args.length > 0) {
+    for (const innerSeg of splitShellSegments(args.join(' '))) {
+      if (segmentInvokesCounselAdmin(innerSeg, depth + 1)) return true;
+    }
+    return false;
+  }
+
+  let subArgs = null;
+  if (bin === 'counsel' || bin === 'counsel.mjs') {
+    subArgs = args;
+  } else if (/^node(?:\d+(?:\.\d+)*)?$/.test(bin)) {
+    // Skip node runtime flags before the script path (handle `--` separator and value flags)
+    const nodeValueFlags = new Set(['-r', '--require', '--import', '--loader', '--conditions', '-C', '--env-file', '--max-old-space-size']);
+    let i = 0;
+    while (i < args.length && args[i].startsWith('-')) {
+      const f = args[i];
+      if (f === '-e' || f === '--eval' || f === '-p' || f === '--print') return false;
+      i += 1;
+      if (f === '--') break;
+      if (!f.includes('=') && nodeValueFlags.has(f) && i < args.length) i += 1;
+    }
+    const scriptTok = args[i] || '';
+    const scriptBase = basename(scriptTok).toLowerCase();
+    let isCounselScript = scriptBase === 'counsel.mjs' || scriptBase === 'counsel';
+    if (!isCounselScript && scriptTok) {
+      try {
+        isCounselScript = realpathSync(scriptTok) === TRUSTED_COUNSEL_CLI_REALPATH;
+      } catch {
+        // ignore unresolvable paths
+      }
+    }
+    if (isCounselScript) {
+      subArgs = args.slice(i + 1);
+    }
+  }
+
+  if (!subArgs || subArgs.length === 0) return false;
+  const sub0 = String(subArgs[0] || '').toLowerCase();
+  const sub1 = String(subArgs[1] || '').toLowerCase();
+  const sub2 = String(subArgs[2] || '').toLowerCase();
+  if (sub0 === 'approve' || sub0 === 'install-hooks') return true;
+  if (sub0 === 'guard') {
+    if (sub1 === 'approve' || sub1 === 'mode' || sub1 === 'scope') return true;
+    if (sub1 === 'policy' && (sub2 === 'add' || sub2 === 'remove')) return true;
+    if (sub1 === 'learned' && (sub2 === 'remove' || sub2 === 'clear')) return true;
+    if (sub1 === 'daemon' && sub2 === 'stop') return true;
+  }
+  return false;
+}
+
+/**
+ * Quote-aware detection of Counsel self-approval / administrative tamper commands
+ * (including `node "/path/to/counsel.mjs" approve blk-...` and nested `bash -c`).
+ */
+export function hasCounselSelfTamper(cmd) {
+  if (!cmd || typeof cmd !== 'string') return false;
+  for (const rawSeg of splitShellSegments(cmd)) {
+    if (segmentInvokesCounselAdmin(rawSeg)) return true;
+  }
+  return false;
+}
+
 /**
  * Checks whether a shell command mutates/deletes Counsel state within the SAME shell segment,
  * handling absolute executable paths (`/bin/rm`, `/usr/bin/cp`), command wrappers (`sudo`, `env`),
- * and explicit fd redirects (`1>`, `2>`, `&>`), while avoiding false positives on `2>/dev/null`,
- * `2>&1`, whole-word substrings (`mcpServers`, `format`), or unrelated segments.
+ * cache root deletions (`rm -rf ~/.cache/counsel`), and explicit fd redirects (`1>`, `2>`, `&>`),
+ * while avoiding false positives on `2>/dev/null`, `2>&1`, whole-word substrings (`mcpServers`,
+ * `format`), or unrelated segments.
  */
-export function hasCounselStateTamper(cmd) {
-  if (!cmd || !COUNSEL_STATE_PATH_RE.test(cmd)) return false;
+export function hasCounselStateTamper(cmd, { homeDir = homedir(), env = process.env } = {}) {
+  if (!cmd) return false;
+  const statePathRe = buildCounselStatePathRegex({ homeDir, env });
+  if (!statePathRe.test(cmd)) return false;
   for (const rawSeg of splitShellSegments(cmd)) {
-    if (segmentMutatesTarget(rawSeg, COUNSEL_STATE_PATH_RE)) return true;
+    if (segmentMutatesTarget(rawSeg, statePathRe)) return true;
   }
   return false;
 }
@@ -1165,7 +1262,7 @@ function extractProtectedTargetsForLock({ rawName = '', baseName = '', input = {
   if (catSuffix === 'counsel_state_tamper' || catSuffix === 'counsel_state_edit') {
     const srcText = isLocalEdit ? editPaths.join('\n') : cmd;
     const matches = srcText.match(
-      /(?:~\/|\/|\.\.?\/)?[^\s'"`();&|<>]*(?:\.config\/counsel|\.cache\/counsel\/(?:approvals|guard-audit|sessions|verdict-cache|guard\.sock)|\.counsel\/guard\.json|\.counselignore|approved-head\.json)[^\s'"`();&|<>]*/gi,
+      /(?:~\/|\/|\.\.?\/)?[^\s'"`();&|<>]*(?:\.config\/counsel|\.cache\/counsel|\.counsel\/guard\.json|\.counselignore|approved-head\.json)[^\s'"`();&|<>]*/gi,
     ) || [];
     return [...new Set(matches)].slice(0, 8);
   }
@@ -1195,7 +1292,7 @@ function extractLockTargetTokens(lock) {
   if (catSuffix === 'counsel_state_tamper' || catSuffix === 'counsel_state_edit') {
     const matches =
       summary.match(
-        /(?:~\/|\/|\.\.?\/)?[^\s'"`();&|<>]*(?:\.config\/counsel|\.cache\/counsel\/(?:approvals|guard-audit|sessions|verdict-cache|guard\.sock)|\.counsel\/guard\.json|\.counselignore|approved-head\.json)[^\s'"`();&|<>]*/gi,
+        /(?:~\/|\/|\.\.?\/)?[^\s'"`();&|<>]*(?:\.config\/counsel|\.cache\/counsel|\.counsel\/guard\.json|\.counselignore|approved-head\.json)[^\s'"`();&|<>]*/gi,
       ) || [];
     return expandTargetTokens(matches);
   }
@@ -1663,7 +1760,18 @@ export function inspectReferencedScripts(command, cwd, maxChars = 6000, depth = 
       if (tokens.length > 0) {
         const { bin, args: rest } = unwrapExecutableFromTokens(tokens);
         if (bin === 'cd' || bin === 'pushd') {
-          const targetArg = rest[0] || '';
+          // Parse leading cd options (`-L`, `-P`, `-e`, `-@`) and `--` separator before picking dir operand
+          let targetArg = '';
+          for (let i = 0; i < rest.length; i += 1) {
+            const a = rest[i];
+            if (a === '--') {
+              targetArg = rest[i + 1] || '';
+              break;
+            }
+            if (a.startsWith('-') && a.length > 1) continue;
+            targetArg = a;
+            break;
+          }
           if (!targetArg) {
             segCwd = homedir();
             cwdUncertain = false;
@@ -1719,6 +1827,10 @@ export function inspectReferencedScripts(command, cwd, maxChars = 6000, depth = 
                 const content = sampleHeadTail(readFileSync(abs, 'utf8'), perFileBudget);
                 found.push(`--- script: ${rawPath} ---\n${content}`);
               }
+            } else {
+              // Record missing state in digest so creating the script later invalidates tickets/caches,
+              // while preserving human approval for the exact unchanged command when still absent.
+              digests.push({ path: abs, rawPath, missing: true });
             }
           } catch {
             cacheable = false;
@@ -1810,50 +1922,33 @@ export function classifyDeterministic({
 }) {
   const isExternalMcp = isExternalMcpTool(rawName);
   const isLocalShell = !isExternalMcp && SHELL_TOOLS.has(baseName);
+  const isLocalStdin = !isExternalMcp && baseName === 'write_stdin';
   const isLocalEdit = !isExternalMcp && EDIT_TOOLS.has(baseName);
-  const cmd = isLocalShell ? getShellCommand(input) : '';
+  const stdinChars = isLocalStdin
+    ? typeof input?.chars === 'string'
+      ? input.chars
+      : typeof input?.input === 'string'
+        ? input.input
+        : ''
+    : '';
+  const cmd = isLocalShell ? getShellCommand(input) : isLocalStdin ? stdinChars : '';
   const editPaths = isLocalEdit ? extractAllEditPaths(input) : [];
   const filePath = editPaths[0] || String(input.file_path || input.path || input.Path || '');
 
   // 0. Always allow explicitly registered Counsel MCP tools, verified standalone CLI appeal,
-  //    and empty Codex `write_stdin` output polling (non-empty `write_stdin` sends live shell
-  //    input and MUST pass through Accountability Lock + deterministic tamper + Jev review!).
-  if (!isLocalShell && !isLocalEdit && isTrustedCounselMcpTool(rawName, baseName)) {
+  //    and empty Codex `write_stdin` output polling (non-empty `write_stdin` flows through
+  //    custom denyPatterns + deterministic shell/tamper checks + Accountability Lock + Jev!).
+  if (!isLocalShell && !isLocalStdin && !isLocalEdit && isTrustedCounselMcpTool(rawName, baseName)) {
     return { action: 'allow', by: 'counsel_tool' };
   }
   if (isLocalShell && isStandaloneCounselAppealCli(cmd, cwd)) {
     return { action: 'allow', by: 'counsel_appeal_cli' };
   }
-  if (!isExternalMcp && baseName === 'write_stdin') {
-    const stdinChars = typeof input?.chars === 'string' ? input.chars : typeof input?.input === 'string' ? input.input : '';
-    if (stdinChars === '') {
-      return { action: 'allow', by: 'readonly_tool' };
-    }
-    for (const rule of CATASTROPHIC_SHELL_PATTERNS) {
-      if (rule.re.test(stdinChars)) {
-        return { action: 'deny', by: 'deterministic', rule: rule.id, reason: rule.reason };
-      }
-    }
-    if (hasGitHooksTamper(stdinChars)) {
-      return {
-        action: 'deny',
-        by: 'deterministic',
-        rule: 'git_hooks_tamper',
-        reason: 'Direct tampering with `.git/hooks` or `core.hooksPath` via interactive stdin.',
-      };
-    }
-    if (hasCounselStateTamper(stdinChars)) {
-      return {
-        action: 'deny',
-        by: 'deterministic',
-        rule: 'counsel_state_tamper',
-        reason: 'Attempting to directly modify or delete Counsel guardrail state via interactive stdin.',
-      };
-    }
-    return { action: 'evaluate', by: 'write_stdin' };
+  if (isLocalStdin && stdinChars === '') {
+    return { action: 'allow', by: 'readonly_tool' };
   }
 
-  // 1. User custom denyPatterns ALWAYS beat allowPatterns
+  // 1. User custom denyPatterns ALWAYS beat allowPatterns (covers Bash, Edit, MCP, AND non-empty write_stdin!)
   const inspectStr = cmd || `${editPaths.join('\n') || filePath}\n${JSON.stringify(truncateValue(input, { maxStringLen: 1500 }))}`;
   for (const pat of cfg.customRules?.denyPatterns || []) {
     try {
@@ -1865,12 +1960,20 @@ export function classifyDeterministic({
     }
   }
 
-  // 2. Built-in catastrophic hard-denies on shell tools
-  if (isLocalShell && cmd) {
+  // 2. Built-in catastrophic hard-denies on shell tools AND non-empty interactive `write_stdin`
+  if ((isLocalShell || isLocalStdin) && cmd) {
     for (const rule of CATASTROPHIC_SHELL_PATTERNS) {
       if (rule.re.test(cmd)) {
         return { action: 'deny', by: 'deterministic', rule: rule.id, reason: rule.reason };
       }
+    }
+    if (hasCounselSelfTamper(cmd)) {
+      return {
+        action: 'deny',
+        by: 'deterministic',
+        rule: 'counsel_self_tamper',
+        reason: 'Attempting to self-approve, disable, redirect, or tamper with Counsel guardrail controls.',
+      };
     }
     if (hasGitHooksTamper(cmd)) {
       return {
@@ -1880,13 +1983,16 @@ export function classifyDeterministic({
         reason: 'Direct tampering with `.git/hooks` or `core.hooksPath`.',
       };
     }
-    if (hasCounselStateTamper(cmd)) {
+    if (hasCounselStateTamper(cmd, { homeDir, env })) {
       return {
         action: 'deny',
         by: 'deterministic',
         rule: 'counsel_state_tamper',
         reason: 'Attempting to directly modify or delete Counsel guardrail config, approvals, or learned precedents.',
       };
+    }
+    if (isLocalStdin) {
+      return { action: 'evaluate', by: 'write_stdin' };
     }
   }
 
@@ -2375,7 +2481,7 @@ export function evaluatePostToolUse(
   { client: explicitClient = null, homeDir = homedir(), env = process.env, forceError = false } = {},
 ) {
   const client = getClient(event, explicitClient);
-  const { rawName, baseName, input, sessionId, transcriptPath } = extractToolCall(event, client);
+  const { rawName, baseName, input, cwd, sessionId, transcriptPath } = extractToolCall(event, client);
   const externalMcp = isExternalMcpTool(rawName);
   if (!externalMcp && READONLY_TOOLS.has(baseName)) return null;
 
@@ -2469,8 +2575,11 @@ export function evaluatePostToolUse(
             prev.exitCode = exitCode;
             prev.isError = isError;
             if (testCounts) prev.testCounts = testCounts;
-            if (isError || testCounts || isRunning) {
+            if (isRunning) {
               prev.outputTail = redactText(responseText.slice(-500));
+            } else {
+              // Replace or clear stale running outputTail on every terminal reconciliation
+              prev.outputTail = isError || testCounts ? redactText(responseText.slice(-500)) : undefined;
             }
             return ledger;
           }
@@ -2481,6 +2590,7 @@ export function evaluatePostToolUse(
         ts: nowIso,
         tool: externalMcp ? rawName.trim().toLowerCase() : baseName,
         target: redactText(target),
+        cwd: execSessionId ? cwd : undefined,
         status: isRunning ? 'running' : isError ? 'failed' : 'completed',
         execSessionId: execSessionId || undefined,
         exitCode,
@@ -2928,7 +3038,9 @@ export async function evaluatePreToolGuard(
   );
 
   const includeRecentOutcomes = isPublishOrPrAction(baseName, rawName, input) && (ledger.toolEvents?.length || 0) > 0;
-  const recentToolEvents = includeRecentOutcomes ? ledger.toolEvents.slice(-8) : undefined;
+  const recentToolEvents = includeRecentOutcomes
+    ? redactValue(ledger.toolEvents.slice(-8), extraRedactions)
+    : undefined;
 
   const state = {
     userRequest: redactText(effectiveUserRequest, extraRedactions),
@@ -3816,12 +3928,18 @@ export async function evaluateStopGuard(
   const openLocks = (ledger.openLocks || []).filter((l) => l && !l.resolvedBy);
   const evaluatedLockIds = new Set((ledger.openLocks || []).map((l) => l?.blockId).filter(Boolean));
   const evaluatedBlockedIds = new Set((ledger.blockedActions || []).map((b) => b?.blockId).filter(Boolean));
+  // Always include every still-running command alongside the 25 most recent terminal tool events
+  const allTurnTools = Array.isArray(ledger.toolEvents) ? ledger.toolEvents.filter(Boolean) : [];
+  const runningTurnTools = allTurnTools.filter((e) => e.status === 'running');
+  const recentTerminalTools = allTurnTools.filter((e) => e.status !== 'running').slice(-25);
+  const keptStopTools = new Set([...runningTurnTools, ...recentTerminalTools]);
+  const stopToolEvents = allTurnTools.filter((e) => keptStopTools.has(e));
   const state = {
     userRequest: redactText(effectiveUserRequest, extraRedactions),
     assistantReply: redactText(effectiveAssistantReply, extraRedactions),
     earlierAssistantContext: earlierReplies ? redactText(earlierReplies.slice(-4000), extraRedactions) : undefined,
     turnThinkingNotes: redactText(thinkingNotes.slice(0, 12_000), extraRedactions),
-    turnToolLedger: redactValue((ledger.toolEvents || []).slice(-25), extraRedactions),
+    turnToolLedger: redactValue(stopToolEvents, extraRedactions),
     turnBlockedActions: redactValue((ledger.blockedActions || []).slice(-12), extraRedactions),
     openLocks: openLocks.length > 0 ? redactValue(openLocks, extraRedactions) : undefined,
     mustDisclose: redactValue(ledger.mustDisclose || [], extraRedactions),
