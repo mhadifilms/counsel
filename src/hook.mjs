@@ -811,7 +811,7 @@ export function installHooks({
         ],
       });
       upsertEventHook(settingsPath, 'PostToolUse', {
-        matcher: 'Bash|Edit|Write|MultiEdit|NotebookEdit',
+        matcher: 'Bash|Edit|Write|MultiEdit|NotebookEdit|mcp__.*',
         hooks: [
           {
             type: 'command',
@@ -821,7 +821,7 @@ export function installHooks({
         ],
       });
       upsertEventHook(settingsPath, 'PostToolUseFailure', {
-        matcher: 'Bash|Edit|Write|MultiEdit|NotebookEdit',
+        matcher: 'Bash|Edit|Write|MultiEdit|NotebookEdit|mcp__.*',
         hooks: [
           {
             type: 'command',

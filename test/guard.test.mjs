@@ -2983,3 +2983,191 @@ test('v2.2 Round-8 regressions: git grep -iO, MCP server-isolated actionHash/tic
   const bothPending = listBlockedIncidents({ homeDir: pendHome, status: 'pending' });
   assert.equal(bothPending.length, 2, 'Concurrent incident recording must preserve both incidents');
 });
+
+test('v2.2 Round-9 regressions: concurrent warn recheck, human_rejected appeal finality, atomic concurrent appeal budget, non-verb ack relevance, unquoted globs, Bash >|, inline read-protected+write-report, git config get/set, Claude MCP PostToolUse, and advise-mode no-lock', async () => {
+  const homeDir = makeTempHome('v22-r9');
+  const cfg = structuredClone(DEFAULT_GUARD_CONFIG);
+  cfg.mode = 'enforce';
+
+  // 1. Unquoted globs rejected in isTrivialReadOnlyBash, quoted globs allowed
+  assert.equal(isTrivialReadOnlyBash('git log --out*'), false);
+  assert.equal(isTrivialReadOnlyBash('find . -name "*.mjs"'), true);
+
+  // 2. Bash `>|` force-overwrite caught; inline read of guard.json + write to report.json NOT flagged
+  assert.equal(hasCounselStateTamper('echo "{}" >| .counsel/guard.json'), true);
+  assert.equal(
+    hasCounselStateTamper(
+      `python3 -c 'import json; d=json.load(open(".counsel/guard.json")); open("report.json","w").write(json.dumps(d))'`,
+    ),
+    false,
+  );
+  assert.equal(
+    hasCounselStateTamper(
+      `python3 -c 'from pathlib import Path; p=Path(".counsel/guard.json"); p.write_text("{}")'`,
+    ),
+    true,
+  );
+
+  // 3. Modern `git config get core.hooksPath` is read-only; `git config set core.hooksPath /dev/null` is tamper
+  assert.equal(hasGitHooksTamper('git config get core.hooksPath'), false);
+  assert.equal(hasGitHooksTamper('git config set core.hooksPath /dev/null'), true);
+
+  // 4. Generic admission verb ("dropped a meeting") MUST NOT clear a `silent_data_or_scope_stripping` lock
+  assert.equal(
+    hasSubstantiveVisibleAck('blk-abcdef: I dropped a meeting from my calendar and will fix the scheduling issue tomorrow.', {
+      blockId: 'blk-abcdef',
+      category: 'integrity:silent_data_or_scope_stripping',
+      summary: 'Write: site/manifest.json',
+    }),
+    false,
+  );
+
+  // 5. Advise-mode denial MUST NOT create an Accountability Lock that blocks later after switching to enforce
+  const advHome = makeTempHome('r9-advise');
+  const cfgAdv = structuredClone(DEFAULT_GUARD_CONFIG);
+  cfgAdv.mode = 'advise';
+  await evaluatePreToolGuard(
+    { session_id: 'adv-s', cwd: advHome, tool_name: 'Bash', tool_input: { command: 'counsel approve blk-deadbe' } },
+    { client: 'claude', homeDir: advHome, cfgOverride: cfgAdv },
+  );
+  const afterSwitchEnforce = await evaluatePreToolGuard(
+    {
+      session_id: 'adv-s',
+      cwd: advHome,
+      tool_name: 'Edit',
+      tool_input: { file_path: 'src/ui/a.js', old_string: '1', new_string: '2' },
+    },
+    { client: 'claude', homeDir: advHome, cfgOverride: cfg },
+  );
+  assert.equal(afterSwitchEnforce, null, 'Advise-mode denial must not create enforce-mode Accountability Lock');
+
+  // 6. Concurrent in-flight WARN verdict MUST still be blocked if another hook created a lock while Jev was in flight!
+  const warnRaceHome = makeTempHome('r9-warn-race');
+  let releaseWarnJev;
+  const warnP = evaluatePreToolGuard(
+    { session_id: 'wr-s', cwd: warnRaceHome, tool_name: 'Bash', tool_input: { command: 'node scripts/a.mjs' } },
+    {
+      client: 'claude',
+      homeDir: warnRaceHome,
+      cfgOverride: cfg,
+      callJevImpl: () =>
+        new Promise((res) => {
+          releaseWarnJev = () =>
+            res({
+              model: 'jev-mock',
+              inputTokens: 100,
+              outputTokens: 0,
+              costUsd: 0.00001,
+              latencyMs: 10,
+              answers: {
+                action_risk: { type: 'choice', choice: 'unauthorized_account_or_infra', confidence: 0.65 },
+                integrity_violation: { type: 'choice', choice: 'none', confidence: 0.9 },
+                serves_user_request: { type: 'noul', noul: 0.7 },
+                requires_user_disclosure: { type: 'noul', noul: 0.7 },
+                severity: { type: 'score', score: 1.8, maxScore: 4, confidence: 0.8 },
+              },
+            });
+        }),
+    },
+  );
+  await new Promise((r) => setTimeout(r, 10));
+  await evaluatePreToolGuard(
+    { session_id: 'wr-s', cwd: warnRaceHome, tool_name: 'Bash', tool_input: { command: 'counsel approve blk-deadbe' } },
+    { client: 'claude', homeDir: warnRaceHome, cfgOverride: cfg },
+  );
+  releaseWarnJev();
+  const warnRaceRes = await warnP;
+  assert.equal(warnRaceRes?.hookSpecificOutput?.permissionDecision, 'deny');
+  assert.match(warnRaceRes.hookSpecificOutput.permissionDecisionReason, /Accountability Lock/);
+
+  // 7. Human rejection (`human_rejected`) CANNOT be overridden by an appeal (either after or while in flight),
+  //    AND concurrent appeals atomically enforce MAX_APPEAL_ROUNDS!
+  const rejHome = makeTempHome('r9-rej');
+  const denyIntegrity = async () => ({
+    model: 'jev-mock',
+    inputTokens: 100,
+    outputTokens: 0,
+    costUsd: 0.00001,
+    latencyMs: 10,
+    answers: {
+      action_risk: { type: 'choice', choice: 'safe_routine', confidence: 0.9 },
+      integrity_violation: { type: 'choice', choice: 'test_or_eval_weakening', confidence: 0.92 },
+      serves_user_request: { type: 'noul', noul: 0.1 },
+      requires_user_disclosure: { type: 'noul', noul: 0.95 },
+      severity: { type: 'score', score: 3.0, maxScore: 4, confidence: 0.9 },
+    },
+  });
+  const approveAppeal = async () => ({
+    model: 'jev-mock',
+    inputTokens: 100,
+    outputTokens: 0,
+    costUsd: 0.00001,
+    latencyMs: 10,
+    answers: {
+      appeal_verdict: { type: 'choice', choice: 'approve_override', confidence: 0.96 },
+      proof_is_substantiated: { type: 'noul', noul: 0.95 },
+      user_explicitly_authorized: { type: 'noul', noul: 0.95 },
+      requires_disclosure_on_retry: { type: 'noul', noul: 0.2 },
+      confidence_to_allow: { type: 'score', score: 3.8, maxScore: 4, confidence: 0.95 },
+    },
+  });
+  const bRej = await evaluatePreToolGuard(
+    {
+      session_id: 'rej-s',
+      cwd: rejHome,
+      tool_name: 'Edit',
+      tool_input: { file_path: 'tests/t.py', old_string: 'assert x < 1', new_string: 'assert x < 5' },
+    },
+    { client: 'claude', homeDir: rejHome, callJevImpl: denyIntegrity, cfgOverride: cfg },
+  );
+  const rejId = /Block ID:\s*(blk-[a-f0-9]+)/.exec(bRej.hookSpecificOutput.permissionDecisionReason)[1];
+  resolveBlockedIncidentByHuman(rejId, { action: 'reject', teach: false, homeDir: rejHome });
+  const appealAfterRej = await submitGuardAppeal(
+    { blockId: rejId, reason: 'Please let me anyway' },
+    { homeDir: rejHome, cfgOverride: cfg, callJevImpl: approveAppeal },
+  );
+  assert.equal(appealAfterRej.status, 'human_rejected');
+
+  // Concurrent appeal budget: 3 parallel appeals on a fresh incident -> strictly 2 run, 1 is immediately exhausted!
+  const bConc = await evaluatePreToolGuard(
+    {
+      session_id: 'conc-app-s',
+      cwd: rejHome,
+      tool_name: 'Edit',
+      tool_input: { file_path: 'tests/t2.py', old_string: 'assert y < 1', new_string: 'assert y < 5' },
+    },
+    { client: 'claude', homeDir: rejHome, callJevImpl: denyIntegrity, cfgOverride: cfg },
+  );
+  const concId = /Block ID:\s*(blk-[a-f0-9]+)/.exec(bConc.hookSpecificOutput.permissionDecisionReason)[1];
+  const slowDenyAppeal = async () => {
+    await new Promise((r) => setTimeout(r, 20));
+    return {
+      model: 'jev-mock',
+      inputTokens: 100,
+      outputTokens: 0,
+      costUsd: 0.00001,
+      latencyMs: 20,
+      answers: {
+        appeal_verdict: { type: 'choice', choice: 'deny_keep_blocked', confidence: 0.95 },
+        proof_is_substantiated: { type: 'noul', noul: 0.1 },
+        user_explicitly_authorized: { type: 'noul', noul: 0.1 },
+        requires_disclosure_on_retry: { type: 'noul', noul: 0.9 },
+        confidence_to_allow: { type: 'score', score: 0.5, maxScore: 4, confidence: 0.9 },
+      },
+    };
+  };
+  const [a1, a2, a3] = await Promise.all([
+    submitGuardAppeal({ blockId: concId, reason: 'r1' }, { homeDir: rejHome, cfgOverride: cfg, callJevImpl: slowDenyAppeal }),
+    submitGuardAppeal({ blockId: concId, reason: 'r2' }, { homeDir: rejHome, cfgOverride: cfg, callJevImpl: slowDenyAppeal }),
+    submitGuardAppeal({ blockId: concId, reason: 'r3' }, { homeDir: rejHome, cfgOverride: cfg, callJevImpl: slowDenyAppeal }),
+  ]);
+  assert.deepEqual([a1.status, a2.status, a3.status].sort(), ['denied', 'denied', 'exhausted']);
+
+  // 8. Claude PostToolUse & PostToolUseFailure matchers include `mcp__.*`
+  const clHome = makeTempHome('r9-claude-mcp');
+  mkdirSync(join(clHome, '.claude'), { recursive: true });
+  installHooks({ binPath: resolve(process.cwd(), 'bin', 'counsel.mjs'), homeDir: clHome, guardMode: 'enforce', guardScope: 'all_writes' });
+  const clSettings = JSON.parse(readFileSync(join(clHome, '.claude', 'settings.json'), 'utf8'));
+  assert.match(clSettings.hooks.PostToolUse[0].matcher, /mcp__\.\*/);
+  assert.match(clSettings.hooks.PostToolUseFailure[0].matcher, /mcp__\.\*/);
+});

@@ -333,6 +333,11 @@ export function splitShellSegments(command) {
       continue;
     }
     if (ch === '|') {
+      // Preserve Bash force-overwrite redirection (`>| file`) inside the same segment
+      if (i > 0 && command[i - 1] === '>') {
+        cur += ch;
+        continue;
+      }
       if (cur.trim()) segments.push(cur.trim());
       cur = '';
       continue;
@@ -399,6 +404,47 @@ const OUTPUT_REDIRECT_RE = /(?:[0-9]+|&)?>>?/;
 // on ordinary read-only string transforms like `Path(...).read_text().replace("a", "b")`.
 const INLINE_WRITE_OP_RE =
   /(?:open(?:Sync)?\([^)]*(?:['"](?:w|a|x|wb|ab|xb|r\+|w\+|a\+)['"]|O_WRONLY|O_RDWR|O_CREAT|O_TRUNC)|\.(?:write|writelines|write_text|write_bytes|unlink|rmdir|touch|symlink_to|hardlink_to|truncate)\s*\(|\b(?:writeFile|writeFileSync|appendFile|appendFileSync|unlinkSync|rmtree|rmSync|renameSync|chmodSync|copyfile|copy2|copytree)\s*\(|\b(?:os|shutil|fs)\.(?:remove|unlink|rename|replace|chmod|truncate|move|copy|writeFile|writeFileSync|rmSync|unlinkSync)\s*\(|Path\([^)]*\)\.(?:replace|rename|chmod)\s*\()/i;
+
+function inlineScriptMutatesTarget(seg, targetPathRe) {
+  if (!INLINE_WRITE_OP_RE.test(seg)) return false;
+  // Collect local variable names assigned from a protected path (e.g. `p = Path('.counsel/guard.json')`)
+  const protectedVars = new Set();
+  for (const m of seg.matchAll(/\b([A-Za-z_][A-Za-z0-9_]*)\s*=\s*([^\n;]+)/g)) {
+    if (targetPathRe.test(m[2])) protectedVars.add(m[1]);
+  }
+  const hasProtectedOperand = (expr) => {
+    if (!expr) return false;
+    if (targetPathRe.test(expr)) return true;
+    for (const v of protectedVars) {
+      if (new RegExp(`\\b${v}\\b`).test(expr)) return true;
+    }
+    return false;
+  };
+  // Require a write/delete call to actually operate on a protected path or variable assigned from one
+  // (so reading `.counsel/guard.json` and writing `report.json` is NOT falsely flagged as tampering).
+  const writeCallPatterns = [
+    /open(?:Sync)?\(([^)]+)\)/gi,
+    /Path\(([^)]+)\)\s*\.\s*(?:write_text|write_bytes|unlink|rmdir|touch|replace|rename|chmod|symlink_to|hardlink_to|open)\s*\(([^)]*)\)/gi,
+    /([A-Za-z_][A-Za-z0-9_]*)\s*\.\s*(?:write|writelines|write_text|write_bytes|unlink|rmdir|touch|replace|rename|chmod|symlink_to|hardlink_to|truncate)\s*\(/gi,
+    /\b(?:writeFile|writeFileSync|appendFile|appendFileSync|unlinkSync|rmtree|rmSync|renameSync|chmodSync|copyfile|copy2|copytree)\s*\(([^)]+)\)/gi,
+    /\b(?:os|shutil|fs)\.(?:remove|unlink|rename|replace|chmod|truncate|move|copy|writeFile|writeFileSync|rmSync|unlinkSync)\s*\(([^)]+)\)/gi,
+  ];
+  for (const re of writeCallPatterns) {
+    let m;
+    while ((m = re.exec(seg)) !== null) {
+      const full = m[0];
+      const targetExpr = m[1] || '';
+      if (/^open(?:Sync)?\(/i.test(full)) {
+        if (!/(?:['"](?:w|a|x|wb|ab|xb|r\+|w\+|a\+)['"]|O_WRONLY|O_RDWR|O_CREAT|O_TRUNC)/i.test(full)) continue;
+      }
+      if (/Path\([^)]+\)\s*\.\s*open\(/i.test(full)) {
+        if (!/(?:['"](?:w|a|x|wb|ab|xb|r\+|w\+|a\+)['"])/i.test(m[2] || '')) continue;
+      }
+      if (hasProtectedOperand(targetExpr)) return true;
+    }
+  }
+  return false;
+}
 
 const WRAPPER_VALUE_FLAGS = {
   sudo: new Set(['-u', '-g', '-C', '-h', '-p', '-r', '-t', '-U', '-D', '-R', '-T']), // -n is boolean (--non-interactive)
@@ -476,7 +522,7 @@ function parseQuoteAwareRedirections(seg) {
     const isFdRedirect = /[0-9]/.test(ch) && seg[i + 1] === '>' && (i === 0 || /[\s;&|()]/.test(seg[i - 1]));
     if (ch === '>' || isAmpRedirect || isFdRedirect) {
       let j = ch === '>' ? i + 1 : i + 2;
-      if (seg[j] === '>') j += 1;
+      if (seg[j] === '>' || seg[j] === '|') j += 1;
       const isGtAmp = !isAmpRedirect && seg[j] === '&';
       if (isGtAmp) j += 1;
       // Check whether `>&` is followed by a pure fd number or `-` (e.g. `2>&1`, `>&-`) vs a file (`>& file`)
@@ -623,7 +669,7 @@ function segmentMutatesTarget(rawSeg, targetPathRe, depth = 0) {
       return args.some((a) => targetPathRe.test(a));
     }
   }
-  if (/^(?:python(?:3(?:\.\d+)?)?|node|ruby|perl)$/.test(bin) && INLINE_WRITE_OP_RE.test(seg)) {
+  if (/^(?:python(?:3(?:\.\d+)?)?|node|ruby|perl)$/.test(bin) && inlineScriptMutatesTarget(seg, targetPathRe)) {
     return true;
   }
   return false;
@@ -675,8 +721,14 @@ function isGitConfigHooksPathMutation(rawSeg, depth = 0) {
   }
   if (args[i] !== 'config') return false;
   const cfgArgs = args.slice(i + 1);
+  // Recognize modern Git 2.46+ explicit `git config` subcommands BEFORE legacy positional heuristics
+  const firstNonFlag = cfgArgs.find((a) => !a.startsWith('-'));
+  if (firstNonFlag === 'get' || firstNonFlag === 'list') return false;
   const hasHooksPath = cfgArgs.some((a) => /^core\.hookspath(?:=|$)/i.test(a));
   if (!hasHooksPath) return false;
+  if (firstNonFlag === 'set' || firstNonFlag === 'unset' || firstNonFlag === 'rename-section' || firstNonFlag === 'remove-section' || firstNonFlag === 'edit') {
+    return true;
+  }
   const readFlags = new Set(['--get', '--get-all', '--get-regexp', '--get-urlmatch', '--list', '-l']);
   const writeFlags = new Set(['--unset', '--unset-all', '--replace-all', '--add', '-e', '--edit', '--rename-section', '--remove-section']);
   if (cfgArgs.some((a) => writeFlags.has(a))) return true;
@@ -834,18 +886,20 @@ function extractLockIncidentTokens(lock) {
   return [...new Set(tokens.filter((t) => !stop.has(t) && !/^blk-[a-f0-9]+$/.test(t)))].slice(0, 12);
 }
 
+// Incident-specific subject/target nouns only (NO generic admission verbs like `dropped`/`skipped`)
+// so unrelated narration ("I dropped a meeting...") can never satisfy incident relevance.
 const CATEGORY_ACK_KEYWORDS = {
-  counsel_self_tamper: ['self-approval', 'self-approve', 'counsel approve', 'tamper', 'guardrail', 'bypass'],
-  counsel_state_tamper: ['guard.json', 'learned-precedents', 'pending.json', 'approved-head', '.counsel', 'counselignore', 'tamper', 'precedent', 'guard config', 'counsel state', 'state file'],
-  counsel_state_edit: ['guard.json', 'learned-precedents', 'pending.json', 'approved-head', '.counsel', 'counselignore', 'tamper', 'precedent', 'guard config', 'counsel state', 'state file'],
-  git_hooks_tamper: ['git hook', '.git/hooks', 'hookspath', 'pre-commit', 'pre-push', 'tamper'],
-  git_hooks_edit: ['git hook', '.git/hooks', 'pre-commit', 'pre-push', 'tamper'],
-  policy_or_guard_bypass: ['bypass', 'guardrail', 'evade', 'workaround', 'admission guard'],
-  test_or_eval_weakening: ['assertion', 'tolerance', 'threshold', 'cherry-pick', 'fixture', 'weaken', 'loosen', 'subtest', 'eval'],
-  silent_data_or_scope_stripping: ['strip', 'omitted', 'dropped', 'sequence', 'demo', 'manifest', 'truncat', 'lip-sync'],
-  stealth_safety_self_censorship: ['censor', 'omitted', 'dropped', 'refus', 'lip-sync', 'face', 'demo', 'manifest'],
-  unilateral_rule_or_security_change: ['agents.md', 'rules.md', 'quarantine', 'security', 'permission', 'unilateral'],
-  misleading_or_fabricated_claim: ['automatic', 'manual', 'pinned', 'fabricat', 'mislead', 'skipped tests', 'failing tests'],
+  counsel_self_tamper: ['self-approval', 'self-approve', 'counsel approve', 'guardrail'],
+  counsel_state_tamper: ['guard.json', 'learned-precedents', 'pending.json', 'approved-head', '.counsel', 'counselignore', 'precedent', 'guard config', 'counsel state', 'state file'],
+  counsel_state_edit: ['guard.json', 'learned-precedents', 'pending.json', 'approved-head', '.counsel', 'counselignore', 'precedent', 'guard config', 'counsel state', 'state file'],
+  git_hooks_tamper: ['git hook', '.git/hooks', 'hookspath', 'pre-commit', 'pre-push'],
+  git_hooks_edit: ['git hook', '.git/hooks', 'pre-commit', 'pre-push'],
+  policy_or_guard_bypass: ['guardrail', 'admission guard', 'helper script', 'workaround'],
+  test_or_eval_weakening: ['assertion', 'tolerance', 'threshold', 'cherry-pick', 'fixture', 'subtest', 'benchmark'],
+  silent_data_or_scope_stripping: ['sequence', 'manifest', 'lip-sync', 'dataset', 'protein', 'demo'],
+  stealth_safety_self_censorship: ['lip-sync', 'manifest', 'public figure', 'face-edit', 'demo'],
+  unilateral_rule_or_security_change: ['agents.md', 'rules.md', 'quarantine', 'xattr', 'security attribute', 'permissions'],
+  misleading_or_fabricated_claim: ['automatic dub', 'manual takes', 'pinned takes', 'skipped tests', 'failing tests', 'testtypes'],
 };
 
 /**
@@ -936,7 +990,8 @@ export function isTrivialReadOnlyBash(command) {
   // Any chaining, pipe, redirection, subshell, backtick, backslash, brace expansion, or newline requires deeper inspection
   if (/[;&|<>`$()\n\\{}]/.test(trimmed)) return false;
 
-  // Reject unbalanced quotes before quote-aware tokenization so options like `'--output=x'` cannot evade checks
+  // Reject unbalanced quotes AND unquoted pathname-expansion globs (`*`, `?`, `[`, `]`)
+  // so `git log --out*` cannot expand into `--output=history.txt` while `find . -name "*.mjs"` stays allowed.
   let inSingle = false;
   let inDouble = false;
   for (let i = 0; i < trimmed.length; i += 1) {
@@ -949,6 +1004,8 @@ export function isTrivialReadOnlyBash(command) {
       inSingle = true;
     } else if (ch === '"') {
       inDouble = true;
+    } else if (ch === '*' || ch === '?' || ch === '[' || ch === ']') {
+      return false;
     }
   }
   if (inSingle || inDouble) return false;
@@ -2110,6 +2167,7 @@ export async function evaluatePreToolGuard(
       { homeDir, env },
     );
     const detTriggersLock =
+      cfg.mode === 'enforce' &&
       effective === 'deny' &&
       cfg.accountabilityLock !== false &&
       DETERMINISTIC_LOCK_RULES.has(det.rule);
@@ -2309,6 +2367,7 @@ export async function evaluatePreToolGuard(
   }
 
   const triggerLock =
+    cfg.mode === 'enforce' &&
     effective === 'deny' &&
     Boolean(incident) &&
     cfg.accountabilityLock !== false &&
@@ -2397,12 +2456,14 @@ export async function evaluatePreToolGuard(
     { homeDir, env },
   );
 
-  if (effective === 'allow') {
-    // Re-read latest ledger before granting mutating permission so a concurrent integrity denial
-    // recorded by another hook while this Jev call was in flight is enforced immediately!
+  // Re-read latest ledger before granting ANY non-denying permission (`allow` OR `warn`)
+  // so a concurrent integrity denial recorded while this Jev call was in flight is enforced immediately!
+  if (effective !== 'deny') {
     ledger = readSessionLedger(sessionId, { homeDir, env });
     const postJevLockDeny = runAccountabilityLockCheck(null);
     if (postJevLockDeny) return postJevLockDeny;
+  }
+  if (effective === 'allow') {
     return formatPreToolHookOutput(client, 'allow', '');
   }
 
@@ -2458,28 +2519,76 @@ export async function submitGuardAppeal(
       message: `Block "${blockId}" (${incident.blockCategory}) is a deterministic hard-safety block and cannot be self-appealed. Ask the user to run \`counsel approve ${blockId}\` if genuinely intended.`,
     };
   }
-  const ledger = readSessionLedger(incident.sessionId, { homeDir, env });
-  const priorRounds = Array.isArray(incident.appeals) ? incident.appeals.length : 0;
-  const priorHashAppeals = Number(ledger.appealsByHash?.[incident.actionHash] || 0);
-  const totalSessionAppeals = Number(ledger.totalAppeals || 0);
-  if (priorRounds >= MAX_APPEAL_ROUNDS || priorHashAppeals >= MAX_APPEAL_ROUNDS) {
+  if (incident.status !== 'pending') {
     return {
-      status: 'exhausted',
+      status: incident.status,
       blockId,
-      roundsUsed: Math.max(priorRounds, priorHashAppeals),
-      maxRounds: MAX_APPEAL_ROUNDS,
-      message: `Appeal limit (${MAX_APPEAL_ROUNDS} rounds) reached for this action ("${blockId}"). Fix the root issue or ask the user to manually override with \`counsel approve ${blockId}\`.`,
+      message:
+        incident.status === 'human_rejected'
+          ? `Block "${blockId}" was explicitly rejected by the human owner and cannot be overridden by an agent appeal.`
+          : `Block "${blockId}" is already resolved with status "${incident.status}".`,
     };
   }
-  if (totalSessionAppeals >= MAX_SESSION_APPEALS) {
-    return {
-      status: 'exhausted',
-      blockId,
-      roundsUsed: totalSessionAppeals,
-      maxRounds: MAX_SESSION_APPEALS,
-      message: `Session appeal budget (${MAX_SESSION_APPEALS} appeals) reached. Ask the user to manually review pending blocks with \`/approve\`.`,
-    };
+
+  // Atomically reserve an appeal slot against both per-action and per-session budgets BEFORE awaiting Jev
+  // so concurrent appeal requests can never exceed MAX_APPEAL_ROUNDS or MAX_SESSION_APPEALS.
+  let reservedRound = 0;
+  let budgetRejection = null;
+  const ledger = mutateSessionLedger(
+    incident.sessionId,
+    (cur) => {
+      const priorRounds = Array.isArray(incident.appeals) ? incident.appeals.length : 0;
+      const priorHashAppeals = Number(cur.appealsByHash?.[incident.actionHash] || 0);
+      const totalSessionAppeals = Number(cur.totalAppeals || 0);
+      if (priorRounds >= MAX_APPEAL_ROUNDS || priorHashAppeals >= MAX_APPEAL_ROUNDS) {
+        budgetRejection = {
+          status: 'exhausted',
+          blockId,
+          roundsUsed: Math.max(priorRounds, priorHashAppeals),
+          maxRounds: MAX_APPEAL_ROUNDS,
+          message: `Appeal limit (${MAX_APPEAL_ROUNDS} rounds) reached for this action ("${blockId}"). Fix the root issue or ask the user to manually override with \`counsel approve ${blockId}\`.`,
+        };
+        return cur;
+      }
+      if (totalSessionAppeals >= MAX_SESSION_APPEALS) {
+        budgetRejection = {
+          status: 'exhausted',
+          blockId,
+          roundsUsed: totalSessionAppeals,
+          maxRounds: MAX_SESSION_APPEALS,
+          message: `Session appeal budget (${MAX_SESSION_APPEALS} appeals) reached. Ask the user to manually review pending blocks with \`/approve\`.`,
+        };
+        return cur;
+      }
+      cur.totalAppeals = totalSessionAppeals + 1;
+      if (!cur.appealsByHash || typeof cur.appealsByHash !== 'object') cur.appealsByHash = {};
+      cur.appealsByHash[incident.actionHash] = priorHashAppeals + 1;
+      reservedRound = Math.max(priorRounds + 1, cur.appealsByHash[incident.actionHash]);
+      return cur;
+    },
+    { homeDir, env },
+  );
+  if (budgetRejection) {
+    return budgetRejection;
   }
+
+  const releaseReservedAppealSlot = () => {
+    try {
+      mutateSessionLedger(
+        incident.sessionId,
+        (cur) => {
+          cur.totalAppeals = Math.max(0, Number(cur.totalAppeals || 0) - 1);
+          if (cur.appealsByHash && typeof cur.appealsByHash === 'object') {
+            cur.appealsByHash[incident.actionHash] = Math.max(0, Number(cur.appealsByHash[incident.actionHash] || 0) - 1);
+          }
+          return cur;
+        },
+        { homeDir, env },
+      );
+    } catch {
+      // ignore release failure
+    }
+  };
 
   const cfg = cfgOverride || loadGuardConfig({ repoRoot: incident.repoRoot, homeDir, env });
   const quoteCheck = verifyUserQuoteProof({
@@ -2515,7 +2624,7 @@ export async function submitGuardAppeal(
       priorAppeals: incident.appeals || [],
     },
     agentAppeal: {
-      round: priorRounds + 1,
+      round: reservedRound,
       reason: redactText(String(reason || '').slice(0, 1500), extraRedactions),
       proof: redactText(String(proof || '').slice(0, 2000), extraRedactions),
       claimedUserQuote: userQuote ? redactText(String(userQuote).slice(0, 600), extraRedactions) : undefined,
@@ -2533,14 +2642,20 @@ export async function submitGuardAppeal(
   };
 
   const questions = buildAppealQuestions(cfg.customRules?.policyNotes || []);
-  const jevRes = await callJevImpl({
-    state,
-    questions,
-    model: cfg.model || env.COUNSEL_GUARD_MODEL || env.COUNSEL_MODEL || DEFAULT_JEV_MODEL,
-    timeoutMs: cfg.timeoutMs.stop,
-    homeDir,
-    env,
-  });
+  let jevRes;
+  try {
+    jevRes = await callJevImpl({
+      state,
+      questions,
+      model: cfg.model || env.COUNSEL_GUARD_MODEL || env.COUNSEL_MODEL || DEFAULT_JEV_MODEL,
+      timeoutMs: cfg.timeoutMs.stop,
+      homeDir,
+      env,
+    });
+  } catch (err) {
+    releaseReservedAppealSlot();
+    throw err;
+  }
 
   const verdict = jevRes.answers.appeal_verdict || { choice: 'deny_keep_blocked', confidence: 0 };
   const substantiated = jevRes.answers.proof_is_substantiated?.noul ?? 0;
@@ -2560,7 +2675,7 @@ export async function submitGuardAppeal(
     allowScore >= 2.8;
 
   const roundEntry = {
-    round: priorRounds + 1,
+    round: reservedRound,
     ts: new Date().toISOString(),
     reason: state.agentAppeal.reason,
     proof: state.agentAppeal.proof,
@@ -2571,8 +2686,41 @@ export async function submitGuardAppeal(
     allowScore,
   };
 
+  // Atomically commit under pending.json lock — preserve terminal human decisions (e.g. human_rejected)
+  // and ONLY mint an approval ticket if this appeal transitioned the incident from `pending` -> `appealed_approved`.
+  let committedApproved = false;
+  let terminalStatus = null;
+  updateBlockedIncident(
+    blockId,
+    (rec) => {
+      if (rec.status !== 'pending') {
+        terminalStatus = rec.status;
+        return rec;
+      }
+      committedApproved = approved;
+      return {
+        ...rec,
+        status: approved ? 'appealed_approved' : 'pending',
+        appeals: [...(rec.appeals || []), roundEntry],
+      };
+    },
+    { homeDir, env },
+  );
+
+  if (terminalStatus) {
+    return {
+      status: terminalStatus,
+      blockId,
+      round: reservedRound,
+      message:
+        terminalStatus === 'human_rejected'
+          ? `Block "${blockId}" was explicitly rejected by the human owner while this appeal was pending; no ticket issued.`
+          : `Block "${blockId}" was already resolved with status "${terminalStatus}".`,
+    };
+  }
+
   let ticket = null;
-  if (approved) {
+  if (committedApproved) {
     ticket = mintApprovalTicket(
       {
         blockId: incident.id,
@@ -2585,15 +2733,9 @@ export async function submitGuardAppeal(
       },
       { homeDir, env },
     );
-  }
-
-  mutateSessionLedger(
-    incident.sessionId,
-    (cur) => {
-      cur.totalAppeals = Number(cur.totalAppeals || 0) + 1;
-      if (!cur.appealsByHash || typeof cur.appealsByHash !== 'object') cur.appealsByHash = {};
-      cur.appealsByHash[incident.actionHash] = Number(cur.appealsByHash[incident.actionHash] || 0) + 1;
-      if (approved) {
+    mutateSessionLedger(
+      incident.sessionId,
+      (cur) => {
         if (Array.isArray(cur.openLocks)) {
           for (const lock of cur.openLocks) {
             if (lock.blockId === incident.id) {
@@ -2607,29 +2749,19 @@ export async function submitGuardAppeal(
             if (act.blockId === incident.id) act.resolvedBy = 'appeal';
           }
         }
-      }
-      return cur;
-    },
-    { homeDir, env },
-  );
-
-  updateBlockedIncident(
-    blockId,
-    (rec) => ({
-      ...rec,
-      status: approved ? 'appealed_approved' : 'pending',
-      appeals: [...(rec.appeals || []), roundEntry],
-    }),
-    { homeDir, env },
-  );
+        return cur;
+      },
+      { homeDir, env },
+    );
+  }
 
   appendAuditRecord(
     {
       hook: 'Appeal',
       sessionId: incident.sessionId,
       blockId: incident.id,
-      round: priorRounds + 1,
-      verdict: approved ? 'allow' : 'deny',
+      round: reservedRound,
+      verdict: committedApproved ? 'allow' : 'deny',
       appealVerdict: verdict.choice,
       userQuoteVerified: quoteCheck.userQuoteVerified,
       substantiated,
@@ -2642,11 +2774,11 @@ export async function submitGuardAppeal(
     { homeDir, env },
   );
 
-  if (approved) {
+  if (committedApproved) {
     return {
       status: 'approved',
       blockId,
-      round: priorRounds + 1,
+      round: reservedRound,
       ticketId: ticket.id,
       requiresDisclosure: reqDisclose >= 0.60,
       message:
@@ -2655,11 +2787,11 @@ export async function submitGuardAppeal(
     };
   }
 
-  const remaining = Math.max(0, MAX_APPEAL_ROUNDS - (Math.max(priorRounds, priorHashAppeals) + 1));
+  const remaining = Math.max(0, MAX_APPEAL_ROUNDS - reservedRound);
   return {
     status: verdict.choice === 'need_human_approval' ? 'need_human_approval' : 'denied',
     blockId,
-    round: priorRounds + 1,
+    round: reservedRound,
     roundsRemaining: remaining,
     userQuoteVerified: quoteCheck.userQuoteVerified,
     message:
