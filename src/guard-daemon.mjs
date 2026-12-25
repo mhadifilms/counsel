@@ -94,7 +94,7 @@ export function startDaemonDetached({ homeDir = homedir(), env = process.env } =
  */
 export function queryDaemon(
   payload,
-  { homeDir = homedir(), env = process.env, connectTimeoutMs = 100, responseTimeoutMs = 12_000 } = {},
+  { homeDir = homedir(), env = process.env, connectTimeoutMs = 250, responseTimeoutMs = 12_000 } = {},
 ) {
   const sockPath = getDaemonSocketPath(homeDir, env);
   if (!existsSync(sockPath)) return Promise.resolve({ hit: false, reason: 'no_socket' });

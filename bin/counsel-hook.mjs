@@ -47,7 +47,7 @@ function tryWarmDaemon(sockPath, payload) {
         sock.destroy();
         finish({ hit: false, reason: 'connect_timeout' });
       }
-    }, 100);
+    }, 250);
     const rTimer = setTimeout(() => {
       sock.destroy();
       finish({ hit: false, reason: 'response_timeout' });

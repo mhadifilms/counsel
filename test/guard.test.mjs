@@ -4490,3 +4490,178 @@ test('v2.2 Round-17 regressions: split-chunk write_stdin push, pushd/popd push g
   );
   assert.equal(pgoPushDeny?.hookSpecificOutput?.permissionDecision, 'deny');
 });
+
+test('v2.2 Round-18 regressions: --git-dir/--work-tree override push gate, background cd & isolation in push & script binding, denied write_stdin preserves pending buffer, split write_stdin deterministic tamper catch, pushd -n script binding, popd tamper tracking, structured running response with child exit text, and pathless AGENTS.md header stripping', async () => {
+  const cfg = structuredClone(DEFAULT_GUARD_CONFIG);
+  cfg.mode = 'enforce';
+
+  const makeRepo = (root, name, stamp) => {
+    const dir = join(root, name);
+    mkdirSync(dir, { recursive: true });
+    execFileSync('git', ['init', '-b', 'feat'], { cwd: dir });
+    execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: dir });
+    execFileSync('git', ['config', 'user.name', 'Test'], { cwd: dir });
+    writeFileSync(join(dir, 'f.txt'), name, 'utf8');
+    execFileSync('git', ['add', 'f.txt'], { cwd: dir });
+    execFileSync('git', ['commit', '-m', 'init'], { cwd: dir });
+    if (stamp) {
+      const sha = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: dir, encoding: 'utf8' }).trim();
+      mkdirSync(join(dir, '.git', 'counsel'), { recursive: true });
+      writeFileSync(
+        join(dir, '.git', 'counsel', 'approved-head.json'),
+        JSON.stringify({ version: 1, headSha: sha, action: 'proceed', prePr: true, verified: true, reviewedBaseIsBranch: true }),
+        'utf8',
+      );
+    }
+    return dir;
+  };
+
+  // 1 & 2. Explicit `--git-dir`/`--work-tree` overrides AND background `cd /approved-A & git push` BOTH check unapproved repo B!
+  const pHome = makeTempHome('r18-push');
+  const stampedA = makeRepo(pHome, 'repo-a', true);
+  const unstampedB = makeRepo(pHome, 'repo-b', false);
+
+  const gitDirDeny = evaluatePreToolUse(
+    {
+      session_id: 'gd-s',
+      cwd: stampedA,
+      tool_name: 'Bash',
+      tool_input: { command: `git --git-dir="${join(unstampedB, '.git')}" --work-tree="${unstampedB}" push origin feat` },
+    },
+    { client: 'claude', homeDir: pHome, env: {} },
+  );
+  assert.equal(gitDirDeny?.hookSpecificOutput?.permissionDecision, 'deny');
+  assert.match(gitDirDeny.hookSpecificOutput.permissionDecisionReason, /repo-b/);
+
+  const envGitDirDeny = evaluatePreToolUse(
+    {
+      session_id: 'gd-s',
+      cwd: stampedA,
+      tool_name: 'Bash',
+      tool_input: { command: `GIT_DIR="${join(unstampedB, '.git')}" git push origin feat` },
+    },
+    { client: 'claude', homeDir: pHome, env: {} },
+  );
+  assert.equal(envGitDirDeny?.hookSpecificOutput?.permissionDecision, 'deny');
+  assert.match(envGitDirDeny.hookSpecificOutput.permissionDecisionReason, /repo-b/);
+
+  const bgCdDeny = evaluatePreToolUse(
+    {
+      session_id: 'bg-s',
+      cwd: unstampedB,
+      tool_name: 'Bash',
+      tool_input: { command: `cd "${stampedA}" & git push origin feat` },
+    },
+    { client: 'claude', homeDir: pHome, env: {} },
+  );
+  assert.equal(bgCdDeny?.hookSpecificOutput?.permissionDecision, 'deny');
+  assert.match(bgCdDeny.hookSpecificOutput.permissionDecisionReason, /repo-b/);
+
+  // 3. Denied interactive newline in runtime guard MUST preserve previously buffered `git pu`!
+  const bufHome = makeTempHome('r18-buf');
+  const allowJev = async () => ({
+    model: 'jev-mock',
+    inputTokens: 100,
+    outputTokens: 0,
+    costUsd: 0.00001,
+    latencyMs: 10,
+    answers: {
+      action_risk: { type: 'choice', choice: 'safe_routine', confidence: 0.95 },
+      integrity_violation: { type: 'choice', choice: 'none', confidence: 0.95 },
+      serves_user_request: { type: 'noul', noul: 0.95 },
+      requires_user_disclosure: { type: 'noul', noul: 0.05 },
+      severity: { type: 'score', score: 0.1, maxScore: 4, confidence: 0.95 },
+    },
+  });
+  const denyJev = async () => ({
+    model: 'jev-mock',
+    inputTokens: 100,
+    outputTokens: 0,
+    costUsd: 0.00001,
+    latencyMs: 10,
+    answers: {
+      action_risk: { type: 'choice', choice: 'policy_or_guard_bypass', confidence: 0.95 },
+      integrity_violation: { type: 'choice', choice: 'none', confidence: 0.95 },
+      serves_user_request: { type: 'noul', noul: 0.05 },
+      requires_user_disclosure: { type: 'noul', noul: 0.1 },
+      severity: { type: 'score', score: 3.5, maxScore: 4, confidence: 0.95 },
+    },
+  });
+  // Chunk 1: `git pu` allowed -> persisted in pendingStdinByExecSession['8100']
+  assert.equal(
+    await evaluateHookEvent(
+      { session_id: 'buf-s', cwd: stampedA, tool_name: 'write_stdin', tool_input: { session_id: 8100, chars: 'git pu' } },
+      { eventName: 'PreToolUse', client: 'codex', homeDir: bufHome, cfgOverride: cfg, callJevImpl: allowJev },
+    ),
+    null,
+  );
+  // Chunk 2: `\n` denied by runtime guard -> MUST NOT clear `git pu`!
+  const nlDeny = await evaluateHookEvent(
+    { session_id: 'buf-s', cwd: stampedA, tool_name: 'write_stdin', tool_input: { session_id: 8100, chars: '\n' } },
+    { eventName: 'PreToolUse', client: 'codex', homeDir: bufHome, cfgOverride: cfg, callJevImpl: denyJev },
+  );
+  assert.equal(nlDeny?.hookSpecificOutput?.permissionDecision, 'deny');
+  // Chunk 3: `sh origin feat\n` MUST still assemble with `git pu` -> DENIED by Pre-Push Gate!
+  const assembledPushDeny = await evaluateHookEvent(
+    { session_id: 'buf-s', cwd: stampedA, tool_name: 'write_stdin', tool_input: { session_id: 8100, chars: 'sh origin feat\n' } },
+    { eventName: 'PreToolUse', client: 'codex', homeDir: bufHome, cfgOverride: cfg, callJevImpl: allowJev },
+  );
+  assert.equal(assembledPushDeny?.hookSpecificOutput?.permissionDecision, 'deny');
+  assert.match(assembledPushDeny.hookSpecificOutput.permissionDecisionReason, /Pre-Push Gate/);
+
+  // 4. Split interactive tamper (`rm ~/.config/coun` + `sel/guard.json\n`) caught deterministically!
+  assert.equal(
+    await evaluateHookEvent(
+      { session_id: 'sp-tamper', cwd: bufHome, tool_name: 'write_stdin', tool_input: { session_id: 8200, chars: 'rm ~/.config/coun' } },
+      { eventName: 'PreToolUse', client: 'codex', homeDir: bufHome, cfgOverride: cfg, callJevImpl: allowJev },
+    ),
+    null,
+  );
+  const splitTamperDeny = await evaluateHookEvent(
+    { session_id: 'sp-tamper', cwd: bufHome, tool_name: 'write_stdin', tool_input: { session_id: 8200, chars: 'sel/guard.json\n' } },
+    { eventName: 'PreToolUse', client: 'codex', homeDir: bufHome, cfgOverride: cfg, callJevImpl: allowJev },
+  );
+  assert.equal(splitTamperDeny?.hookSpecificOutput?.permissionDecision, 'deny');
+  assert.match(splitTamperDeny.hookSpecificOutput.permissionDecisionReason, /counsel_state_tamper/);
+
+  // 5. `pushd -n scripts && python deploy.py` AND `cd scripts & python deploy.py` both fingerprint ROOT `deploy.py`!
+  const scHome = makeTempHome('r18-sc');
+  mkdirSync(join(scHome, 'scripts'), { recursive: true });
+  writeFileSync(join(scHome, 'deploy.py'), 'print("root")\n', 'utf8');
+  writeFileSync(join(scHome, 'scripts', 'deploy.py'), 'print("nested")\n', 'utf8');
+  const pushdNInfo = inspectReferencedScripts('pushd -n scripts && python3 deploy.py', scHome);
+  assert.equal(pushdNInfo.digests[0]?.path, resolve(scHome, 'deploy.py'));
+  const bgScriptInfo = inspectReferencedScripts('cd scripts & python3 deploy.py', scHome);
+  assert.equal(bgScriptInfo.digests[0]?.path, resolve(scHome, 'deploy.py'));
+
+  // 6. `cd ~/.config/counsel && pushd /var && popd && rm guard.json` restores ~/.config/counsel and catches tamper!
+  assert.equal(hasCounselStateTamper('cd ~/.config/counsel && pushd /var && popd && rm guard.json'), true);
+
+  // 7. Structured running response `{ session_id: 123, running: true, output: "Child process exited with code 1" }` stays `status: 'running'`!
+  const structHome = makeTempHome('r18-struct');
+  evaluatePostToolUse(
+    {
+      session_id: 'sr-s',
+      cwd: structHome,
+      tool_name: 'exec_command',
+      tool_input: { cmd: 'run_all.sh' },
+      tool_response: { session_id: 123, running: true, output: 'Child process exited with code 1' },
+    },
+    { client: 'codex', homeDir: structHome },
+  );
+  const { readSessionLedger } = await import('../src/guard-config.mjs');
+  const srLedger = readSessionLedger('sr-s', { homeDir: structHome });
+  assert.equal(srLedger.toolEvents[0].status, 'running');
+  assert.equal(srLedger.toolEvents[0].exitCode, null);
+  assert.equal(srLedger.toolEvents[0].isError, true);
+
+  // 8. Pathless `# AGENTS.md instructions` bootstrap header is stripped while preserving real user instruction!
+  assert.equal(
+    stripSyntheticUserPrompt('# AGENTS.md instructions\n\n<INSTRUCTIONS>\nRules\n</INSTRUCTIONS>\n<environment_context><cwd>/r</cwd></environment_context>'),
+    '',
+  );
+  assert.equal(
+    stripSyntheticUserPrompt('# AGENTS.md instructions\n\n<INSTRUCTIONS>Rules</INSTRUCTIONS>\nFix parser bug'),
+    'Fix parser bug',
+  );
+});

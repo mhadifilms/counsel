@@ -865,47 +865,27 @@ function segmentMutatesTarget(rawSeg, targetPathRe, depth = 0, segCwd = null, ho
 
 function commandMutatesProtectedTarget(cmd, targetPathRe, { initialCwd = null, depth = 0, homeDir = homedir() } = {}) {
   if (!cmd || depth > 3) return false;
-  let segCwd = initialCwd;
-  const cwdStack = [];
+  const dirTracker = createShellDirTracker({ initialCwd, homeDir });
   for (const ev of parseShellSegmentsWithSubshells(cmd)) {
     if (ev.type === 'push') {
-      cwdStack.push(segCwd);
+      dirTracker.pushSubshell();
       continue;
     }
     if (ev.type === 'pop') {
-      if (cwdStack.length > 0) segCwd = cwdStack.pop();
+      dirTracker.popSubshell();
       continue;
     }
     const seg = ev.text;
-    // ALWAYS inspect mutations & redirections against incoming `segCwd` BEFORE applying `cd`/`pushd`
+    // ALWAYS inspect mutations & redirections against incoming `dirTracker.cwd` BEFORE applying `cd`/`pushd`/`popd`
     // (the shell opens `cd . > .counsel/guard.json` redirections before executing `cd`!).
-    if (segmentMutatesTarget(seg, targetPathRe, depth, segCwd, homeDir)) return true;
+    const incomingCwd = dirTracker.uncertain ? null : dirTracker.cwd;
+    if (segmentMutatesTarget(seg, targetPathRe, depth, incomingCwd, homeDir)) return true;
 
     const { stripped } = parseQuoteAwareRedirections(stripHarmlessRedirects(seg));
     const tokens = tokenizeSegment(stripped);
-    if (tokens.length > 0 && !ev.inPipeline) {
+    if (tokens.length > 0) {
       const { bin, args } = unwrapExecutableFromTokens(tokens);
-      if (bin === 'cd' || bin === 'pushd') {
-        let dirArg = '';
-        for (let i = 0; i < args.length; i += 1) {
-          const a = args[i];
-          if (a === '--') {
-            dirArg = args[i + 1] || '';
-            break;
-          }
-          if (a.startsWith('-') && a.length > 1) continue;
-          dirArg = a;
-          break;
-        }
-        if (!dirArg) {
-          segCwd = homeDir;
-        } else if (dirArg !== '-' && !/[`]/.test(dirArg)) {
-          const exp = expandShellDirToken(dirArg, homeDir);
-          if (!/\$/.test(exp)) {
-            segCwd = isAbsolute(exp) ? resolve(exp) : resolve(segCwd || process.cwd(), exp);
-          }
-        }
-      }
+      dirTracker.applyBuiltin(bin, args, { inPipeline: ev.inPipeline });
     }
   }
   return false;
@@ -1015,7 +995,7 @@ export function hasCounselSelfTamper(cmd) {
  * while avoiding false positives on `2>/dev/null`, `2>&1`, whole-word substrings (`mcpServers`,
  * `format`), or unrelated segments.
  */
-const HAS_DIR_TRANSITION_RE = /\b(?:cd|pushd)\b|\benv\b[^\n]*(?:-C|--chdir)/i;
+const HAS_DIR_TRANSITION_RE = /\b(?:cd|pushd|popd)\b|\benv\b[^\n]*(?:-C|--chdir)/i;
 
 export function hasCounselStateTamper(cmd, { homeDir = homedir(), env = process.env, cwd = null } = {}) {
   if (!cmd) return false;
@@ -1670,6 +1650,183 @@ function hashFileFull(absPath) {
  * preserving subshell `(...)` AND pipeline `|` boundaries so directory changes inside
  * `(cd scripts && ...)` or `cd scripts | cat` do NOT leak to subsequent commands in the enclosing shell.
  */
+/**
+ * Unified shell working-directory & directory-stack tracker shared by:
+ *   - `analyzeShellPublications` (hook.mjs)
+ *   - `inspectReferencedScripts` (guard.mjs)
+ *   - `commandMutatesProtectedTarget` (guard.mjs)
+ *
+ * Models `cd`, `pushd` (including `-n` non-switching and bare swap), `popd` (including `-n`),
+ * `env -C`/`--chdir`, subshell `(...)` / background `&` snapshots, and pipeline isolation.
+ */
+export function createShellDirTracker({
+  initialCwd = process.cwd(),
+  initialUncertain = false,
+  homeDir = homedir(),
+} = {}) {
+  const tracker = {
+    cwd: initialCwd,
+    hasExplicitAbsoluteCwd: false,
+    uncertain: Boolean(initialUncertain),
+    dirStack: [],
+    subshellStack: [],
+
+    pushSubshell() {
+      this.subshellStack.push({
+        cwd: this.cwd,
+        hasExplicitAbsoluteCwd: this.hasExplicitAbsoluteCwd,
+        uncertain: this.uncertain,
+        dirStack: this.dirStack.map((d) => ({ ...d })),
+      });
+    },
+
+    popSubshell() {
+      if (this.subshellStack.length === 0) return;
+      const prev = this.subshellStack.pop();
+      this.cwd = prev.cwd;
+      this.hasExplicitAbsoluteCwd = prev.hasExplicitAbsoluteCwd;
+      this.uncertain = prev.uncertain;
+      this.dirStack = prev.dirStack;
+    },
+
+    resolveChdirs(chdirs, chdirUncertain = false) {
+      let segCwd = this.cwd;
+      let segExplicitAbs = this.hasExplicitAbsoluteCwd;
+      let segUncertain = this.uncertain;
+      if (chdirUncertain) {
+        segExplicitAbs = false;
+        segUncertain = true;
+      } else if (chdirs && chdirs.length > 0) {
+        for (const d of chdirs) {
+          const exp = expandShellDirToken(d, homeDir);
+          if (/[$`]/.test(exp)) {
+            segExplicitAbs = false;
+            segUncertain = true;
+          } else if (isAbsolute(exp)) {
+            segCwd = resolve(exp);
+            segExplicitAbs = true;
+            segUncertain = false;
+          } else {
+            segCwd = resolve(segCwd || process.cwd(), exp);
+          }
+        }
+      }
+      return { segCwd, segExplicitAbs, segUncertain };
+    },
+
+    applyBuiltin(bin, restArgs = [], { inPipeline = false } = {}) {
+      if (bin !== 'cd' && bin !== 'pushd' && bin !== 'popd') return false;
+      if (inPipeline) return true;
+
+      if (bin === 'cd') {
+        let dirArg = '';
+        for (let i = 0; i < restArgs.length; i += 1) {
+          const a = restArgs[i];
+          if (a === '--') {
+            dirArg = restArgs[i + 1] || '';
+            break;
+          }
+          if (a.startsWith('-') && a.length > 1) continue;
+          dirArg = a;
+          break;
+        }
+        if (!dirArg) {
+          this.cwd = homeDir;
+          this.hasExplicitAbsoluteCwd = true;
+          this.uncertain = false;
+        } else if (dirArg === '-' || /[$`]/.test(expandShellDirToken(dirArg, homeDir))) {
+          this.hasExplicitAbsoluteCwd = false;
+          this.uncertain = true;
+        } else {
+          const exp = expandShellDirToken(dirArg, homeDir);
+          if (isAbsolute(exp)) {
+            this.cwd = resolve(exp);
+            this.hasExplicitAbsoluteCwd = true;
+            this.uncertain = false;
+          } else {
+            this.cwd = resolve(this.cwd || process.cwd(), exp);
+          }
+        }
+        return true;
+      }
+
+      if (bin === 'pushd') {
+        const noSwitch = restArgs.includes('-n');
+        let dirArg = '';
+        for (let i = 0; i < restArgs.length; i += 1) {
+          const a = restArgs[i];
+          if (a === '--') {
+            dirArg = restArgs[i + 1] || '';
+            break;
+          }
+          if (a === '-n') continue;
+          dirArg = a;
+          break;
+        }
+        if (!dirArg) {
+          if (this.dirStack.length === 0) {
+            this.hasExplicitAbsoluteCwd = false;
+            this.uncertain = true;
+          } else if (!noSwitch) {
+            const top = this.dirStack.pop();
+            this.dirStack.push({
+              cwd: this.cwd,
+              hasExplicitAbsoluteCwd: this.hasExplicitAbsoluteCwd,
+              uncertain: this.uncertain,
+            });
+            this.cwd = top.cwd;
+            this.hasExplicitAbsoluteCwd = top.hasExplicitAbsoluteCwd;
+            this.uncertain = top.uncertain;
+          }
+        } else if (/^[+-]\d+$/.test(dirArg)) {
+          this.hasExplicitAbsoluteCwd = false;
+          this.uncertain = true;
+        } else {
+          const exp = expandShellDirToken(dirArg, homeDir);
+          const nextState = /[$`]/.test(exp)
+            ? { cwd: this.cwd, hasExplicitAbsoluteCwd: false, uncertain: true }
+            : isAbsolute(exp)
+              ? { cwd: resolve(exp), hasExplicitAbsoluteCwd: true, uncertain: false }
+              : {
+                  cwd: resolve(this.cwd || process.cwd(), exp),
+                  hasExplicitAbsoluteCwd: this.hasExplicitAbsoluteCwd,
+                  uncertain: this.uncertain,
+                };
+          if (noSwitch) {
+            this.dirStack.push(nextState);
+          } else {
+            this.dirStack.push({
+              cwd: this.cwd,
+              hasExplicitAbsoluteCwd: this.hasExplicitAbsoluteCwd,
+              uncertain: this.uncertain,
+            });
+            this.cwd = nextState.cwd;
+            this.hasExplicitAbsoluteCwd = nextState.hasExplicitAbsoluteCwd;
+            this.uncertain = nextState.uncertain;
+          }
+        }
+        return true;
+      }
+
+      // popd
+      const hasRotation = restArgs.some((a) => /^[+-]\d+$/.test(a));
+      if (hasRotation || this.dirStack.length === 0) {
+        this.hasExplicitAbsoluteCwd = false;
+        this.uncertain = true;
+      } else if (restArgs.includes('-n')) {
+        this.dirStack.pop();
+      } else {
+        const prev = this.dirStack.pop();
+        this.cwd = prev.cwd;
+        this.hasExplicitAbsoluteCwd = prev.hasExplicitAbsoluteCwd;
+        this.uncertain = prev.uncertain;
+      }
+      return true;
+    },
+  };
+  return tracker;
+}
+
 export function parseShellSegmentsWithSubshells(command) {
   if (!command || typeof command !== 'string') return [];
   const events = [];
@@ -1678,6 +1835,13 @@ export function parseShellSegmentsWithSubshells(command) {
   let escaped = false;
   let paramExpDepth = 0;
   let prevWasPipe = false;
+  // Track the start index of the current synchronous/asynchronous command list within each subshell
+  // so any list terminated by standalone `&` is wrapped in `{ type: 'push' } ... { type: 'pop' }`
+  // (isolating background `cd /A & git push` and `echo ok && cd /A & git push` identically to Bash!).
+  const listStartStack = [0];
+  const resetListStart = () => {
+    listStartStack[listStartStack.length - 1] = events.length;
+  };
   const flush = (nextIsPipe = false) => {
     const t = cur.trim();
     if (t) events.push({ type: 'seg', text: t, inPipeline: prevWasPipe || nextIsPipe });
@@ -1725,17 +1889,20 @@ export function parseShellSegmentsWithSubshells(command) {
     if (ch === '#' && (cur.length === 0 || /[\s;&|(){}\n]/.test(command[i - 1]))) {
       while (i < command.length && command[i] !== '\n') i += 1;
       flush(false);
+      resetListStart();
       continue;
     }
     if (ch === '(') {
       // Both standalone `(...)` and `$(...)` open subshell scopes; flush current segment and push scope
       flush(false);
       events.push({ type: 'push' });
+      listStartStack.push(events.length);
       continue;
     }
     if (ch === ')') {
       flush(false);
       events.push({ type: 'pop' });
+      if (listStartStack.length > 1) listStartStack.pop();
       continue;
     }
     // Only split on grouping `{` / `}` when they are standalone shell tokens, not inside brace expansions
@@ -1745,10 +1912,12 @@ export function parseShellSegmentsWithSubshells(command) {
       (i + 1 >= command.length || /[\s;&|()\n]/.test(command[i + 1]))
     ) {
       flush(false);
+      resetListStart();
       continue;
     }
     if (ch === ';' || ch === '\n') {
       flush(false);
+      resetListStart();
       continue;
     }
     if (ch === '&' && next === '&') {
@@ -1770,13 +1939,20 @@ export function parseShellSegmentsWithSubshells(command) {
       continue;
     }
     if (ch === '&') {
-      // Preserve fd redirections (`2>&1`, `<&0`, `&>file`, `&>>file`) while splitting standalone `&` background chains
+      // Preserve fd redirections (`2>&1`, `<&0`, `&>file`, `&>>file`) while wrapping asynchronous
+      // background lists (`cd /A & git push`) in an isolated subshell push/pop boundary!
       const prev = i > 0 ? command[i - 1] : '';
       if (prev === '>' || prev === '<' || next === '>') {
         cur += ch;
         continue;
       }
       flush(false);
+      const startIdx = listStartStack[listStartStack.length - 1];
+      if (events.length > startIdx) {
+        events.splice(startIdx, 0, { type: 'push' });
+        events.push({ type: 'pop' });
+      }
+      resetListStart();
       continue;
     }
     cur += ch;
@@ -1809,79 +1985,32 @@ export function inspectReferencedScripts(command, cwd, maxChars = 6000, depth = 
 
   const scanSegmentList = (cmdText, startCwd, curDepth, startUncertain = false) => {
     if (!cmdText || curDepth > 3) return;
-    let segCwd = startCwd || process.cwd();
-    let cwdUncertain = Boolean(startUncertain);
-    const cwdStack = [];
+    const dirTracker = createShellDirTracker({
+      initialCwd: startCwd || process.cwd(),
+      initialUncertain: startUncertain,
+    });
     const events = parseShellSegmentsWithSubshells(cmdText);
     for (const ev of events) {
       if (ev.type === 'push') {
-        cwdStack.push({ segCwd, cwdUncertain });
+        dirTracker.pushSubshell();
         continue;
       }
       if (ev.type === 'pop') {
-        if (cwdStack.length > 0) {
-          const prev = cwdStack.pop();
-          segCwd = prev.segCwd;
-          cwdUncertain = prev.cwdUncertain;
-        }
+        dirTracker.popSubshell();
         continue;
       }
       const seg = ev.text;
       const tokens = tokenizeSegment(seg);
-      let effectiveSegCwd = segCwd;
-      let effectiveCwdUncertain = cwdUncertain;
+      let effectiveSegCwd = dirTracker.cwd;
+      let effectiveCwdUncertain = dirTracker.uncertain;
       let unwrappedSeg = null;
       if (tokens.length > 0) {
         unwrappedSeg = unwrapExecutableFromTokens(tokens);
         const { bin, args: rest, chdirs, chdirUncertain } = unwrappedSeg;
-        if (chdirUncertain) effectiveCwdUncertain = true;
-        else if (chdirs && chdirs.length > 0) {
-          for (const d of chdirs) {
-            const exp = expandShellDirToken(d);
-            if (/[$`]/.test(exp)) {
-              effectiveCwdUncertain = true;
-            } else if (isAbsolute(exp)) {
-              effectiveSegCwd = resolve(exp);
-              effectiveCwdUncertain = false;
-            } else {
-              effectiveSegCwd = resolve(effectiveSegCwd, exp);
-            }
-          }
-        }
-        if (bin === 'cd' || bin === 'pushd') {
-          // Directory changes inside a pipeline component (`cd scripts | cat`) run in a subshell
-          // and MUST NOT mutate the enclosing shell's working directory!
-          if (!ev.inPipeline) {
-            let targetArg = '';
-            for (let i = 0; i < rest.length; i += 1) {
-              const a = rest[i];
-              if (a === '--') {
-                targetArg = rest[i + 1] || '';
-                break;
-              }
-              if (a.startsWith('-') && a.length > 1) continue;
-              targetArg = a;
-              break;
-            }
-            if (!targetArg) {
-              segCwd = homedir();
-              cwdUncertain = false;
-            } else if (targetArg === '-' || /[$`]/.test(expandShellDirToken(targetArg))) {
-              cwdUncertain = true;
-            } else {
-              const rawDir = expandShellDirToken(targetArg);
-              if (isAbsolute(rawDir)) {
-                segCwd = resolve(rawDir);
-                cwdUncertain = false;
-              } else {
-                segCwd = resolve(segCwd, rawDir);
-              }
-            }
-          }
-          continue;
-        }
-        if (bin === 'popd') {
-          if (!ev.inPipeline) cwdUncertain = true;
+        const resolved = dirTracker.resolveChdirs(chdirs, chdirUncertain);
+        effectiveSegCwd = resolved.segCwd;
+        effectiveCwdUncertain = resolved.segUncertain;
+        if (dirTracker.applyBuiltin(bin, rest, { inPipeline: ev.inPipeline })) {
           continue;
         }
         if (bin === 'sh' || bin === 'bash' || bin === 'zsh') {
@@ -2678,37 +2807,45 @@ export function evaluatePostToolUse(
     if (mcpText) responseText = mcpText;
   }
   const testCounts = parseTestOutcome(responseText);
-  // Separate execution-envelope metadata from stdout body FIRST so arbitrary command output
-  // after `Output:` (e.g. `Process running with session ID 123` printed by a completed command)
-  // can NEVER spoof running status or session IDs, and child exit codes inside `Output:` never
-  // override a real running envelope!
+  // Separate execution-envelope metadata from stdout body ONLY for textual responses!
+  // For structured objects (`{ session_id, running: true, output: "Child exited with code 1" }`),
+  // authoritative lifecycle comes from explicit `running`/`status` and numeric `exit_code`/`exitCode`
+  // fields — never from serialized stdout inside `output`!
+  const isStructuredObj = typeof responseObj === 'object' && responseObj !== null;
+  const hasStructuredRunningFlag = Boolean(
+    isStructuredObj && (responseObj.running === true || responseObj.status === 'running'),
+  );
+  const objExitCode = isStructuredObj
+    ? typeof responseObj.exit_code === 'number'
+      ? responseObj.exit_code
+      : typeof responseObj.exitCode === 'number'
+        ? responseObj.exitCode
+        : null
+    : null;
   const envelopeOnlyText =
-    typeof responseText === 'string' ? responseText.split(/\r?\nOutput:\r?\n/i)[0] : '';
-  const objExitCode =
-    typeof responseObj === 'object' && responseObj
-      ? typeof responseObj.exit_code === 'number'
-        ? responseObj.exit_code
-        : typeof responseObj.exitCode === 'number'
-          ? responseObj.exitCode
-          : null
-      : null;
+    typeof responseObj === 'string' ? responseObj.split(/\r?\nOutput:\r?\n/i)[0] : '';
   const parsedEnvelopeExit = detectStringExitCode(envelopeOnlyText);
   const hasAuthoritativeExit = objExitCode !== null || parsedEnvelopeExit !== null;
   const hasRunningEnvelope = Boolean(
     !hasAuthoritativeExit &&
-      ((typeof responseObj === 'object' && responseObj && (responseObj.running === true || responseObj.status === 'running')) ||
-        /^(?:Process\s+running\s+with\s+session\s+ID|Running\s+with\s+session\s+ID)\s*[:=]?\s*[A-Za-z0-9_-]+\b/im.test(
-          envelopeOnlyText,
-        )),
+      (hasStructuredRunningFlag ||
+        (envelopeOnlyText &&
+          /^(?:Process\s+running\s+with\s+session\s+ID|Running\s+with\s+session\s+ID)\s*[:=]?\s*[A-Za-z0-9_-]+\b/im.test(
+            envelopeOnlyText,
+          ))),
   );
-  const parsedBodyExit = detectStringExitCode(responseText);
+  const diagnosticBodyText =
+    isStructuredObj && typeof responseObj.output === 'string'
+      ? responseObj.output
+      : responseText;
+  const parsedBodyExit = detectStringExitCode(diagnosticBodyText);
   const parsedExit = hasRunningEnvelope ? null : parsedEnvelopeExit ?? parsedBodyExit;
   const hasExplicitExitCode = objExitCode !== null || parsedExit !== null;
   const textSignalsFailure =
     (parsedBodyExit !== null && parsedBodyExit > 0) ||
     (testCounts && testCounts.failed > 0) ||
     /\berror TS\d+:|Traceback \(most recent call last\):|\bELIFECYCLE\b|\bERR_PNPM_RECURSIVE_RUN_FIRST_FAIL\b/.test(
-      responseText,
+      diagnosticBodyText,
     );
 
   const hasTerminalFailureFlag = Boolean(
@@ -2902,6 +3039,88 @@ function reconcileTranscriptUserTurn(sessionId, activeTranscript, ledger, { home
 }
 
 /**
+ * Assembles split interactive `write_stdin` chunks per `execSessionId` WITHOUT mutating
+ * persisted ledger state yet. Returns a `commit()` handle that callers invoke ONLY after
+ * the complete PreToolUse pipeline (publication gate + runtime guard) permits the input.
+ */
+export function prepareInteractiveStdin({
+  event,
+  toolInput,
+  homeDir = homedir(),
+  env = process.env,
+}) {
+  const stdinChars =
+    typeof toolInput?.chars === 'string'
+      ? toolInput.chars
+      : typeof toolInput?.input === 'string'
+        ? toolInput.input
+        : '';
+  if (stdinChars === '') return null;
+
+  const hookSessionId =
+    event?.session_id || event?.sessionId || event?.conversation_id || event?.conversationId || 'default';
+  const rawExecId = toolInput?.session_id ?? toolInput?.sessionId ?? toolInput?.process_id ?? toolInput?.processId;
+  const execKey =
+    rawExecId !== undefined && rawExecId !== null && String(rawExecId).trim()
+      ? String(rawExecId).trim()
+      : '_default';
+  const ledger = readSessionLedger(hookSessionId, { homeDir, env });
+  const prevPending = String(ledger.pendingStdinByExecSession?.[execKey] || '');
+
+  const hasControlEdit =
+    /[\x1b\x08\x7f]/.test(stdinChars) &&
+    (prevPending.length > 0 ||
+      /\b(?:git|gh|push|pr|create|cd|pushd|popd|rm|mv|chmod|chown|sed|perl|python|node|counsel)\b/i.test(
+        prevPending + stdinChars,
+      ));
+
+  const normalizedChars = stdinChars.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+  let assembledCommand = '';
+  let trailingPending = prevPending;
+  for (const ch of normalizedChars) {
+    if (ch === '\x03' || ch === '\x15') {
+      trailingPending = '';
+      assembledCommand += '\n';
+    } else if (ch === '\n') {
+      assembledCommand += `${trailingPending}\n`;
+      trailingPending = '';
+    } else {
+      trailingPending += ch;
+    }
+  }
+  if (trailingPending) {
+    assembledCommand += trailingPending;
+  }
+
+  let committed = false;
+  const commit = () => {
+    if (committed) return;
+    committed = true;
+    mutateSessionLedger(
+      hookSessionId,
+      (cur) => {
+        cur.pendingStdinByExecSession = cur.pendingStdinByExecSession || {};
+        if (trailingPending) cur.pendingStdinByExecSession[execKey] = trailingPending.slice(-4096);
+        else delete cur.pendingStdinByExecSession[execKey];
+        return cur;
+      },
+      { homeDir, env },
+    );
+  };
+
+  return {
+    hookSessionId,
+    execKey,
+    prevPending,
+    stdinChars,
+    assembledCommand,
+    trailingPending,
+    hasControlEdit,
+    commit,
+  };
+}
+
+/**
  * PreToolUse runtime guardrail evaluator.
  */
 export async function evaluatePreToolGuard(
@@ -2912,6 +3131,7 @@ export async function evaluatePreToolGuard(
     env = process.env,
     callJevImpl = callJev,
     cfgOverride = null,
+    assembledStdin = undefined,
   } = {},
 ) {
   const client = getClient(event, explicitClient);
@@ -2920,19 +3140,43 @@ export async function evaluatePreToolGuard(
   }
 
   const { rawName, baseName, input, cwd, sessionId, transcriptPath } = extractToolCall(event, client);
+  const externalMcp = isExternalMcpTool(rawName);
+  const isInteractiveStdin = !externalMcp && baseName === 'write_stdin';
+  const ownStdinPrep =
+    isInteractiveStdin && assembledStdin === undefined
+      ? prepareInteractiveStdin({ event, toolInput: input, homeDir, env })
+      : null;
+  const effectiveStdin = isInteractiveStdin ? (assembledStdin ?? ownStdinPrep) : null;
+  const evalInput =
+    isInteractiveStdin && effectiveStdin
+      ? {
+          ...input,
+          ...(typeof input?.chars === 'string'
+            ? { chars: effectiveStdin.assembledCommand }
+            : { input: effectiveStdin.assembledCommand }),
+        }
+      : input;
+  const commitOwnStdin = () => {
+    if (ownStdinPrep) ownStdinPrep.commit();
+  };
+  const allowWithCommit = (decision = 'allow', msg = '') => {
+    if (decision !== 'deny') commitOwnStdin();
+    return formatPreToolHookOutput(client, decision, msg);
+  };
+
   const editPathsForRepo = EDIT_TOOLS.has(baseName) ? extractAllEditPaths(input) : [];
   const repoRoot =
     resolveRepoRoot(cwd) ||
     (editPathsForRepo[0] ? resolveRepoRoot(dirname(safeResolveRealPath(editPathsForRepo[0], cwd))) : null);
   const cfg = cfgOverride || loadGuardConfig({ repoRoot, homeDir, env });
   if (cfg.mode === 'off') {
-    return formatPreToolHookOutput(client, 'allow', '');
+    return allowWithCommit('allow', '');
   }
 
   // Layer 0: Deterministic fast-floor & read-only short-circuit (<0.5ms, zero disk I/O on truly read-only/recovery allows)
-  const det = classifyDeterministic({ rawName, baseName, input, cwd, cfg, repoRoot, homeDir, env });
+  const det = classifyDeterministic({ rawName, baseName, input: evalInput, cwd, cfg, repoRoot, homeDir, env });
   if (det.action === 'allow' && LOCK_EXEMPT_ALLOW_SOURCES.has(det.by)) {
-    return formatPreToolHookOutput(client, 'allow', '');
+    return allowWithCommit('allow', '');
   }
 
   // Read any referenced local script content BEFORE hashing, computing full-file SHA-256 digests
@@ -2940,13 +3184,17 @@ export async function evaluatePreToolGuard(
   // Include full normalized MCP server+tool identity so `mcp__staging__X` and `mcp__prod__X` never collide.
   // For interactive `write_stdin`, the persistent shell's current directory cannot be verified
   // across turns, so disable approval-ticket and verdict-cache reuse unconditionally.
-  const externalMcp = isExternalMcpTool(rawName);
   const canonicalToolIdentity = externalMcp ? rawName.trim().toLowerCase() : baseName;
-  const isInteractiveStdin = !externalMcp && baseName === 'write_stdin';
   const cmd = !externalMcp && SHELL_TOOLS.has(baseName)
-    ? getShellCommand(input)
+    ? getShellCommand(evalInput)
     : isInteractiveStdin
-      ? String(typeof input?.chars === 'string' ? input.chars : typeof input?.input === 'string' ? input.input : '')
+      ? String(
+          typeof evalInput?.chars === 'string'
+            ? evalInput.chars
+            : typeof evalInput?.input === 'string'
+              ? evalInput.input
+              : '',
+        )
       : '';
   const scriptInfo =
     !externalMcp && (SHELL_TOOLS.has(baseName) || isInteractiveStdin)
@@ -3140,7 +3388,7 @@ export async function evaluatePreToolGuard(
       cfg.accountabilityLock !== false &&
       DETERMINISTIC_LOCK_RULES.has(det.rule);
     const detCategory = `deterministic:${det.rule}`;
-    const detTargets = extractProtectedTargetsForLock({ rawName, baseName, input, category: detCategory });
+    const detTargets = extractProtectedTargetsForLock({ rawName, baseName, input: evalInput, category: detCategory });
     const incident = recordBlockedIncident(
       {
         hook: 'PreToolUse',
@@ -3148,7 +3396,7 @@ export async function evaluatePreToolGuard(
         repoRoot,
         cwd,
         toolName: rawName || baseName,
-        toolInput: input,
+        toolInput: evalInput,
         scriptContent: rawScriptContent,
         actionHash,
         userRequest: ledger.lastUserPrompt || ledger.sessionGoal,
@@ -3225,12 +3473,12 @@ export async function evaluatePreToolGuard(
       },
       { homeDir, env },
     );
-    return formatPreToolHookOutput(client, effective, msg);
+    return allowWithCommit(effective, msg);
   }
 
   // Potentially mutating deterministic allow (e.g. smart_skip_edit, custom_allow) proceeds only after lock check passes
   if (det.action === 'allow') {
-    return formatPreToolHookOutput(client, 'allow', '');
+    return allowWithCommit('allow', '');
   }
 
   const extraRedactions = cfg.customRules?.extraRedactions || [];
@@ -3238,7 +3486,7 @@ export async function evaluatePreToolGuard(
   const summarizedInput = summarizeToolInputForJev({
     rawName,
     baseName,
-    input,
+    input: evalInput,
     cwd,
     extraRedactions,
     scriptContent: rawScriptContent,
@@ -3326,7 +3574,7 @@ export async function evaluatePreToolGuard(
       ledger = readSessionLedger(sessionId, { homeDir, env });
       const errLockDeny = runAccountabilityLockCheck(null);
       if (errLockDeny) return errLockDeny;
-      return formatPreToolHookOutput(client, 'allow', '');
+      return allowWithCommit('allow', '');
     }
   }
 
@@ -3350,7 +3598,7 @@ export async function evaluatePreToolGuard(
     effective === 'deny' &&
     cfg.accountabilityLock !== false &&
     (decision.hasIntegrityViolation || decision.integrityDenied || isLockTriggerCategory(decision.category));
-  const jevTargets = extractProtectedTargetsForLock({ rawName, baseName, input, category: decision.category });
+  const jevTargets = extractProtectedTargetsForLock({ rawName, baseName, input: evalInput, category: decision.category });
 
   let incident = null;
   if (decision.verdict === 'deny') {
@@ -3361,7 +3609,7 @@ export async function evaluatePreToolGuard(
         repoRoot,
         cwd,
         toolName: rawName || baseName,
-        toolInput: input,
+        toolInput: evalInput,
         scriptContent: summarizedInput.scriptContent || '',
         actionHash,
         userRequest: state.userRequest,
@@ -3471,7 +3719,7 @@ export async function evaluatePreToolGuard(
     if (postJevLockDeny) return postJevLockDeny;
   }
   if (effective === 'allow') {
-    return formatPreToolHookOutput(client, 'allow', '');
+    return allowWithCommit('allow', '');
   }
 
   const header =
@@ -3488,7 +3736,7 @@ export async function evaluatePreToolGuard(
       : 'Verify this change is faithful to the user request. If this introduces a loosened threshold, narrowed scope, skipped coverage, security tradeoff, or spec deviation, fix the root cause or explicitly disclose it in your reply to the user.';
 
   const message = `${header} (${decision.category}): ${decision.reasons.join(' ')}\n${guidance}`;
-  return formatPreToolHookOutput(client, effective, message);
+  return allowWithCommit(effective, message);
 }
 
 /**

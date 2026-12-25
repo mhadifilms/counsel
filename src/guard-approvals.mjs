@@ -531,7 +531,7 @@ const SYNTHETIC_BANNER_RE =
   /^\s*(?:Stop hook feedback:|Counsel Guardrail \[|Update on pull request #\d+\b|\[T3 Code:)/i;
 const SYNTHETIC_XML_BLOCK_RE =
   /<(task-notification|system-reminder|local-command-stdout|command-name|command-message|command-args|environment_context|INSTRUCTIONS|permissions instructions|user_instructions|collaboration_mode|turn_aborted|subagent_notification)>[\s\S]*?<\/\1>/gi;
-const CODEX_AGENTS_MD_HEADER_RE = /^\s*#\s+AGENTS\.md instructions for [^\n]*(?:\n|$)/i;
+const CODEX_AGENTS_MD_HEADER_RE = /^\s*#\s+AGENTS\.md instructions(?:\s+for\s+[^\n]*)?(?:\n|$)/i;
 
 /**
  * Strips recognized synthetic harness XML wrappers & Codex AGENTS.md bootstrap headers from
