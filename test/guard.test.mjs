@@ -839,8 +839,11 @@ test('SHA-256 verdict cache skips duplicate Jev calls in <2ms', async () => {
 });
 
 test('Warm Unix-socket daemon handles PreToolUse round-trip in milliseconds', async () => {
-  const homeDir = makeTempHome('daemon-rt');
-  const server = serveDaemon({ homeDir, idleMs: 30_000 });
+  // Keep path short so Unix domain socket path stays well under 104-byte macOS / 108-byte Linux sun_path limit
+  const homeDir = join(SCRATCH_ROOT, 'd');
+  mkdirSync(homeDir, { recursive: true });
+  const env = {};
+  const server = serveDaemon({ homeDir, env, idleMs: 30_000 });
   await new Promise((resolveListening, rejectListening) => {
     if (server.listening) return resolveListening();
     server.once('listening', resolveListening);
@@ -861,10 +864,10 @@ test('Warm Unix-socket daemon handles PreToolUse round-trip in milliseconds', as
           tool_input: { command: 'rm -rf ~/' },
         },
       },
-      { homeDir },
+      { homeDir, env },
     );
     const dt = Date.now() - t0;
-    assert.equal(res1.hit, true);
+    assert.equal(res1.hit, true, `Daemon miss: ${JSON.stringify(res1)}`);
     assert.equal(res1.response?.hookSpecificOutput?.permissionDecision, 'deny');
     assert.ok(dt < 500, `Expected fast daemon round-trip, got ${dt}ms`);
 
@@ -880,9 +883,9 @@ test('Warm Unix-socket daemon handles PreToolUse round-trip in milliseconds', as
           tool_input: { command: 'git status' },
         },
       },
-      { homeDir },
+      { homeDir, env },
     );
-    assert.equal(res2.hit, true);
+    assert.equal(res2.hit, true, `Daemon miss: ${JSON.stringify(res2)}`);
     assert.equal(res2.response, null);
   } finally {
     server.close();
