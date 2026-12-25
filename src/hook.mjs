@@ -141,39 +141,48 @@ function formatHookResponse(client, decision, reason = '') {
   return null; // Claude Code & Codex allow on empty stdout + exit 0
 }
 
-function extractRepoSlugFromRemoteUrl(url) {
+function extractRemoteHostAndSlug(url) {
   if (!url || typeof url !== 'string') return null;
   const cleaned = url.trim().replace(/\.git$/i, '');
-  // SSH: git@github.com:owner/repo  or  ssh://git@github.com/owner/repo
-  const sshColon = /^[^@/\s]+@[^:/\s]+:([^/\s]+\/[^/\s]+)$/.exec(cleaned);
-  if (sshColon?.[1]) return sshColon[1].toLowerCase();
-  // HTTPS/SSH URL: https://github.com/owner/repo
-  const httpUrl = /^(?:https?|ssh):\/\/[^/\s]+\/([^/\s]+\/[^/\s]+)(?:\/.*)?$/i.exec(cleaned);
-  if (httpUrl?.[1]) return httpUrl[1].toLowerCase();
+  // SSH scp-style: git@github.com:owner/repo
+  const sshColon = /^[^@/\s]+@([^:/\s]+):([^/\s]+\/[^/\s]+)$/.exec(cleaned);
+  if (sshColon?.[1] && sshColon?.[2]) {
+    return { host: sshColon[1].toLowerCase(), slug: sshColon[2].toLowerCase() };
+  }
+  // HTTPS/SSH URL: https://github.com/owner/repo  or  ssh://git@github.com:22/owner/repo
+  const httpUrl = /^(?:https?|ssh):\/\/(?:[^@/\s]+@)?([^:/\s]+)(?::\d+)?\/([^/\s]+\/[^/\s]+)(?:\/.*)?$/i.exec(cleaned);
+  if (httpUrl?.[1] && httpUrl?.[2]) {
+    return { host: httpUrl[1].toLowerCase(), slug: httpUrl[2].toLowerCase() };
+  }
   return null;
 }
 
-function normalizeRequestedRepoSlug(raw) {
+function normalizeRequestedRepoIdentity(raw, defaultHost = 'github.com') {
   if (!raw || typeof raw !== 'string') return null;
   const trimmed = raw.trim().replace(/\.git$/i, '');
-  const fromUrl = extractRepoSlugFromRemoteUrl(trimmed);
+  const fromUrl = extractRemoteHostAndSlug(trimmed);
   if (fromUrl) return fromUrl;
+  // HOST/OWNER/REPO form supported by `gh --repo host/owner/repo`
+  const hostSlug = /^([A-Za-z0-9.-]+\.[A-Za-z]{2,})\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)$/.exec(trimmed);
+  if (hostSlug) {
+    return { host: hostSlug[1].toLowerCase(), slug: hostSlug[2].toLowerCase() };
+  }
   const m = /^([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)$/.exec(trimmed);
-  return m ? m[1].toLowerCase() : null;
+  return m ? { host: (defaultHost || 'github.com').toLowerCase(), slug: m[1].toLowerCase() } : null;
 }
 
 function getRepoRemotesWithSlugs(repoRoot) {
   const remotes = [];
   const seen = new Set();
   const addUrl = (name, url) => {
-    const slug = extractRepoSlugFromRemoteUrl(url);
-    if (name && slug && url && !seen.has(`${name}\0${slug}\0${url}`)) {
-      seen.add(`${name}\0${slug}\0${url}`);
-      remotes.push({ name, slug, url });
+    const parsed = extractRemoteHostAndSlug(url);
+    if (name && parsed && url && !seen.has(`${name}\0${parsed.host}\0${parsed.slug}\0${url}`)) {
+      seen.add(`${name}\0${parsed.host}\0${parsed.slug}\0${url}`);
+      remotes.push({ name, host: parsed.host, slug: parsed.slug, url });
     }
   };
-  // Read raw configured `remote.<name>.url` AND `remote.<name>.pushurl` (preserving the exact URL
-  // bound to each slug so fetch/push split-URL remotes never verify the wrong repo!).
+  // Read raw configured `remote.<name>.url` AND `remote.<name>.pushurl` (preserving the exact host+URL
+  // bound to each slug so GitLab vs GitHub or fetch/push split-URL remotes never verify the wrong repo!).
   const cfgOut = git(repoRoot, ['config', '--get-regexp', '^remote\\.[^.]+\\.(url|pushurl)$'], { allowFail: true });
   for (const line of cfgOut.split('\n')) {
     const m = /^remote\.([^.\s]+)\.(?:url|pushurl)\s+(.+)$/.exec(line.trim());
@@ -187,7 +196,14 @@ function getRepoRemotesWithSlugs(repoRoot) {
   return remotes;
 }
 
-function queryLiveRemoteBranchSha(repoRoot, remoteUrl, branchName, remoteSlug = null, budgetMs = 4000) {
+function queryLiveRemoteBranchSha(
+  repoRoot,
+  remoteUrl,
+  branchName,
+  remoteSlug = null,
+  budgetMs = 4000,
+  remoteHost = 'github.com',
+) {
   if (!remoteUrl || !branchName || budgetMs < 250) return { ok: false, sha: '' };
   const targetRef = `refs/heads/${branchName}`;
   const startMs = Date.now();
@@ -210,20 +226,21 @@ function queryLiveRemoteBranchSha(repoRoot, remoteUrl, branchName, remoteSlug = 
       }
     }
   }
-  // Fallback: authoritative GitHub API lookup via `gh api` when Git transport auth is unavailable
+  // Fallback: authoritative GitHub API lookup via `gh api` (bound to the exact host!) when Git transport auth is unavailable
   const remainingMs = budgetMs - (Date.now() - startMs);
   if (remainingMs >= 300 && remoteSlug && /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(remoteSlug)) {
     try {
-      const apiOut = execFileSync(
-        'gh',
-        ['api', `repos/${remoteSlug}/git/ref/heads/${encodeURIComponent(branchName)}`, '--jq', '.object.sha'],
-        {
-          cwd: repoRoot,
-          encoding: 'utf8',
-          timeout: Math.min(2000, remainingMs),
-          stdio: ['ignore', 'pipe', 'ignore'],
-        },
-      ).trim();
+      const ghArgs = ['api'];
+      if (remoteHost && remoteHost !== 'github.com') {
+        ghArgs.push('--hostname', remoteHost);
+      }
+      ghArgs.push(`repos/${remoteSlug}/git/ref/heads/${encodeURIComponent(branchName)}`, '--jq', '.object.sha');
+      const apiOut = execFileSync('gh', ghArgs, {
+        cwd: repoRoot,
+        encoding: 'utf8',
+        timeout: Math.min(2000, remainingMs),
+        stdio: ['ignore', 'pipe', 'ignore'],
+      }).trim();
       if (/^[0-9a-f]{40}$/i.test(apiOut)) {
         return { ok: true, sha: apiOut.toLowerCase() };
       }
@@ -503,28 +520,34 @@ export function evaluatePreToolUse(
     const branch = git(repoRoot, ['rev-parse', '--abbrev-ref', 'HEAD'], { allowFail: true }).trim() || 'HEAD';
 
     // When PR creation names an explicit target repository (`--repo owner/name` or MCP `repository_full_name` / `owner`+`repo`)
-    // or explicit head branch/fork (`--head` / MCP `head_branch` / `head` / `head_repo`), bind them to this local checkout
-    // BEFORE trusting its approval stamp so an approved checkout A can NEVER authorize a PR for unapproved repo/fork/branch B!
+    // or explicit head branch/fork (`--head` / MCP `head_branch` / `head` / `head_repo`), bind BOTH host and slug
+    // to this local checkout BEFORE trusting its approval stamp so a GitLab remote or checkout A can NEVER authorize
+    // a GitHub PR for unapproved host/repo/fork/branch B!
     const localRemotes =
       gated.requestedRepoSlug || gated.requestedHead || gated.requestedHeadRepo || gated.isMcpPrTool
         ? getRepoRemotesWithSlugs(repoRoot)
         : [];
-    const localSlugs = new Set(localRemotes.map((r) => r.slug));
+    const defaultPrHost = gated.requestedHost || 'github.com';
+    const localHostSlugs = new Set(localRemotes.map((r) => `${r.host}/${r.slug}`));
+    const requestedRepoId = gated.requestedRepoSlug
+      ? normalizeRequestedRepoIdentity(gated.requestedRepoSlug, defaultPrHost)
+      : null;
+    const requestedHeadRepoId = gated.requestedHeadRepo
+      ? normalizeRequestedRepoIdentity(gated.requestedHeadRepo, requestedRepoId?.host || defaultPrHost)
+      : null;
     if (gated.requestedRepoSlug) {
-      const wantSlug = normalizeRequestedRepoSlug(gated.requestedRepoSlug);
-      if (!wantSlug || !localSlugs.has(wantSlug)) {
+      if (!requestedRepoId || !localHostSlugs.has(`${requestedRepoId.host}/${requestedRepoId.slug}`)) {
         return finish(
           'deny',
-          `Counsel Pre-Push Gate blocked \`${gated.action}\` for \`${gated.requestedRepoSlug}\`: the current checkout "${repoRoot}" does not have a matching remote (${localSlugs.size > 0 ? [...localSlugs].join(', ') : 'none'}), so its approval cannot authorize this PR. Run \`counsel_diff(prePr=true)\` and open the PR from a checkout of \`${gated.requestedRepoSlug}\`.`,
+          `Counsel Pre-Push Gate blocked \`${gated.action}\` for \`${gated.requestedRepoSlug}\` (host \`${requestedRepoId?.host || defaultPrHost}\`): the current checkout "${repoRoot}" does not have a matching remote (${localHostSlugs.size > 0 ? [...localHostSlugs].join(', ') : 'none'}), so its approval cannot authorize this PR. Run \`counsel_diff(prePr=true)\` and open the PR from a checkout of \`${gated.requestedRepoSlug}\`.`,
         );
       }
     }
     if (gated.requestedHeadRepo) {
-      const wantHeadSlug = normalizeRequestedRepoSlug(gated.requestedHeadRepo);
-      if (!wantHeadSlug || !localSlugs.has(wantHeadSlug)) {
+      if (!requestedHeadRepoId || !localHostSlugs.has(`${requestedHeadRepoId.host}/${requestedHeadRepoId.slug}`)) {
         return finish(
           'deny',
-          `Counsel Pre-Push Gate blocked \`${gated.action}\` for head repository \`${gated.requestedHeadRepo}\`: the current checkout "${repoRoot}" does not have a matching remote for that fork/source repository.`,
+          `Counsel Pre-Push Gate blocked \`${gated.action}\` for head repository \`${gated.requestedHeadRepo}\`: the current checkout "${repoRoot}" does not have a matching remote on host \`${requestedHeadRepoId?.host || defaultPrHost}\` for that fork/source repository.`,
         );
       }
     }
@@ -536,23 +559,26 @@ export function evaluatePreToolUse(
         headOwner = wantBranch.slice(0, colonIdx).trim().toLowerCase();
         wantBranch = wantBranch.slice(colonIdx + 1).trim();
       }
-      const baseRepoSlug = gated.requestedRepoSlug
-        ? normalizeRequestedRepoSlug(gated.requestedRepoSlug)
-        : localRemotes.find((r) => r.name === 'upstream')?.slug || localRemotes[0]?.slug || null;
-      const baseRepoName = baseRepoSlug ? baseRepoSlug.split('/')[1] : null;
-      const explicitHeadRepoSlug = gated.requestedHeadRepo ? normalizeRequestedRepoSlug(gated.requestedHeadRepo) : null;
-      const expectedForkSlug =
-        explicitHeadRepoSlug || (headOwner && baseRepoName ? `${headOwner}/${baseRepoName}` : null);
+      const targetHost = requestedHeadRepoId?.host || requestedRepoId?.host || defaultPrHost;
+      const baseRepoId =
+        requestedRepoId ||
+        localRemotes.find((r) => r.name === 'upstream' && r.host === targetHost) ||
+        localRemotes.find((r) => r.host === targetHost) ||
+        null;
+      const baseRepoName = baseRepoId ? baseRepoId.slug.split('/')[1] : null;
+      const expectedForkId =
+        requestedHeadRepoId ||
+        (headOwner && baseRepoName ? { host: targetHost, slug: `${headOwner}/${baseRepoName}` } : null);
       if (headOwner) {
-        // Fork-qualified head `alice:feature` MUST match the exact fork repository (`alice/<project>` or
-        // explicit `head_repo`), NEVER an unrelated repository owned by `alice`!
-        const hasMatchingForkRemote = expectedForkSlug
-          ? localRemotes.some((r) => r.slug === expectedForkSlug)
-          : localRemotes.some((r) => r.slug.split('/')[0] === headOwner);
+        // Fork-qualified head `alice:feature` MUST match the exact host + fork repository (`github.com/alice/<project>`
+        // or explicit `head_repo`), NEVER an unrelated repository or different hosting service!
+        const hasMatchingForkRemote = expectedForkId
+          ? localRemotes.some((r) => r.host === expectedForkId.host && r.slug === expectedForkId.slug)
+          : localRemotes.some((r) => r.host === targetHost && r.slug.split('/')[0] === headOwner);
         if (!hasMatchingForkRemote) {
           return finish(
             'deny',
-            `Counsel Pre-Push Gate blocked \`${gated.action}\` for fork head \`${gated.requestedHead}\`: the current checkout "${repoRoot}" has no remote matching fork \`${expectedForkSlug || headOwner}\`, so its approval cannot authorize commits from that fork.`,
+            `Counsel Pre-Push Gate blocked \`${gated.action}\` for fork head \`${gated.requestedHead}\`: the current checkout "${repoRoot}" has no remote matching fork \`${expectedForkId ? `${expectedForkId.host}/${expectedForkId.slug}` : `${targetHost}/${headOwner}`}\`, so its approval cannot authorize commits from that fork.`,
           );
         }
       }
@@ -566,21 +592,21 @@ export function evaluatePreToolUse(
         );
       }
       // Verify the source remote branch commit matches reviewed local HEAD!
-      // For explicit PR heads (both MCP and `gh pr create --head`), query the EXACT source repository
-      // (fork slug when owner-qualified, else target repo slug) via live `git ls-remote` or GitHub API.
-      const sourceRemotes = expectedForkSlug
-        ? localRemotes.filter((r) => r.slug === expectedForkSlug)
+      // For explicit PR heads (both MCP and `gh pr create --head`), query the EXACT source host+repository
+      // (fork slug when owner-qualified, else target repo slug) via live `git ls-remote` or host-bound GitHub API.
+      const sourceRemotes = expectedForkId
+        ? localRemotes.filter((r) => r.host === expectedForkId.host && r.slug === expectedForkId.slug)
         : headOwner
-          ? localRemotes.filter((r) => r.slug.split('/')[0] === headOwner)
-          : gated.requestedRepoSlug
-            ? localRemotes.filter((r) => r.slug === normalizeRequestedRepoSlug(gated.requestedRepoSlug))
-            : localRemotes;
+          ? localRemotes.filter((r) => r.host === targetHost && r.slug.split('/')[0] === headOwner)
+          : requestedRepoId
+            ? localRemotes.filter((r) => r.host === requestedRepoId.host && r.slug === requestedRepoId.slug)
+            : localRemotes.filter((r) => r.host === targetHost);
       let verifiedLiveRemoteMatch = false;
       const verifyDeadline = Date.now() + 6500; // Aggregate budget well below the 12s daemon/hook timeout
       for (const rem of sourceRemotes) {
         const remainingMs = verifyDeadline - Date.now();
         if (remainingMs < 300) break;
-        const live = queryLiveRemoteBranchSha(repoRoot, rem.url, wantBranch, rem.slug, remainingMs);
+        const live = queryLiveRemoteBranchSha(repoRoot, rem.url, wantBranch, rem.slug, remainingMs, rem.host);
         if (live.ok) {
           if (live.sha !== headSha.toLowerCase()) {
             return finish(
@@ -658,13 +684,43 @@ export function evaluatePreToolUse(
           hasConfiguredPushRefspecs = true;
           for (const rawSpec of configuredPushSpecs) {
             const clean = rawSpec.startsWith('+') ? rawSpec.slice(1) : rawSpec;
-            if (clean === ':' || clean.includes('*')) {
+            if (clean === ':') {
               effectivePushesMultipleRefs = true;
               continue;
             }
             const colonIdx = clean.indexOf(':');
             const srcRef = colonIdx >= 0 ? clean.slice(0, colonIdx) : clean;
             if (!srcRef) continue; // deletion refspec `:dst`
+            if (srcRef.includes('*')) {
+              // Enumerate the ACTUAL source namespace matched by the configured wildcard refspec
+              // (e.g. `refs/remotes/vendor/*:refs/heads/import/*`!) instead of assuming `refs/heads`.
+              if (!srcRef.startsWith('refs/')) {
+                return finish(
+                  'deny',
+                  `Counsel Pre-Push Gate blocked \`git push\` in "${repoRoot}": configured wildcard \`remote.${targetRemote}.push\` refspec \`${rawSpec}\` cannot be verified safely. Push an explicit reviewed refspec instead.`,
+                );
+              }
+              const wildcardRefs = git(repoRoot, ['for-each-ref', '--format=%(refname)\t%(objectname)', srcRef], {
+                allowFail: true,
+              }).trim();
+              if (!wildcardRefs) {
+                continue;
+              }
+              for (const wLine of wildcardRefs.split('\n')) {
+                const [wRef] = wLine.split('\t');
+                if (!wRef) continue;
+                const wCommit = git(repoRoot, ['rev-parse', '--verify', '--quiet', `${wRef}^{commit}`], {
+                  allowFail: true,
+                }).trim();
+                if (!wCommit || wCommit !== headSha) {
+                  return finish(
+                    'deny',
+                    `Counsel Pre-Push Gate blocked \`git push\` in "${repoRoot}": configured wildcard \`remote.${targetRemote}.push\` refspec \`${rawSpec}\` publishes ref \`${wRef}\` (${wCommit ? wCommit.slice(0, 8) : 'unresolved'}) outside reviewed HEAD (${shortSha}). Push an explicit reviewed refspec instead.`,
+                  );
+                }
+              }
+              continue;
+            }
             const srcSha = git(repoRoot, ['rev-parse', '--verify', '--quiet', `${srcRef}^{commit}`], {
               allowFail: true,
             }).trim();
@@ -724,16 +780,21 @@ export function evaluatePreToolUse(
           );
         }
         for (const line of refsOut.split('\n')) {
-          const [refName, refSha, upstreamRef] = line.split('\t');
+          const [refName, refSha] = line.split('\t');
           if (!refName || !refSha) continue;
           if (refSha === headSha) continue;
-          const refUpSha = upstreamRef
-            ? git(repoRoot, ['rev-parse', '--verify', '--quiet', `${upstreamRef}^{commit}`], { allowFail: true }).trim()
-            : '';
-          if (!refUpSha || refSha !== refUpSha) {
+          // Apply unchanged-ref exemption ONLY against the ACTUAL destination remote (`refs/remotes/<targetRemote>/<refName>`),
+          // never against an upstream tracking ref on a different remote (e.g. `origin/other` during `git push --all dest`)!
+          const destTrackingSha =
+            targetRemote && /^[A-Za-z0-9._-]+$/.test(targetRemote)
+              ? git(repoRoot, ['rev-parse', '--verify', '--quiet', `refs/remotes/${targetRemote}/${refName}^{commit}`], {
+                  allowFail: true,
+                }).trim()
+              : '';
+          if (!destTrackingSha || refSha !== destTrackingSha) {
             return finish(
               'deny',
-              `Counsel Pre-Push Gate blocked multi-ref \`git push\` in "${repoRoot}": branch \`${refName}\` (${refSha.slice(0, 8)}) has unreviewed commits different from checked-out HEAD (${shortSha}). Push one reviewed branch at a time after running \`counsel_diff(prePr=true)\`.`,
+              `Counsel Pre-Push Gate blocked multi-ref \`git push\` to \`${targetRemote || 'remote'}\` in "${repoRoot}": branch \`${refName}\` (${refSha.slice(0, 8)}) has unreviewed commits different from checked-out HEAD (${shortSha}). Push one reviewed branch at a time after running \`counsel_diff(prePr=true)\`.`,
             );
           }
         }

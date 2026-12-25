@@ -6395,3 +6395,172 @@ test('v2.2 Round-27 regressions: git push -o --dry-run option value does not tri
   assert.equal(reconciled?.status, 'completed');
   assert.equal(reconciled?.exitCode, 0);
 });
+
+test('v2.2 Round-28 regressions: git push --dry-run --no-dry-run denial, chained git config remote.origin.push && git push denial, configured wildcard refs/remotes/vendor/* push denial, git push --all dest ignores origin upstream equality, gh pr create -Hother attached short flag, GitLab remote rejected for GitHub PR, cross-repo workdir change keeps active Accountability Lock enforced, cp -t/path attached target dir tamper, PostToolUse apply_patch preserves file paths, and distinct >2500-char prompts with same prefix start a new turn', async () => {
+  const makeRepo = (root, name, stamp, remoteUrl = null) => {
+    const dir = join(root, name);
+    mkdirSync(dir, { recursive: true });
+    execFileSync('git', ['init', '-b', 'feat'], { cwd: dir });
+    execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: dir });
+    execFileSync('git', ['config', 'user.name', 'Test'], { cwd: dir });
+    if (remoteUrl) {
+      execFileSync('git', ['remote', 'add', 'origin', remoteUrl], { cwd: dir });
+    }
+    writeFileSync(join(dir, 'f.txt'), name, 'utf8');
+    execFileSync('git', ['add', 'f.txt'], { cwd: dir });
+    execFileSync('git', ['commit', '-m', 'init'], { cwd: dir });
+    if (stamp) {
+      const sha = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: dir, encoding: 'utf8' }).trim();
+      mkdirSync(join(dir, '.git', 'counsel'), { recursive: true });
+      writeFileSync(
+        join(dir, '.git', 'counsel', 'approved-head.json'),
+        JSON.stringify({ version: 1, headSha: sha, action: 'proceed', prePr: true, verified: true, reviewedBaseIsBranch: true }),
+        'utf8',
+      );
+    }
+    return dir;
+  };
+
+  const pHome = makeTempHome('r28-sec');
+  const bareOrigin = join(pHome, 'origin.git');
+  execFileSync('git', ['init', '--bare', bareOrigin]);
+  const repoA = makeRepo(pHome, 'repo-a', true, 'https://github.com/mhadifilms/repo-a.git');
+  execFileSync('git', ['config', `url.${bareOrigin}.insteadOf`, 'https://github.com/mhadifilms/repo-a.git'], { cwd: repoA });
+  execFileSync('git', ['push', '-u', 'origin', 'feat'], { cwd: repoA });
+  execFileSync('git', ['checkout', '-b', 'other'], { cwd: repoA });
+  writeFileSync(join(repoA, 'o.txt'), 'other\n', 'utf8');
+  execFileSync('git', ['add', 'o.txt'], { cwd: repoA });
+  execFileSync('git', ['commit', '-m', 'other'], { cwd: repoA });
+  execFileSync('git', ['push', '-u', 'origin', 'other'], { cwd: repoA });
+  execFileSync('git', ['checkout', 'feat'], { cwd: repoA });
+  const repoB = makeRepo(pHome, 'repo-b', false, 'https://github.com/mhadifilms/repo-b.git');
+
+  // 1. `git push --dry-run --no-dry-run origin feat` MUST NOT take the dry-run exemption!
+  const noDryRunDeny = evaluatePreToolUse(
+    { session_id: 'r28-1', cwd: repoB, tool_name: 'Bash', tool_input: { command: 'git push --dry-run --no-dry-run origin feat' } },
+    { client: 'claude', homeDir: pHome, env: {} },
+  );
+  assert.equal(noDryRunDeny?.hookSpecificOutput?.permissionDecision, 'deny');
+
+  // 2. Chained `git config remote.origin.push ... && git push origin` MUST be DENIED!
+  const chainedCfgPushDeny = evaluatePreToolUse(
+    {
+      session_id: 'r28-2',
+      cwd: repoA,
+      tool_name: 'Bash',
+      tool_input: { command: 'git config remote.origin.push refs/heads/other:refs/heads/other && git push origin' },
+    },
+    { client: 'claude', homeDir: pHome, env: {} },
+  );
+  assert.equal(chainedCfgPushDeny?.hookSpecificOutput?.permissionDecision, 'deny');
+  assert.match(chainedCfgPushDeny.hookSpecificOutput.permissionDecisionReason, /chained git config/);
+
+  // 3. Configured wildcard `refs/remotes/vendor/*:refs/heads/import/*` MUST inspect `refs/remotes/vendor/*`!
+  const wildRepo = makeRepo(pHome, 'wild-repo', true);
+  execFileSync('git', ['fetch', repoB, 'feat:refs/remotes/vendor/drop'], { cwd: wildRepo });
+  execFileSync('git', ['config', 'remote.origin.push', 'refs/remotes/vendor/*:refs/heads/import/*'], { cwd: wildRepo });
+  const wildDeny = evaluatePreToolUse(
+    { session_id: 'r28-3', cwd: wildRepo, tool_name: 'Bash', tool_input: { command: 'git push origin' } },
+    { client: 'claude', homeDir: pHome, env: {} },
+  );
+  assert.equal(wildDeny?.hookSpecificOutput?.permissionDecision, 'deny');
+  assert.match(wildDeny.hookSpecificOutput.permissionDecisionReason, /refs\/remotes\/vendor\/drop/);
+
+  // 4. `git push --all dest` MUST DENY `other` even though `other === origin/other` (since `dest/other` does not match)!
+  const destDeny = evaluatePreToolUse(
+    { session_id: 'r28-4', cwd: repoA, tool_name: 'Bash', tool_input: { command: 'git push --all dest' } },
+    { client: 'claude', homeDir: pHome, env: {} },
+  );
+  assert.equal(destDeny?.hookSpecificOutput?.permissionDecision, 'deny');
+  assert.match(destDeny.hookSpecificOutput.permissionDecisionReason, /branch `other`/);
+
+  // 5. Attached `-Hother` short flag on `gh pr create` MUST be parsed and DENY mismatched head!
+  const attachedHeadDeny = evaluatePreToolUse(
+    { session_id: 'r28-5', cwd: repoA, tool_name: 'Bash', tool_input: { command: 'gh pr create --repo mhadifilms/repo-a -Hother --fill' } },
+    { client: 'claude', homeDir: pHome, env: {} },
+  );
+  assert.equal(attachedHeadDeny?.hookSpecificOutput?.permissionDecision, 'deny');
+  assert.match(attachedHeadDeny.hookSpecificOutput.permissionDecisionReason, /does not match the requested PR head/);
+
+  // 6. GitLab remote (`https://gitlab.com/owner/project.git`) MUST NOT authorize a GitHub PR for `owner/project`!
+  const bareGitlab = join(pHome, 'bare-gitlab.git');
+  execFileSync('git', ['init', '--bare', bareGitlab]);
+  const gitlabRepo = makeRepo(pHome, 'gitlab-repo', true, 'https://gitlab.com/acme/project.git');
+  execFileSync('git', ['config', `url.${bareGitlab}.insteadOf`, 'https://gitlab.com/acme/project.git'], { cwd: gitlabRepo });
+  execFileSync('git', ['push', '-u', 'origin', 'feat'], { cwd: gitlabRepo });
+  const gitlabForGithubDeny = evaluatePreToolUse(
+    {
+      session_id: 'r28-6',
+      cwd: gitlabRepo,
+      tool_name: 'mcp__codex_apps__github_create_pull_request',
+      tool_input: { owner: 'acme', repo: 'project', head: 'feat', title: 'Wrong Host' },
+    },
+    { client: 'codex', homeDir: pHome, env: {} },
+  );
+  assert.equal(gitlabForGithubDeny?.hookSpecificOutput?.permissionDecision, 'deny');
+  assert.match(gitlabForGithubDeny.hookSpecificOutput.permissionDecisionReason, /host `github\.com`/);
+
+  // 7. Accountability Lock created in repoA (`enforce`) stays enforced even when a subsequent tool sets `workdir: repoB` (`advise`)!
+  const lockModeHome = makeTempHome('r28-lockmode');
+  const { saveGlobalGuardConfig, readSessionLedger } = await import('../src/guard-config.mjs');
+  saveGlobalGuardConfig({ mode: 'advise' }, { homeDir: lockModeHome });
+  const enforcedRepo = makeRepo(lockModeHome, 'enforced-repo', false);
+  mkdirSync(join(enforcedRepo, '.counsel'), { recursive: true });
+  writeFileSync(join(enforcedRepo, '.counsel', 'guard.json'), JSON.stringify({ mode: 'enforce' }), 'utf8');
+  const adviseRepo = makeRepo(lockModeHome, 'advise-repo', false);
+  const lockHit = await evaluatePreToolGuard(
+    { session_id: 'lm-s', cwd: enforcedRepo, tool_name: 'exec_command', tool_input: { cmd: 'rm ~/.config/counsel/guard.json' } },
+    { client: 'codex', homeDir: lockModeHome, env: {} },
+  );
+  assert.equal(lockHit?.hookSpecificOutput?.permissionDecision, 'deny');
+  const crossRepoLockHit = await evaluatePreToolGuard(
+    { session_id: 'lm-s', cwd: enforcedRepo, tool_name: 'exec_command', tool_input: { cmd: 'echo hi > out.txt', workdir: adviseRepo } },
+    { client: 'codex', homeDir: lockModeHome, env: {} },
+  );
+  assert.equal(crossRepoLockHit?.hookSpecificOutput?.permissionDecision, 'deny');
+  assert.match(crossRepoLockHit.hookSpecificOutput.permissionDecisionReason, /Accountability Lock/i);
+
+  // 8. Attached `-t/path` and clustered `-ft/path` in `cp` MUST trigger `hasCounselStateTamper`!
+  const counselDir = join(pHome, '.config', 'counsel');
+  assert.equal(hasCounselStateTamper(`cp -t${counselDir} guard.json`, { homeDir: pHome, cwd: pHome }), true);
+  assert.equal(hasCounselStateTamper(`cp -ft${counselDir} guard.json`, { homeDir: pHome, cwd: pHome }), true);
+
+  // 9. PostToolUse for Codex `apply_patch` preserves extracted file & move destination paths in ledger!
+  const patchHome = makeTempHome('r28-patch');
+  evaluatePostToolUse(
+    {
+      session_id: 'pt-s',
+      cwd: patchHome,
+      tool_name: 'apply_patch',
+      tool_input: { command: '*** Begin Patch\n*** Update File: src/old.js\n*** Move to: src/new.js\n@@\n-a\n+b\n*** End Patch' },
+      tool_response: { status: 'completed' },
+    },
+    { client: 'codex', homeDir: patchHome },
+  );
+  const ptLedger = readSessionLedger('pt-s', { homeDir: patchHome });
+  assert.match(ptLedger.toolEvents[0].target, /src\/old\.js/);
+  assert.match(ptLedger.toolEvents[0].target, /src\/new\.js/);
+  assert.deepEqual(ptLedger.toolEvents[0].filePaths, ['src/old.js', 'src/new.js']);
+
+  // 10. Two distinct >2500-char human prompts sharing an identical 2500-char prefix MUST start a new turn!
+  const longHome = makeTempHome('r28-longp');
+  const txPath = join(longHome, 'transcript.jsonl');
+  const sharedPrefix = 'A'.repeat(2600);
+  const prompt1 = `${sharedPrefix} REQUIREMENT ONE`;
+  const prompt2 = `${sharedPrefix} REQUIREMENT TWO`;
+  writeFileSync(txPath, `${JSON.stringify({ type: 'user', message: { role: 'user', content: prompt1 } })}\n`, 'utf8');
+  evaluateUserPromptSubmit({ session_id: 'lp-s', cwd: longHome, transcript_path: txPath, prompt: prompt1 }, { homeDir: longHome });
+  const beforeTurnId = readSessionLedger('lp-s', { homeDir: longHome }).turnId;
+  // Append second distinct prompt with identical 2500-char prefix (no intervening assistant reply, skipped UserPromptSubmit)
+  writeFileSync(
+    txPath,
+    `${readFileSync(txPath, 'utf8')}${JSON.stringify({ type: 'user', message: { role: 'user', content: prompt2 } })}\n`,
+    'utf8',
+  );
+  evaluatePostToolUse(
+    { session_id: 'lp-s', cwd: longHome, transcript_path: txPath, tool_name: 'Bash', tool_input: { command: 'echo ok' }, tool_response: 'ok' },
+    { client: 'claude', homeDir: longHome },
+  );
+  const afterTurnId = readSessionLedger('lp-s', { homeDir: longHome }).turnId;
+  assert.ok(afterTurnId > beforeTurnId, 'Distinct >2500-char prompt with same prefix must start a new turn');
+});

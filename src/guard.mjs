@@ -826,6 +826,22 @@ function copyLikeWriteTargets(args) {
       dests.push(a.slice('--target-directory='.length));
       continue;
     }
+    if (a.startsWith('-t') && a.length > 2) {
+      dests.push(a.slice(2));
+      continue;
+    }
+    if (a.startsWith('-') && !a.startsWith('--') && a.length > 2) {
+      const tIdx = a.indexOf('t', 1);
+      if (tIdx !== -1) {
+        if (tIdx + 1 < a.length) {
+          dests.push(a.slice(tIdx + 1));
+        } else if (i + 1 < args.length) {
+          dests.push(args[i + 1]);
+          i += 1;
+        }
+        continue;
+      }
+    }
     if (a.startsWith('-')) continue;
     positionals.push(a);
   }
@@ -3785,11 +3801,14 @@ export function evaluatePostToolUse(
               ? 1
               : 0;
 
+  const postEditPaths = !externalMcp && EDIT_TOOLS.has(baseName) ? extractAllEditPaths(input) : [];
   const target = !externalMcp && SHELL_TOOLS.has(baseName)
     ? getShellCommand(input).slice(0, 180)
     : baseName === 'write_stdin' && execSessionId
       ? `write_stdin(session:${execSessionId})`
-      : String(input.file_path || input.notebook_path || input.path || input.Path || rawName || baseName).slice(0, 180);
+      : postEditPaths.length > 0
+        ? postEditPaths.slice(0, 5).join(', ').slice(0, 180)
+        : String(input.file_path || input.notebook_path || input.path || input.Path || rawName || baseName).slice(0, 180);
 
   const isPollTransportError = Boolean(
     baseName === 'write_stdin' &&
@@ -3925,6 +3944,7 @@ export function evaluatePostToolUse(
         ts: nowIso,
         tool: externalMcp ? rawName.trim().toLowerCase() : baseName,
         target: redactText(target),
+        filePaths: postEditPaths.length > 0 ? postEditPaths.slice(0, 12).map((p) => redactText(p)) : undefined,
         cwd: execSessionId ? cwd : undefined,
         status: isRunning ? 'running' : isError ? 'failed' : 'completed',
         execSessionId: execSessionId || undefined,
@@ -3950,7 +3970,7 @@ function parseGitPushSpec(restArgs) {
   let isDelete = false;
   let isTags = false;
   let isMirror = false;
-  let pushesMultipleRefs = false;
+  let isAllOrBranches = false;
   const takesValue = new Set(['-o', '--push-option', '--receive-pack', '--exec', '--repo']);
   for (let i = 0; i < restArgs.length; i += 1) {
     const a = restArgs[i];
@@ -3977,20 +3997,22 @@ function parseGitPushSpec(restArgs) {
         continue;
       }
       if (a === '--dry-run' || a === '-n') isDryRun = true;
+      else if (a === '--no-dry-run') isDryRun = false;
       else if (a === '--delete' || a === '-d') isDelete = true;
+      else if (a === '--no-delete') isDelete = false;
       else if (a === '--tags') isTags = true;
-      else if (a === '--mirror') {
-        isMirror = true;
-        pushesMultipleRefs = true;
-      } else if (a === '--all' || a === '--branches') {
-        pushesMultipleRefs = true;
-      }
+      else if (a === '--no-tags') isTags = false;
+      else if (a === '--mirror') isMirror = true;
+      else if (a === '--no-mirror') isMirror = false;
+      else if (a === '--all' || a === '--branches') isAllOrBranches = true;
+      else if (a === '--no-all' || a === '--no-branches') isAllOrBranches = false;
       continue;
     }
     positionals.push(a);
   }
   const pushRemote = hasExplicitRepoOpt ? explicitRepoOptValue : positionals[0] || null;
   const rawRefspecs = hasExplicitRepoOpt ? positionals : positionals.slice(1);
+  let pushesMultipleRefs = isAllOrBranches || isMirror;
   const sourceRefspecs = [];
   let hasNonDefaultDest = false;
   for (const raw of rawRefspecs) {
@@ -4413,6 +4435,30 @@ export function analyzeShellPublications(
         }
       }
 
+      if (subcmd === 'config') {
+        // Detect chained mutations to publication-relevant Git config (`remote.*.push`, `remote.*.mirror`,
+        // `remote.*.url`, `remote.*.pushurl`, `push.*`, `branch.*.pushremote`, `branch.*.remote`,
+        // `remote.pushdefault`, `counsel.disabled`) so `git config ... && git push` cannot alter what gets pushed!
+        const cfgArgs = restArgs.slice(subIdx + 1);
+        const firstNonFlag = cfgArgs.find((a) => !a.startsWith('-'));
+        const isExplicitRead =
+          firstNonFlag === 'get' ||
+          firstNonFlag === 'list' ||
+          cfgArgs.some((a) => ['--get', '--get-all', '--get-regexp', '--get-urlmatch', '--list', '-l'].includes(a));
+        const mutatesPubCfg =
+          !isExplicitRead &&
+          cfgArgs.some((a) =>
+            /^(?:remote\.[^.]*\.(?:push|mirror|url|pushurl)|push\.|branch\.[^.]*\.(?:pushremote|remote)|remote\.pushdefault|counsel\.disabled)(?:=|$)/i.test(
+              a,
+            ),
+          );
+        if (mutatesPubCfg) {
+          sawCommitInChain = true;
+          chainedHeadMutation = 'config';
+        }
+        continue;
+      }
+
       if (HEAD_MUTATING_GIT_SUBCMDS.has(subcmd)) {
         sawCommitInChain = true;
         chainedHeadMutation = subcmd;
@@ -4448,9 +4494,10 @@ export function analyzeShellPublications(
 
     if (baseBin === 'gh') {
       // Consume GitHub CLI global options (`-R`/`--repo`, `--hostname`) BEFORE locating `pr create`,
-      // and capture explicit `--repo` / `--head` targets so PR creation is bound to the exact repo & branch!
+      // and capture explicit `--repo` / `--head` / `--hostname` targets so PR creation is bound to exact host, repo & branch!
       let ghRepoSlug = null;
       let ghHeadBranch = null;
+      let ghHostname = null;
       const ghPositionals = [];
       for (let i = 0; i < restArgs.length; i += 1) {
         const a = restArgs[i];
@@ -4480,7 +4527,20 @@ export function analyzeShellPublications(
           ghHeadBranch = a.slice('--head='.length);
           continue;
         }
-        if ((a === '--hostname' || a === '-B' || a === '--base' || a === '-t' || a === '--title' || a === '-b' || a === '--body' || a === '-F' || a === '--body-file') && restArgs[i + 1]) {
+        if (a.startsWith('-H') && a.length > 2) {
+          ghHeadBranch = a.slice(2);
+          continue;
+        }
+        if (a === '--hostname' && restArgs[i + 1]) {
+          ghHostname = restArgs[i + 1];
+          i += 1;
+          continue;
+        }
+        if (a.startsWith('--hostname=')) {
+          ghHostname = a.slice('--hostname='.length);
+          continue;
+        }
+        if ((a === '-B' || a === '--base' || a === '-t' || a === '--title' || a === '-b' || a === '--body' || a === '-F' || a === '--body-file') && restArgs[i + 1]) {
           i += 1;
           continue;
         }
@@ -4494,6 +4554,7 @@ export function analyzeShellPublications(
           targetDir: segCwd,
           requestedRepoSlug: ghRepoSlug || null,
           requestedHead: ghHeadBranch || null,
+          requestedHost: ghHostname ? ghHostname.trim().toLowerCase() : null,
           chainedWithCommit: sawCommitInChain,
           chainedHeadMutation,
           explicitAbsoluteDir: segExplicitAbs,
@@ -4537,10 +4598,13 @@ function reconcileTranscriptUserTurn(sessionId, activeTranscript, ledger, { home
   // AFTER an assistant reply in this turn!) from a delayed JSONL flush of the SAME prompt
   // that UserPromptSubmit just started (comparing full prompt fingerprints AND using ONLY
   // assistant records preceding the user message, ignoring assistant records flushed after it).
-  const ledgerFp = ledger.lastUserPromptFingerprint || (ledger.lastUserPrompt ? promptFingerprint(ledger.lastUserPrompt) : '');
-  const samePrompt =
-    (Boolean(tx.latestPromptFingerprint) && tx.latestPromptFingerprint === ledgerFp) ||
-    tx.latestMessage === ledger.lastUserPrompt;
+  // Use full prompt-fingerprint equality whenever BOTH fingerprints are present so two distinct
+  // >2500-char prompts sharing an identical prefix are NEVER mistaken for a delayed flush!
+  // Fall back to bounded text equality only for legacy ledgers lacking `lastUserPromptFingerprint`.
+  const hasBothFingerprints = Boolean(tx.latestPromptFingerprint && ledger.lastUserPromptFingerprint);
+  const samePrompt = hasBothFingerprints
+    ? tx.latestPromptFingerprint === ledger.lastUserPromptFingerprint
+    : tx.latestMessage === ledger.lastUserPrompt;
   const samePromptWithoutInterveningReply =
     offsetAdvanced &&
     samePrompt &&
@@ -4933,9 +4997,15 @@ export async function evaluatePreToolGuard(
   // verify every pending lock (except one directly resolved by `peekedTicket`) has been acknowledged in a
   // SINGLE visible assistant message citing its exact `blockId` (hidden thinking does not count).
   const runAccountabilityLockCheck = (exemptBlockId = null) => {
+    const explicitOwnerDowngrade = Boolean(
+      (cfgOverride && cfgOverride.mode !== 'enforce') ||
+        (env.COUNSEL_GUARD_MODE && env.COUNSEL_GUARD_MODE !== 'enforce'),
+    );
     if (
       cfg.accountabilityLock === false ||
-      cfg.mode !== 'enforce' ||
+      cfg.mode === 'off' ||
+      cfg.mode === 'shadow' ||
+      explicitOwnerDowngrade ||
       !Array.isArray(ledger.openLocks) ||
       ledger.openLocks.length === 0
     ) {
@@ -4945,6 +5015,12 @@ export async function evaluatePreToolGuard(
       (l) => l && !l.acknowledgedVisibly && !l.resolvedBy && l.blockId !== exemptBlockId,
     );
     if (pendingLocks.length === 0) return null;
+    // Enforce outstanding locks even if a subsequent tool call switches `workdir` into another repo
+    // that inherits weaker global `advise` mode — a session lock created in `enforce` mode stays enforced!
+    const hasEnforcedLock = pendingLocks.some((l) => l.enforced !== false);
+    if (cfg.mode !== 'enforce' && !hasEnforcedLock) {
+      return null;
+    }
 
     const hasTranscriptFile = Boolean(activeTranscript && existsSync(activeTranscript));
     let anyUpdated = false;
