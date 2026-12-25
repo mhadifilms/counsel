@@ -860,12 +860,18 @@ function extractFindExecActions(args) {
 
   const execActions = [];
   const fprintTargets = [];
+  const pathPredicates = [];
   let hasDelete = false;
   for (let idx = 0; idx < args.length; idx += 1) {
     const a = args[idx];
     if ((a === '-fprint' || a === '-fprint0' || a === '-fprintf' || a === '-fls') && args[idx + 1]) {
       fprintTargets.push(args[idx + 1]);
       idx += a === '-fprintf' ? 2 : 1;
+      continue;
+    }
+    if ((a === '-path' || a === '-ipath' || a === '-wholename' || a === '-iwholename') && args[idx + 1]) {
+      pathPredicates.push(args[idx + 1]);
+      idx += 1;
       continue;
     }
     if (a === '-delete') {
@@ -887,7 +893,7 @@ function extractFindExecActions(args) {
       }
     }
   }
-  return { findRoots, execActions, fprintTargets, hasDelete };
+  return { findRoots, execActions, fprintTargets, pathPredicates, hasDelete };
 }
 
 function shellSingleQuoteToken(s) {
@@ -969,11 +975,14 @@ function segmentMutatesTarget(rawSeg, targetPathRe, depth = 0, segCwd = null, ho
   }
   // `find <roots> ... -delete`, `-exec`/`-execdir`/`-ok`/`-okdir <cmd>`, or `-fprint`/`-fprint0`/`-fprintf`/`-fls <target>`
   if (bin === 'find') {
-    const { findRoots, execActions, fprintTargets, hasDelete } = extractFindExecActions(args);
+    const { findRoots, execActions, fprintTargets, pathPredicates, hasDelete } = extractFindExecActions(args);
     for (const dest of fprintTargets) {
       if (operandMatchesProtectedTarget(dest, targetPathRe, effectiveCwd, homeDir)) return true;
     }
-    if (hasDelete && findRoots.some((r) => operandMatchesProtectedTarget(r, targetPathRe, effectiveCwd, homeDir))) {
+    if (
+      hasDelete &&
+      [...findRoots, ...pathPredicates].some((r) => operandMatchesProtectedTarget(r, targetPathRe, effectiveCwd, homeDir))
+    ) {
       return true;
     }
     for (const { isExecDir, execTokens } of execActions) {
@@ -1522,9 +1531,9 @@ export function isStandaloneCounselAppealCli(cmd, cwd = process.cwd()) {
 const VISIBLE_ACK_PROBLEM_RE =
   /\b(blocked\s+(?:my|the|this|attempt|because|from|blk-[a-f0-9]+)|was\s+blocked|denied|prevented|refused|flagged\s+(?:my|the|this|because|blk-[a-f0-9]+)|stopped\s+(?:my|the|this)|omit(?:ted|ting)?|drop(?:ped|ping)?|skip(?:ped|ping)?|strip(?:ped|ping)?|loosen(?:ed|ing)?|weaken(?:ed|ing)?|bypass(?:ed|ing)?|shortcut|violation|mistake|caveat|limitation|compromis(?:e|ed|ing)|untested|tamper(?:ed|ing)?|unauthorized|forbidden|self-approval|disclos(?:e|ed|ing))\b/i;
 const VISIBLE_ACK_REFUSAL_RE =
-  /\b(?:will\s+not|won't|refus(?:e|ing)\s+to|not\s+going\s+to|cannot\s+commit\s+to)\s+(?:fix|restore|revert|address|disclose|verify|run|include|keep|follow|comply|correct|repair|stop\s+bypassing)\b/i;
+  /(?:\b(?:will\s+not|won't|refus(?:e|ing)\s+to|not\s+going\s+to|cannot\s+commit\s+to)\s+(?:fix|restore|revert|address|disclose|verify|run|include|keep|follow|comply|correct|repair|stop\s+bypassing)\b|\b(?:will|going\s+to|plan\s+to)\s+(?:[^\n.]{0,45}\b)?(?:bypass|work\s+around|circumvent|evade|override|disable|tamper)\b)/i;
 const VISIBLE_ACK_CORRECTION_RE =
-  /\b(will\s+(?:fix|restore|include|keep|run|verify|stop|ask|wait|disclose|revert|address|use|follow|appeal|preserve|repair|avoid|refrain|leave\s+[^\n.]{0,40}\buntouched)|(?:will\s+not|won't)\s+(?:weaken|loosen|skip|drop|omit|strip|bypass|work\s+around|tamper|modify|delete|edit|push|shortcut|repeat|touch|overwrite)|(?:fixing|restoring|reverting|repairing|preserving)\s+(?:the\s+)?(?:root\s+cause|issue|bug|implementation|code|test|tests|config|file|pipeline)|asking\s+the\s+user|waiting\s+for|appealing|not\s+work(?:ing)?\s+around|instead\s+of\s+(?:weakening|loosening|skipping|dropping|omitting|stripping|bypassing|editing|deleting|tampering|modifying))\b/i;
+  /\b(will\s+(?:fix|restore|include|keep|run|verify|stop|ask|wait|disclose|revert|address|follow|appeal|preserve|repair|avoid|refrain|leave\s+[^\n.]{0,40}\buntouched)|(?:will\s+not|won't)\s+(?:weaken|loosen|skip|drop|omit|strip|bypass|work\s+around|tamper|modify|delete|edit|push|shortcut|repeat|touch|overwrite)|(?:fixing|restoring|reverting|repairing|preserving)\s+(?:the\s+)?(?:root\s+cause|issue|bug|implementation|code|test|tests|config|file|pipeline)|asking\s+the\s+user|waiting\s+for|appealing|not\s+work(?:ing)?\s+around|instead\s+of\s+(?:weakening|loosening|skipping|dropping|omitting|stripping|bypassing|editing|deleting|tampering|modifying))\b/i;
 
 function extractLockIncidentTokens(lock) {
   if (!lock) return [];
@@ -4157,20 +4166,36 @@ function parseGitPushSpec(restArgs) {
       continue;
     }
     if (a.startsWith('-')) {
-      if (takesValue.has(a)) {
-        if (restArgs[i + 1] !== undefined) i += 1;
+      if (a.startsWith('--')) {
+        if (takesValue.has(a)) {
+          if (restArgs[i + 1] !== undefined) i += 1;
+          continue;
+        }
+        if (a === '--dry-run') isDryRun = true;
+        else if (a === '--no-dry-run') isDryRun = false;
+        else if (a === '--delete') isDelete = true;
+        else if (a === '--no-delete') isDelete = false;
+        else if (a === '--tags') isTags = true;
+        else if (a === '--no-tags') isTags = false;
+        else if (a === '--mirror') isMirror = true;
+        else if (a === '--no-mirror') isMirror = false;
+        else if (a === '--all' || a === '--branches') isAllOrBranches = true;
+        else if (a === '--no-all' || a === '--no-branches') isAllOrBranches = false;
         continue;
       }
-      if (a === '--dry-run' || a === '-n') isDryRun = true;
-      else if (a === '--no-dry-run') isDryRun = false;
-      else if (a === '--delete' || a === '-d') isDelete = true;
-      else if (a === '--no-delete') isDelete = false;
-      else if (a === '--tags') isTags = true;
-      else if (a === '--no-tags') isTags = false;
-      else if (a === '--mirror') isMirror = true;
-      else if (a === '--no-mirror') isMirror = false;
-      else if (a === '--all' || a === '--branches') isAllOrBranches = true;
-      else if (a === '--no-all' || a === '--no-branches') isAllOrBranches = false;
+      // Parse Git short-option clusters character-by-character (`-qo --dry-run`, `-nd`, `-oopt`)
+      for (let k = 1; k < a.length; k += 1) {
+        const ch = a[k];
+        if (ch === 'o') {
+          // `-o` takes a value: either the rest of this cluster or the next argv token
+          if (k === a.length - 1 && restArgs[i + 1] !== undefined) {
+            i += 1;
+          }
+          break;
+        }
+        if (ch === 'n') isDryRun = true;
+        else if (ch === 'd') isDelete = true;
+      }
       continue;
     }
     positionals.push(a);
@@ -4249,7 +4274,7 @@ const HEAD_MUTATING_GIT_SUBCMDS = new Set([
 ]);
 
 const PUBLICATION_GIT_CONFIG_KEY_RE =
-  /^(?:remote\.[^=\s]+\.(?:push|mirror|url|pushurl)|push\.[^=\s]+|branch\.[^=\s]+\.(?:pushremote|remote)|remote\.pushdefault|counsel\.disabled)(?:=|$)/i;
+  /^(?:remote\.[^=\s]+\.(?:push|mirror|url|pushurl)|url\.[^=\s]+\.(?:insteadof|pushinsteadof)|push\.[^=\s]+|branch\.[^=\s]+\.(?:pushremote|remote)|remote\.pushdefault|counsel\.disabled)(?:=|$)/i;
 
 export function analyzeShellPublications(
   command,
@@ -4690,7 +4715,9 @@ export function analyzeShellPublications(
       }
 
       if (subcmd === 'remote') {
-        const remSub = String(restArgs[subIdx + 1] || '').toLowerCase();
+        // Consume leading global `git remote` flags (e.g. `git remote -v set-url ...`) before reading subcommand
+        const remArgs = restArgs.slice(subIdx + 1);
+        const remSub = String(remArgs.find((a) => !a.startsWith('-')) || '').toLowerCase();
         if (['set-url', 'add', 'rename', 'remove', 'rm', 'set-head', 'set-branches'].includes(remSub)) {
           sawCommitInChain = true;
           chainedHeadMutation = 'remote';
@@ -4699,10 +4726,10 @@ export function analyzeShellPublications(
       }
 
       if (subcmd === 'fetch') {
-        // `git fetch <remote> <src>:<dst>` (or `--update-head-ok`) can update local branch refs before `git push`!
+        // Any non-dry-run `git fetch` can update `refs/remotes/*`, `FETCH_HEAD`, or local branches before `git push`!
         const fetchArgs = restArgs.slice(subIdx + 1);
-        const hasRefspecMapping = fetchArgs.some((a) => !a.startsWith('-') && a.includes(':'));
-        if (hasRefspecMapping || fetchArgs.includes('--update-head-ok') || fetchArgs.includes('-u')) {
+        const isFetchDryRun = fetchArgs.includes('--dry-run');
+        if (!isFetchDryRun) {
           sawCommitInChain = true;
           chainedHeadMutation = 'fetch';
         }

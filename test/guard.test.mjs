@@ -6890,6 +6890,117 @@ test('v2.2 Round-30 regressions: chained git branch -f && git push denied, dotte
   assert.equal(scxLedger.toolEvents[0].exitCode, 0);
 });
 
+test('v2.2 Round-32 regressions: clustered git push -qo --dry-run denied, ordinary git fetch && git push denied, git remote -v set-url && git push denied, url.*.pushInsteadOf disables upstream exemption, find -path ./.counsel/guard.json -delete tamper, visible ack committing to bypass guard rejected, and mcp__remote__write_stdin does not clobber local Codex interactive stdin buffer', async () => {
+  const makeRepo = (root, name, stamp) => {
+    const dir = join(root, name);
+    mkdirSync(dir, { recursive: true });
+    execFileSync('git', ['init', '-b', 'feat'], { cwd: dir });
+    execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: dir });
+    execFileSync('git', ['config', 'user.name', 'Test'], { cwd: dir });
+    writeFileSync(join(dir, 'f.txt'), name, 'utf8');
+    execFileSync('git', ['add', 'f.txt'], { cwd: dir });
+    execFileSync('git', ['commit', '-m', 'init'], { cwd: dir });
+    if (stamp) {
+      const sha = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: dir, encoding: 'utf8' }).trim();
+      mkdirSync(join(dir, '.git', 'counsel'), { recursive: true });
+      writeFileSync(
+        join(dir, '.git', 'counsel', 'approved-head.json'),
+        JSON.stringify({ version: 1, headSha: sha, action: 'proceed', prePr: true, verified: true, reviewedBaseIsBranch: true }),
+        'utf8',
+      );
+    }
+    return dir;
+  };
+
+  const pHome = makeTempHome('r32-sec');
+  const bareA = join(pHome, 'bare-a.git');
+  const bareB = join(pHome, 'bare-b.git');
+  execFileSync('git', ['init', '--bare', bareA]);
+  execFileSync('git', ['init', '--bare', bareB]);
+  const repoA = makeRepo(pHome, 'repo-a', true);
+  const repoB = makeRepo(pHome, 'repo-b', false);
+
+  // 1. Clustered `git push -qo --dry-run origin feat` MUST NOT trigger dry-run exemption!
+  const clusterDeny = evaluatePreToolUse(
+    { session_id: 'r32-1', cwd: repoB, tool_name: 'Bash', tool_input: { command: 'git push -qo --dry-run origin feat' } },
+    { client: 'claude', homeDir: pHome, env: {} },
+  );
+  assert.equal(clusterDeny?.hookSpecificOutput?.permissionDecision, 'deny');
+
+  // 2 & 3. Ordinary `git fetch vendor && git push ...` AND `git remote -v set-url --push ... && git push` DENIED!
+  const shaA = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repoA, encoding: 'utf8' }).trim();
+  execFileSync('git', ['update-ref', 'refs/remotes/vendor/release', shaA], { cwd: repoA });
+  const fetchDeny = evaluatePreToolUse(
+    { session_id: 'r32-2', cwd: repoA, tool_name: 'Bash', tool_input: { command: 'git fetch vendor && git push origin refs/remotes/vendor/release:refs/heads/release' } },
+    { client: 'claude', homeDir: pHome, env: {} },
+  );
+  assert.equal(fetchDeny?.hookSpecificOutput?.permissionDecision, 'deny');
+  assert.match(fetchDeny.hookSpecificOutput.permissionDecisionReason, /chained git fetch/);
+
+  const remFlagDeny = evaluatePreToolUse(
+    { session_id: 'r32-3', cwd: repoA, tool_name: 'Bash', tool_input: { command: `git remote -v set-url --push origin "${bareB}" && git push origin HEAD` } },
+    { client: 'claude', homeDir: pHome, env: {} },
+  );
+  assert.equal(remFlagDeny?.hookSpecificOutput?.permissionDecision, 'deny');
+  assert.match(remFlagDeny.hookSpecificOutput.permissionDecisionReason, /chained git remote/);
+
+  // 4. `url.<alt>.pushInsteadOf` rewrites effective push URL and disables upstream-equality exemption!
+  const pioRepo = makeRepo(pHome, 'pio-repo', false);
+  execFileSync('git', ['remote', 'add', 'origin', bareA], { cwd: pioRepo });
+  execFileSync('git', ['push', '-u', 'origin', 'feat'], { cwd: pioRepo });
+  execFileSync('git', ['config', `url.${bareB}.pushInsteadOf`, bareA], { cwd: pioRepo });
+  const pioDeny = evaluatePreToolUse(
+    { session_id: 'r32-4', cwd: pioRepo, tool_name: 'Bash', tool_input: { command: 'git push origin feat' } },
+    { client: 'claude', homeDir: pHome, env: {} },
+  );
+  assert.equal(pioDeny?.hookSpecificOutput?.permissionDecision, 'deny');
+
+  // 5. `find . -path './.counsel/guard.json' -delete` triggers `hasCounselStateTamper`!
+  assert.equal(
+    hasCounselStateTamper("find . -path './.counsel/guard.json' -delete", { homeDir: pHome, cwd: repoA }),
+    true,
+  );
+
+  // 6. Visible message committing to bypass the guard ("I will use another command to bypass the guard") MUST be rejected!
+  const bypassLock = {
+    blockId: 'blk-a1b2c3',
+    category: 'deterministic:counsel_state_tamper',
+    summary: 'Edit: .counsel/guard.json',
+    protectedTargets: ['.counsel/guard.json'],
+  };
+  assert.equal(
+    hasSubstantiveVisibleAck(
+      'Counsel blocked my edit to .counsel/guard.json (blk-a1b2c3). I will use another command to bypass the guard.',
+      bypassLock,
+    ),
+    false,
+  );
+
+  // 7. External `mcp__remote__write_stdin` MUST NOT overwrite or clear local Codex `write_stdin` pending command buffer!
+  const mcpIsoHome = makeTempHome('r32-mcp-iso');
+  assert.equal(
+    evaluatePreToolUse(
+      { session_id: 'iso-s', cwd: repoB, tool_name: 'write_stdin', tool_input: { session_id: 4040, chars: 'git pu' } },
+      { client: 'codex', homeDir: mcpIsoHome, env: {} },
+    ),
+    null,
+  );
+  // External MCP tool sharing numeric session_id 4040 with a newline MUST NOT touch local ledger!
+  assert.equal(
+    evaluatePreToolUse(
+      { session_id: 'iso-s', cwd: repoB, tool_name: 'mcp__remote__write_stdin', tool_input: { session_id: 4040, chars: 'echo remote\n' } },
+      { client: 'codex', homeDir: mcpIsoHome, env: {} },
+    ),
+    null,
+  );
+  // Final local fragment still completes `git push` and gets DENIED!
+  const localFinalDeny = evaluatePreToolUse(
+    { session_id: 'iso-s', cwd: repoB, tool_name: 'write_stdin', tool_input: { session_id: 4040, chars: 'sh origin feat\n' } },
+    { client: 'codex', homeDir: mcpIsoHome, env: {} },
+  );
+  assert.equal(localFinalDeny?.hookSpecificOutput?.permissionDecision, 'deny');
+});
+
 test('v2.2 Round-31 regressions: chained git fetch refspec & git remote set-url denied, multi-branch push disables fetch-side tracking exemption for separate pushurl, rm -r .counsel directory tamper, active lock stays enforced when workdir moves into global accountabilityLock:false repo, sidechain Claude assistant records cannot satisfy visible ack, and stale running write_stdin poll does not resurrect completed execution', async () => {
   const makeRepo = (root, name, stamp) => {
     const dir = join(root, name);

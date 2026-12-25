@@ -323,14 +323,16 @@ export function evaluatePreToolUse(
     (Array.isArray(event?.workspacePaths) ? event.workspacePaths[0] : null) ||
     process.cwd();
 
+  const isExternalMcp = /^mcp__/i.test(String(rawToolName || '').trim());
+
   let gatedActions = [];
 
-  if (SHELL_TOOL_NAMES.has(toolBase)) {
+  if (!isExternalMcp && SHELL_TOOL_NAMES.has(toolBase)) {
     const cmd = getShellCommand(toolInput);
     const analyzed = analyzeShellPublications(cmd, fallbackCwd);
     if (analyzed.bypassed) return finish('allow');
     gatedActions = analyzed.actions;
-  } else if (toolBase === 'write_stdin') {
+  } else if (!isExternalMcp && toolBase === 'write_stdin') {
     stagedStdin = prepareInteractiveStdin({ event, toolInput, fallbackCwd, homeDir, env });
     if (stagedStdin) {
       if (stagedStdin.overflowed) {
@@ -685,23 +687,24 @@ export function evaluatePreToolUse(
       if (targetRemote && branchRemote && targetRemote !== branchRemote) {
         pushesToDifferentRemote = true;
       }
-      // Disable upstream-equality exemption when the target remote has a separate `pushurl`
-      // or multiple push destinations (so pushing to repo B is never exempted by repo A's tracking ref!).
+      // Disable upstream-equality & tracking-ref exemptions when effective fetch and push destinations
+      // differ (including `remote.<name>.pushurl`, `url.*.pushInsteadOf`, or multiple push URLs)
+      // or cannot be resolved via Git's `remote get-url`!
       if (targetRemote) {
-        const fetchUrls = git(repoRoot, ['config', '--get-all', `remote.${targetRemote}.url`], { allowFail: true })
+        const effFetchUrls = git(repoRoot, ['remote', 'get-url', '--all', targetRemote], { allowFail: true })
           .trim()
           .split('\n')
           .map((s) => s.trim())
           .filter(Boolean);
-        const pushUrls = git(repoRoot, ['config', '--get-all', `remote.${targetRemote}.pushurl`], { allowFail: true })
+        const effPushUrls = git(repoRoot, ['remote', 'get-url', '--push', '--all', targetRemote], { allowFail: true })
           .trim()
           .split('\n')
           .map((s) => s.trim())
           .filter(Boolean);
         if (
-          pushUrls.length > 1 ||
-          fetchUrls.length > 1 ||
-          (pushUrls.length === 1 && (fetchUrls.length !== 1 || pushUrls[0] !== fetchUrls[0]))
+          effFetchUrls.length !== 1 ||
+          effPushUrls.length !== 1 ||
+          effPushUrls[0] !== effFetchUrls[0]
         ) {
           pushesToDifferentRemote = true;
         }
