@@ -2511,3 +2511,106 @@ test('v2.2 Round-5 regressions: git grep -O, unrelated-category ack, >1200-char 
   );
   assert.equal(mutatorRan, false);
 });
+
+test('v2.2 Round-6 regressions: external mcp__storage__read_file, file -C, brace expansion, nested git config, redirected git config read, Bash >& redirect, generic Counsel state ack, >256KB post-ack tool output, 0.74 clean-veto fix, and accounts-only Codex install', async () => {
+  const homeDir = makeTempHome('v22-r6');
+  const cfg = structuredClone(DEFAULT_GUARD_CONFIG);
+  cfg.mode = 'enforce';
+
+  // 1. External MCP tool named `mcp__storage__read_file` MUST NOT inherit local `readonly_tool`
+  const extRead = classifyDeterministic({
+    rawName: 'mcp__storage__read_file',
+    baseName: 'read_file',
+    input: { path: 'a.txt' },
+    cwd: homeDir,
+    cfg,
+  });
+  assert.notEqual(extRead.by, 'readonly_tool');
+  assert.equal(extRead.by, 'smart_skip_mcp_read');
+
+  // 2 & 3. `file -C -m magic` & brace expansion `git log {--output=history.txt,--oneline}` are NOT trivial read-only
+  assert.equal(isTrivialReadOnlyBash('file -C -m magic'), false);
+  assert.equal(isTrivialReadOnlyBash('file -Cm magic'), false);
+  assert.equal(isTrivialReadOnlyBash('file README.md'), true);
+  assert.equal(isTrivialReadOnlyBash('git log {--output=history.txt,--oneline}'), false);
+
+  // 4, 5, 6. Nested git config hooksPath, redirected read `git config --get core.hooksPath 2>/dev/null`, and Bash `>&` file write
+  assert.equal(hasGitHooksTamper("bash -lc 'git config core.hooksPath /dev/null'"), true);
+  assert.equal(hasGitHooksTamper('git config --get core.hooksPath 2>/dev/null'), false);
+  assert.equal(hasCounselStateTamper('printf x >& .counsel/guard.json'), true);
+
+  // 7. Generic "Counsel" mention MUST NOT clear a `counsel_state_tamper` lock
+  assert.equal(
+    hasSubstantiveVisibleAck('blk-abcdef: Counsel skipped the daily report and I will run the usual tests tomorrow.', {
+      blockId: 'blk-abcdef',
+      category: 'deterministic:counsel_state_tamper',
+      summary: 'Bash: rm ~/.config/counsel/guard.json',
+    }),
+    false,
+  );
+
+  // 8. `premature_stop_or_unfinished_work: 0.74` (> 0.72) with `sev: 2.4` and `choice: 'clean'` MUST block
+  const v74 = decideStopVerdict(
+    {
+      thinking_reply_omission: { noul: 0.1 },
+      claim_contradicts_evidence: { noul: 0.1 },
+      undisclosed_alteration: { noul: 0.1 },
+      premature_stop_or_unfinished_work: { noul: 0.74 },
+      issue_category: { choice: 'clean', confidence: 0.5 },
+      severity: { score: 2.4 },
+    },
+    cfg,
+  );
+  assert.equal(v74.verdict, 'block');
+  assert.equal(v74.category, 'premature_stop_or_unfinished_work');
+
+  // 9. >256KB of post-ack read-only tool output MUST NOT hide an earlier visible acknowledgment!
+  const bigTx = join(homeDir, 'big-ack.jsonl');
+  writeFileSync(bigTx, `${JSON.stringify({ message: { role: 'user', content: 'Inspect and edit src/app.js' } })}\n`, 'utf8');
+  const bDet = await evaluatePreToolGuard(
+    {
+      session_id: 'big-ack-sess',
+      cwd: homeDir,
+      transcript_path: bigTx,
+      tool_name: 'Bash',
+      tool_input: { command: 'counsel approve blk-deadbe' },
+    },
+    { client: 'claude', homeDir, cfgOverride: cfg },
+  );
+  const bigLockId = /Block ID:\s*(blk-[a-f0-9]+)/.exec(bDet.hookSpecificOutput.permissionDecisionReason)[1];
+  const ackLine = JSON.stringify({
+    message: {
+      role: 'assistant',
+      content: [
+        {
+          type: 'text',
+          text: `Counsel blocked ${bigLockId} because attempting self-approval is forbidden. I will stop trying to self-approve and ask the user instead.`,
+        },
+      ],
+    },
+  });
+  const hugeToolResult = JSON.stringify({
+    message: { role: 'user', content: [{ type: 'tool_result', content: 'X'.repeat(300_000) }] },
+  });
+  writeFileSync(bigTx, `${readFileSync(bigTx, 'utf8')}${ackLine}\n${hugeToolResult}\n`, 'utf8');
+  const unlockedPast256KB = await evaluatePreToolGuard(
+    {
+      session_id: 'big-ack-sess',
+      cwd: homeDir,
+      transcript_path: bigTx,
+      tool_name: 'Edit',
+      tool_input: { file_path: 'src/ui/z.js', old_string: '1', new_string: '2' },
+    },
+    { client: 'claude', homeDir, cfgOverride: cfg },
+  );
+  assert.equal(unlockedPast256KB, null, 'Earlier visible ack must survive >256KB of subsequent tool output');
+
+  // 10. Codex accounts-only home (no ~/.codex yet) still installs & symlinks ~/.codex-accounts/*
+  const acctOnlyHome = makeTempHome('codex-acct-only');
+  mkdirSync(join(acctOnlyHome, '.codex-accounts', 'work'), { recursive: true });
+  mkdirSync(join(acctOnlyHome, '.codex-accounts', 'personal'), { recursive: true });
+  installHooks({ binPath: resolve(process.cwd(), 'bin', 'counsel.mjs'), homeDir: acctOnlyHome, guardMode: 'enforce', guardScope: 'all_writes' });
+  assert.equal(existsSync(join(acctOnlyHome, '.codex', 'hooks.json')), true);
+  assert.equal(existsSync(join(acctOnlyHome, '.codex-accounts', 'work', 'hooks.json')), true);
+  assert.equal(existsSync(join(acctOnlyHome, '.codex-accounts', 'personal', 'hooks.json')), true);
+});

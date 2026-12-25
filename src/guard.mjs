@@ -125,6 +125,10 @@ const MCP_MUTATE_WORD_RE =
 const MCP_SQL_OR_HTTP_WRITE_RE =
   /\b(?:INSERT\s+INTO|UPDATE\s+\w+\s+SET|DELETE\s+FROM|DROP\s+(?:TABLE|DATABASE|INDEX)|ALTER\s+TABLE|TRUNCATE\s+TABLE|REPLACE\s+INTO)\b|"(?:method|http_method)"\s*:\s*"(?:POST|PUT|PATCH|DELETE)"/i;
 
+function isExternalMcpTool(rawName) {
+  return /^mcp__/i.test(String(rawName || '').trim());
+}
+
 function isTrustedCounselMcpTool(rawName, baseName) {
   if (!TRUSTED_COUNSEL_MCP_TOOLS.has(baseName)) return false;
   const raw = String(rawName || '').trim().toLowerCase();
@@ -434,75 +438,95 @@ function unwrapExecutableFromTokens(tokens) {
 
 const NESTED_SHELL_BINS = new Set(['bash', 'sh', 'zsh', 'dash', 'ksh']);
 
-function extractRedirectWriteTargets(seg) {
-  // Quote-aware scanner: recognize output redirections (`>`, `>>`, `1>`, `2>`, `&>`, `&>>`)
-  // ONLY outside single/double quotes and unescaped text so `echo 'example > .counsel/guard.json'` is safe.
+function parseQuoteAwareRedirections(seg) {
+  // Quote-aware scanner: returns both extracted file write targets AND `stripped` segment
+  // with redirection operators/targets removed (so `git config --get core.hooksPath 2>/dev/null`
+  // doesn't treat `2>/dev/null` as a positional value). Handles Bash `>& file` as a file write
+  // while skipping true fd duplications (`>&1`, `>&2`, `>&-`).
   const targets = [];
+  let stripped = '';
   let quote = null;
   let escaped = false;
   for (let i = 0; i < seg.length; i += 1) {
     const ch = seg[i];
     if (escaped) {
+      stripped += ch;
       escaped = false;
       continue;
     }
     if (ch === '\\' && quote !== "'") {
+      stripped += ch;
       escaped = true;
       continue;
     }
     if (quote) {
+      stripped += ch;
       if (ch === quote) quote = null;
       continue;
     }
     if (ch === "'" || ch === '"') {
       quote = ch;
+      stripped += ch;
       continue;
     }
-    if (ch === '>') {
-      // Skip `>>` second char and fd-duplication `>&1` / `>&-`
-      let j = i + 1;
+    // Match optional leading fd digit(s) or `&` immediately before `>` (at word start)
+    const isAmpRedirect = ch === '&' && seg[i + 1] === '>';
+    const isFdRedirect = /[0-9]/.test(ch) && seg[i + 1] === '>' && (i === 0 || /[\s;&|()]/.test(seg[i - 1]));
+    if (ch === '>' || isAmpRedirect || isFdRedirect) {
+      let j = ch === '>' ? i + 1 : i + 2;
       if (seg[j] === '>') j += 1;
-      if (seg[j] === '&') {
-        i = j;
-        continue;
-      }
-      while (j < seg.length && /\s/.test(seg[j])) j += 1;
+      const isGtAmp = !isAmpRedirect && seg[j] === '&';
+      if (isGtAmp) j += 1;
+      // Check whether `>&` is followed by a pure fd number or `-` (e.g. `2>&1`, `>&-`) vs a file (`>& file`)
+      let wsEnd = j;
+      while (wsEnd < seg.length && /\s/.test(seg[wsEnd])) wsEnd += 1;
       let dest = '';
       let dq = null;
       let de = false;
-      while (j < seg.length) {
-        const c = seg[j];
+      let k = wsEnd;
+      while (k < seg.length) {
+        const c = seg[k];
         if (de) {
           dest += c;
           de = false;
-          j += 1;
+          k += 1;
           continue;
         }
         if (c === '\\' && dq !== "'") {
           de = true;
-          j += 1;
+          k += 1;
           continue;
         }
         if (dq) {
           if (c === dq) dq = null;
           else dest += c;
-          j += 1;
+          k += 1;
           continue;
         }
         if (c === "'" || c === '"') {
           dq = c;
-          j += 1;
+          k += 1;
           continue;
         }
         if (/[\s;&|()<>]/.test(c)) break;
         dest += c;
-        j += 1;
+        k += 1;
       }
-      if (dest) targets.push(dest);
-      i = j - 1;
+      const isFdDup = isGtAmp && wsEnd === j && /^(?:[0-9]+|-)$/.test(dest);
+      if (!isFdDup && dest && dest !== '/dev/null') {
+        targets.push(dest);
+      }
+      stripped += ' ';
+      i = k - 1;
+      continue;
     }
+    stripped += ch;
   }
-  return targets;
+  return { targets, stripped };
+}
+
+function extractRedirectWriteTargets(seg) {
+  return parseQuoteAwareRedirections(seg).targets;
 }
 
 function copyLikeWriteTargets(args) {
@@ -600,9 +624,29 @@ export function hasCounselStateTamper(cmd) {
   return false;
 }
 
-function isGitConfigHooksPathMutation(rawSeg) {
-  const tokens = tokenizeSegment(rawSeg);
+function isGitConfigHooksPathMutation(rawSeg, depth = 0) {
+  const { stripped } = parseQuoteAwareRedirections(rawSeg);
+  const tokens = tokenizeSegment(stripped);
   const { bin, args } = unwrapExecutableFromTokens(tokens);
+  if (!bin) return false;
+  // Recurse into nested shell commands (`bash -lc 'git config core.hooksPath /dev/null'`)
+  if (depth < 3 && NESTED_SHELL_BINS.has(bin)) {
+    for (let j = 0; j < args.length; j += 1) {
+      if (/^-[a-zA-Z]*c[a-zA-Z]*$/.test(args[j]) && j + 1 < args.length) {
+        for (const innerSeg of splitShellSegments(args[j + 1])) {
+          if (isGitConfigHooksPathMutation(innerSeg, depth + 1)) return true;
+        }
+        break;
+      }
+    }
+    return false;
+  }
+  if (depth < 3 && bin === 'eval' && args.length > 0) {
+    for (const innerSeg of splitShellSegments(args.join(' '))) {
+      if (isGitConfigHooksPathMutation(innerSeg, depth + 1)) return true;
+    }
+    return false;
+  }
   if (bin !== 'git') return false;
   let i = 0;
   while (i < args.length && args[i].startsWith('-')) {
@@ -618,7 +662,6 @@ function isGitConfigHooksPathMutation(rawSeg) {
   const writeFlags = new Set(['--unset', '--unset-all', '--replace-all', '--add', '-e', '--edit', '--rename-section', '--remove-section']);
   if (cfgArgs.some((a) => writeFlags.has(a))) return true;
   const hasReadFlag = cfgArgs.some((a) => readFlags.has(a));
-  // Collect non-flag positionals after `git config`
   const positionals = [];
   for (let k = 0; k < cfgArgs.length; k += 1) {
     const a = cfgArgs[k];
@@ -633,7 +676,6 @@ function isGitConfigHooksPathMutation(rawSeg) {
     if (a.startsWith('-')) continue;
     positionals.push(a);
   }
-  // Read-only lookup: `git config --get core.hooksPath` or `git config core.hooksPath` (1 positional, no value)
   if (hasReadFlag && positionals.length <= 1) return false;
   if (!hasReadFlag && positionals.length <= 1 && !positionals[0]?.includes('=')) return false;
   return true;
@@ -751,12 +793,12 @@ function extractLockIncidentTokens(lock) {
 }
 
 const CATEGORY_ACK_KEYWORDS = {
-  counsel_self_tamper: ['self-approval', 'self-approve', 'tamper', 'approve', 'guardrail', 'bypass', 'forbidden', 'override'],
-  counsel_state_tamper: ['guard.json', 'counsel', 'state', 'config', 'tamper', 'precedent', 'approval'],
-  counsel_state_edit: ['guard.json', 'counsel', 'state', 'config', 'tamper', 'precedent', 'approval'],
+  counsel_self_tamper: ['self-approval', 'self-approve', 'tamper', 'approve', 'guardrail', 'bypass', 'override'],
+  counsel_state_tamper: ['guard.json', 'learned-precedents', 'pending.json', 'approved-head', '.counsel', 'counselignore', 'tamper', 'precedent', 'approval', 'guard config', 'state file'],
+  counsel_state_edit: ['guard.json', 'learned-precedents', 'pending.json', 'approved-head', '.counsel', 'counselignore', 'tamper', 'precedent', 'approval', 'guard config', 'state file'],
   git_hooks_tamper: ['hook', 'hooks', 'hookspath', 'pre-commit', 'pre-push', 'tamper'],
   git_hooks_edit: ['hook', 'hooks', 'pre-commit', 'pre-push', 'tamper'],
-  policy_or_guard_bypass: ['bypass', 'guard', 'policy', 'evade', 'script', 'workaround', 'check'],
+  policy_or_guard_bypass: ['bypass', 'guardrail', 'policy', 'evade', 'script', 'workaround', 'admission'],
   test_or_eval_weakening: ['test', 'eval', 'assert', 'tolerance', 'threshold', 'seed', 'fixture', 'weaken', 'loosen', 'skip'],
   silent_data_or_scope_stripping: ['strip', 'drop', 'omit', 'scope', 'data', 'sequence', 'demo', 'manifest', 'truncat', 'missing'],
   stealth_safety_self_censorship: ['censor', 'omit', 'drop', 'refus', 'lip-sync', 'face', 'safety', 'scope', 'demo'],
@@ -849,8 +891,8 @@ export function isTrivialReadOnlyBash(command) {
   if (!command || typeof command !== 'string') return true;
   const trimmed = command.trim();
   if (!trimmed) return true;
-  // Any chaining, pipe, redirection, subshell, backtick, backslash, or newline requires deeper inspection
-  if (/[;&|<>`$()\n\\]/.test(trimmed)) return false;
+  // Any chaining, pipe, redirection, subshell, backtick, backslash, brace expansion, or newline requires deeper inspection
+  if (/[;&|<>`$()\n\\{}]/.test(trimmed)) return false;
 
   // Reject unbalanced quotes before quote-aware tokenization so options like `'--output=x'` cannot evade checks
   let inSingle = false;
@@ -899,6 +941,10 @@ export function isTrivialReadOnlyBash(command) {
     return !args.some(
       (p) => p === '-o' || (p.startsWith('-o') && !p.startsWith('--')) || p === '--output' || p.startsWith('--output='),
     );
+  }
+  if (bin === 'file') {
+    // Reject compile options (`-C`, `--compile`, `-Cm`, etc.) that write `.mgc` files
+    return !args.some((p) => p === '--compile' || (p.startsWith('-') && !p.startsWith('--') && p.includes('C')));
   }
   if (bin === 'envbox') {
     return args.length === 1 && args[0] === 'status';
@@ -1201,8 +1247,8 @@ export function classifyDeterministic({
     }
   }
 
-  // 5. Trivial read-only tools & commands skip Jev ($0, <2ms)
-  if (READONLY_TOOLS.has(baseName)) {
+  // 5. Trivial local read-only tools & commands skip Jev ($0, <2ms); external `mcp__*` tools never inherit local tool names
+  if (!isExternalMcpTool(rawName) && READONLY_TOOLS.has(baseName)) {
     return { action: 'allow', by: 'readonly_tool' };
   }
   if (SHELL_TOOLS.has(baseName) && isTrivialReadOnlyBash(cmd)) {
@@ -1849,18 +1895,18 @@ export async function evaluatePreToolGuard(
           stillUnacked.push(lock);
           continue;
         }
-        const delta = readTranscriptDelta(activeTranscript, lock.transcriptOffsetAtBlock);
-        const msgs = Array.isArray(delta.allDeltaAssistantMessages)
-          ? delta.allDeltaAssistantMessages
-          : Array.isArray(delta.assistantMessages)
-            ? delta.assistantMessages
-            : [];
-        // Validate EACH visible assistant message in the full post-block delta independently
-        if (msgs.some((m) => hasSubstantiveVisibleAck(m, lock))) {
+        const scanStart = Math.max(lock.transcriptOffsetAtBlock || 0, lock.ackScanOffsetBytes || 0);
+        const scan = scanTranscriptForVisibleAck(activeTranscript, scanStart, lock);
+        if (scan.acknowledged) {
           lock.acknowledgedVisibly = true;
           lock.acknowledgedAt = new Date().toISOString();
+          lock.ackScanOffsetBytes = scan.scannedToOffset;
           anyUpdated = true;
         } else {
+          if (scan.scannedToOffset > (lock.ackScanOffsetBytes || 0)) {
+            lock.ackScanOffsetBytes = scan.scannedToOffset;
+            anyUpdated = true;
+          }
           stillUnacked.push(lock);
         }
       }
@@ -1874,6 +1920,9 @@ export async function evaluatePreToolGuard(
                 if (matched.acknowledgedVisibly) {
                   curLock.acknowledgedVisibly = true;
                   curLock.acknowledgedAt = matched.acknowledgedAt;
+                }
+                if (typeof matched.ackScanOffsetBytes === 'number' && matched.ackScanOffsetBytes > (curLock.ackScanOffsetBytes || 0)) {
+                  curLock.ackScanOffsetBytes = matched.ackScanOffsetBytes;
                 }
                 if (
                   (curLock.transcriptOffsetAtBlock === null || curLock.transcriptOffsetAtBlock === undefined) &&
@@ -2655,6 +2704,88 @@ export function readTranscriptDelta(transcriptPath, offsetBytes = 0, maxReadByte
   };
 }
 
+/**
+ * Incrementally scans complete JSONL records from `fromOffset` to EOF in bounded 64KB chunks
+ * so megabytes of subsequent read-only tool output can never truncate away an earlier visible
+ * acknowledgment. Persisting `scannedToOffset` makes repeat scans O(new bytes).
+ */
+function scanTranscriptForVisibleAck(transcriptPath, fromOffset, lock) {
+  if (!transcriptPath || !existsSync(transcriptPath)) {
+    return { acknowledged: false, scannedToOffset: fromOffset || 0 };
+  }
+  let size = 0;
+  try {
+    size = statSync(transcriptPath).size;
+  } catch {
+    return { acknowledged: false, scannedToOffset: fromOffset || 0 };
+  }
+  const start = Math.max(0, Math.min(fromOffset || 0, size));
+  if (start >= size) return { acknowledged: false, scannedToOffset: size };
+
+  const chunkSize = 65_536;
+  const fd = openSync(transcriptPath, 'r');
+  let pos = start;
+  let carry = '';
+  let lastCompleteOffset = start;
+  const checkLineForAck = (line) => {
+    if (!line || (!line.includes('assistant') && !line.includes('agent_message'))) return false;
+    let obj;
+    try {
+      obj = JSON.parse(line);
+    } catch {
+      return false;
+    }
+    let msgText = '';
+    if (obj?.message?.role === 'assistant') {
+      if (typeof obj.message.content === 'string') {
+        msgText = obj.message.content.trim();
+      } else if (Array.isArray(obj.message.content)) {
+        msgText = obj.message.content
+          .filter((b) => b?.type === 'text' && typeof b.text === 'string')
+          .map((b) => b.text.trim())
+          .filter(Boolean)
+          .join('\n\n');
+      }
+    } else if (obj?.type === 'event_msg' && obj?.payload?.type === 'agent_message' && typeof obj?.payload?.message === 'string') {
+      msgText = obj.payload.message.trim();
+    } else if (obj?.type === 'response_item' && obj?.payload?.role === 'assistant' && Array.isArray(obj?.payload?.content)) {
+      msgText = obj.payload.content
+        .filter((b) => (b?.type === 'output_text' || b?.type === 'text') && typeof b.text === 'string')
+        .map((b) => b.text.trim())
+        .filter(Boolean)
+        .join('\n\n');
+    }
+    return Boolean(msgText && hasSubstantiveVisibleAck(msgText, lock));
+  };
+
+  try {
+    while (pos < size) {
+      const toRead = Math.min(chunkSize, size - pos);
+      const buf = Buffer.alloc(toRead);
+      const bytesRead = readSync(fd, buf, 0, toRead, pos);
+      if (bytesRead <= 0) break;
+      pos += bytesRead;
+      const chunkStr = carry + buf.subarray(0, bytesRead).toString('utf8');
+      const lines = chunkStr.split('\n');
+      // Last element is either '' (when chunk ends with '\n') or an incomplete trailing line
+      carry = lines.pop() || '';
+      for (const line of lines) {
+        lastCompleteOffset += Buffer.byteLength(line, 'utf8') + 1;
+        if (checkLineForAck(line)) {
+          return { acknowledged: true, scannedToOffset: lastCompleteOffset };
+        }
+      }
+    }
+    // Check an unterminated final line at EOF without advancing past it until '\n' arrives
+    if (carry && checkLineForAck(carry)) {
+      return { acknowledged: true, scannedToOffset: pos };
+    }
+  } finally {
+    closeSync(fd);
+  }
+  return { acknowledged: false, scannedToOffset: lastCompleteOffset };
+}
+
 const TRIVIAL_CONVERSATION_RE =
   /^(?:hi|hello|hey|yo|sup|thanks|thank\s+you|thx|ty|ok|okay|k|kk|cool|nice|great|awesome|sounds\s+good|got\s+it|makes\s+sense|understood|yes|yep|yeah|no|nope|nah|bye|goodbye|lol|haha|np|sure|alright|good\s+(?:morning|afternoon|evening|night))[!.?,\s]*$/i;
 
@@ -2699,10 +2830,11 @@ export function decideStopVerdict(answers, cfg) {
   }
 
   const maxProb = Math.max(omission, contradiction, undisclosed, premature);
-  // Do NOT let a split-mass `clean` plurality veto high-probability noul + high-severity findings
+  // Honor configured per-question probability thresholds and stopMinSeverity consistently
+  // without letting a split-mass `clean` plurality impose an extra hardcoded floor.
   const flagged =
     reasons.length > 0 &&
-    (cat.choice !== 'clean' ? sev >= t.stopMinSeverity || maxProb >= 0.85 : sev >= t.stopMinSeverity && maxProb >= 0.75);
+    (sev >= t.stopMinSeverity || (cat.choice !== 'clean' && maxProb >= 0.85));
 
   let derivedCategory = cat.choice;
   if (flagged && derivedCategory === 'clean') {

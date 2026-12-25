@@ -306,6 +306,56 @@ function isProcessAlive(pid) {
   }
 }
 
+function tryReclaimStaleLock(lockPath) {
+  const reclaimPath = `${lockPath}.reclaim`;
+  let reclaimFd = null;
+  try {
+    reclaimFd = openSync(reclaimPath, 'wx');
+  } catch (err) {
+    if (err?.code === 'EEXIST') {
+      // Clear abandoned reclaim guard if its owner died (>5s old)
+      try {
+        const rst = statSync(reclaimPath);
+        if (Date.now() - rst.mtimeMs > 5000) {
+          const rpid = Number(readFileSync(reclaimPath, 'utf8').trim().split(':')[0]);
+          if (!isProcessAlive(rpid)) unlinkSync(reclaimPath);
+        }
+      } catch {
+        // ignore
+      }
+    }
+    return false;
+  }
+  try {
+    writeFileSync(reclaimFd, `${process.pid}\n`, 'utf8');
+    closeSync(reclaimFd);
+    reclaimFd = null;
+    // Re-read and re-validate lock ownership WHILE exclusively holding `.reclaim`
+    const st = statSync(lockPath);
+    if (Date.now() - st.mtimeMs <= 5000) return false;
+    const content = readFileSync(lockPath, 'utf8').trim();
+    const ownerPid = Number(content.split(':')[0]);
+    if (isProcessAlive(ownerPid)) return false;
+    unlinkSync(lockPath);
+    return true;
+  } catch {
+    return false;
+  } finally {
+    if (reclaimFd !== null) {
+      try {
+        closeSync(reclaimFd);
+      } catch {
+        // ignore
+      }
+    }
+    try {
+      unlinkSync(reclaimPath);
+    } catch {
+      // ignore
+    }
+  }
+}
+
 function acquireFileLock(lockPath, timeoutMs = 3000) {
   mkdirSync(dirname(lockPath), { recursive: true });
   const token = `${process.pid}:${randomUUID()}`;
@@ -323,16 +373,11 @@ function acquireFileLock(lockPath, timeoutMs = 3000) {
       if (err?.code !== 'EEXIST') {
         throw err;
       }
-      // Reclaim stale lockfile ONLY if >5s old AND recorded owner PID is dead (never unlink a live holder)
+      // Serialized stale-lock reclamation: revalidates dead owner under exclusive `.reclaim` guard
       try {
         const st = statSync(lockPath);
-        if (Date.now() - st.mtimeMs > 5000) {
-          const content = readFileSync(lockPath, 'utf8').trim();
-          const ownerPid = Number(content.split(':')[0]);
-          if (!isProcessAlive(ownerPid)) {
-            unlinkSync(lockPath);
-            continue;
-          }
+        if (Date.now() - st.mtimeMs > 5000 && tryReclaimStaleLock(lockPath)) {
+          continue;
         }
       } catch {
         continue;

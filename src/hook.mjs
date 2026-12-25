@@ -645,8 +645,11 @@ export function installHooks({
   }
 
   // 1. Codex (~/.codex/hooks.json + ~/.codex/AGENTS.md + ~/.codex-accounts/* symlinks)
+  // Discover ~/.codex-accounts/* independently even when ~/.codex does not exist yet.
   const codexDir = join(homeDir, '.codex');
-  if (existsSync(codexDir)) {
+  const codexAccountsDir = join(homeDir, '.codex-accounts');
+  if (existsSync(codexDir) || existsSync(codexAccountsDir)) {
+    mkdirSync(codexDir, { recursive: true });
     const hooksPath = join(codexDir, 'hooks.json');
     const resolvedHooksTarget = resolveExistingSymlinkTarget(hooksPath);
     const codexPreEntry = {
@@ -699,7 +702,6 @@ export function installHooks({
 
     // Ensure every multi-account profile under ~/.codex-accounts/* gets Counsel hooks
     // without disconnecting existing valid custom symlinks.
-    const codexAccountsDir = join(homeDir, '.codex-accounts');
     if (existsSync(codexAccountsDir)) {
       const canonicalHooksPath = (() => {
         try {
