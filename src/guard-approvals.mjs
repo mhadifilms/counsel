@@ -671,6 +671,11 @@ export function readTranscriptLatestUserTurn(transcriptPath, limit = 15) {
     let source = null;
     const msg = obj?.message;
     if (msg && msg.role === 'user') {
+      // Exclude Claude synthetic meta/compaction/sidechain records so generated context
+      // never resets Stop enforcement or counts as verified owner speech for appeals.
+      if (obj?.isMeta === true || obj?.isCompactSummary === true || obj?.isSidechain === true) {
+        continue;
+      }
       source = 'claude';
       if (typeof msg.content === 'string') {
         text = msg.content;

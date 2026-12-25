@@ -527,7 +527,11 @@ export function evaluatePreToolUse(
     // to this local checkout BEFORE trusting its approval stamp so a GitLab remote or checkout A can NEVER authorize
     // a GitHub PR for unapproved host/repo/fork/branch B!
     const localRemotes =
-      gated.requestedRepoSlug || gated.requestedHead || gated.requestedHeadRepo || gated.isMcpPrTool
+      gated.kind === 'pr_create' ||
+      gated.requestedRepoSlug ||
+      gated.requestedHead ||
+      gated.requestedHeadRepo ||
+      gated.isMcpPrTool
         ? getRepoRemotesWithSlugs(repoRoot)
         : [];
     const defaultPrHost = gated.requestedHost || 'github.com';
@@ -555,9 +559,11 @@ export function evaluatePreToolUse(
       }
     }
     // Verify live remote source branch matches reviewed local HEAD for BOTH explicit `--head` / MCP heads
-    // AND implicit heads when an explicit remote target repository (`--repo owner/project` or MCP repo) is given!
+    // AND implicit PR heads whenever an explicit remote target repository OR any configured remote exists!
     const needsImplicitHeadVerify = Boolean(
-      !gated.requestedHead && gated.kind === 'pr_create' && (gated.requestedRepoSlug || gated.requestedHeadRepo),
+      !gated.requestedHead &&
+        gated.kind === 'pr_create' &&
+        (gated.requestedRepoSlug || gated.requestedHeadRepo || localRemotes.length > 0),
     );
     if (gated.requestedHead || needsImplicitHeadVerify) {
       let headOwner = null;
@@ -678,6 +684,27 @@ export function evaluatePreToolUse(
         'origin';
       if (targetRemote && branchRemote && targetRemote !== branchRemote) {
         pushesToDifferentRemote = true;
+      }
+      // Disable upstream-equality exemption when the target remote has a separate `pushurl`
+      // or multiple push destinations (so pushing to repo B is never exempted by repo A's tracking ref!).
+      if (targetRemote) {
+        const fetchUrls = git(repoRoot, ['config', '--get-all', `remote.${targetRemote}.url`], { allowFail: true })
+          .trim()
+          .split('\n')
+          .map((s) => s.trim())
+          .filter(Boolean);
+        const pushUrls = git(repoRoot, ['config', '--get-all', `remote.${targetRemote}.pushurl`], { allowFail: true })
+          .trim()
+          .split('\n')
+          .map((s) => s.trim())
+          .filter(Boolean);
+        if (
+          pushUrls.length > 1 ||
+          fetchUrls.length > 1 ||
+          (pushUrls.length === 1 && (fetchUrls.length !== 1 || pushUrls[0] !== fetchUrls[0]))
+        ) {
+          pushesToDifferentRemote = true;
+        }
       }
       const configuredMirror = targetRemote
         ? git(repoRoot, ['config', '--bool', '--get', `remote.${targetRemote}.mirror`], { allowFail: true }).trim() ===

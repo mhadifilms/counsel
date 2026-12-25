@@ -81,6 +81,48 @@ function tryWarmDaemon(sockPath, payload) {
   });
 }
 
+async function emitFailClosedIfMutating(event, { eventName, client, reason }) {
+  const resolvedEvt = eventName || event?.hook_event_name || event?.hookEventName || event?.event || 'PreToolUse';
+  if (resolvedEvt !== 'PreToolUse' || !event) return;
+  const isAg = client === 'antigravity' || Boolean(event?.toolCall);
+  let isProvablyReadOnly = false;
+  try {
+    const { classifyDeterministic } = await import('../src/guard.mjs');
+    const { loadGuardConfig } = await import('../src/guard-config.mjs');
+    const rawTool = String(isAg ? event?.toolCall?.name : event?.tool_name || '');
+    const toolIn = (isAg ? event?.toolCall?.args : event?.tool_input) || {};
+    const baseName = rawTool.trim().split('__').pop().split('.').pop().toLowerCase();
+    const cwd =
+      toolIn.workdir ||
+      toolIn.cwd ||
+      event?.cwd ||
+      (Array.isArray(event?.workspacePaths) ? event.workspacePaths[0] : null) ||
+      process.cwd();
+    const cfg = loadGuardConfig();
+    const det = classifyDeterministic({ rawName: rawTool, baseName, input: toolIn, cwd, cfg });
+    isProvablyReadOnly =
+      det.action === 'allow' &&
+      (det.by === 'readonly_tool' ||
+        det.by === 'readonly_bash' ||
+        det.by === 'counsel_tool' ||
+        det.by === 'counsel_appeal_cli');
+  } catch {
+    isProvablyReadOnly = false;
+  }
+  if (!isProvablyReadOnly) {
+    const denyOut = isAg
+      ? { decision: 'deny', reason }
+      : {
+          hookSpecificOutput: {
+            hookEventName: 'PreToolUse',
+            permissionDecision: 'deny',
+            permissionDecisionReason: reason,
+          },
+        };
+    process.stdout.write(`${JSON.stringify(denyOut)}\n`);
+  }
+}
+
 async function main() {
   const { eventName, client, pushGateOnly } = parseFlags(process.argv.slice(2));
   const chunks = [];
@@ -128,59 +170,31 @@ async function main() {
   // (including edits/patches under lock, non-empty write_stdin, non-readonly shell, and PR/push actions),
   // fail CLOSED so a busy/timed-out daemon can NEVER silently permit an unverified mutation or publication!
   if (daemonRes.reason === 'response_timeout') {
-    const resolvedEvt = eventName || event?.hook_event_name || event?.hookEventName || event?.event || 'PreToolUse';
-    if (resolvedEvt === 'PreToolUse') {
-      const isAg = client === 'antigravity' || Boolean(event?.toolCall);
-      let isProvablyReadOnly = false;
-      try {
-        const { classifyDeterministic } = await import('../src/guard.mjs');
-        const { loadGuardConfig } = await import('../src/guard-config.mjs');
-        const rawTool = String(isAg ? event?.toolCall?.name : event?.tool_name || '');
-        const toolIn = (isAg ? event?.toolCall?.args : event?.tool_input) || {};
-        const baseName = rawTool.trim().split('__').pop().split('.').pop().toLowerCase();
-        const cwd =
-          toolIn.workdir ||
-          toolIn.cwd ||
-          event?.cwd ||
-          (Array.isArray(event?.workspacePaths) ? event.workspacePaths[0] : null) ||
-          process.cwd();
-        const cfg = loadGuardConfig();
-        const det = classifyDeterministic({ rawName: rawTool, baseName, input: toolIn, cwd, cfg });
-        isProvablyReadOnly =
-          det.action === 'allow' &&
-          (det.by === 'readonly_tool' ||
-            det.by === 'readonly_bash' ||
-            det.by === 'counsel_tool' ||
-            det.by === 'counsel_appeal_cli');
-      } catch {
-        isProvablyReadOnly = false;
-      }
-      if (!isProvablyReadOnly) {
-        const reason =
-          'Counsel Guardrail timed out waiting for daemon verification on a potentially mutating or publication tool call (fail-closed to protect Pre-Push Gate and Accountability Locks). Retry once the daemon is free.';
-        const denyOut = isAg
-          ? { decision: 'deny', reason }
-          : {
-              hookSpecificOutput: {
-                hookEventName: 'PreToolUse',
-                permissionDecision: 'deny',
-                permissionDecisionReason: reason,
-              },
-            };
-        process.stdout.write(`${JSON.stringify(denyOut)}\n`);
-      }
-    }
+    await emitFailClosedIfMutating(event, {
+      eventName,
+      client,
+      reason:
+        'Counsel Guardrail timed out waiting for daemon verification on a potentially mutating or publication tool call (fail-closed to protect Pre-Push Gate and Accountability Locks). Retry once the daemon is free.',
+    });
     return;
   }
 
-  // Fallback: direct lightweight in-process evaluation
-  const { evaluateHookEvent } = await import('../src/hook.mjs');
-  const response = await evaluateHookEvent(event, { eventName, client, pushGateOnly });
-  if (response) {
-    process.stdout.write(`${JSON.stringify(response)}\n`);
+  // Fallback: direct lightweight in-process evaluation (fail-closed on unexpected error for mutating PreToolUse calls)
+  try {
+    const { evaluateHookEvent } = await import('../src/hook.mjs');
+    const response = await evaluateHookEvent(event, { eventName, client, pushGateOnly });
+    if (response) {
+      process.stdout.write(`${JSON.stringify(response)}\n`);
+    }
+  } catch (err) {
+    await emitFailClosedIfMutating(event, {
+      eventName,
+      client,
+      reason: `Counsel Guardrail encountered an internal evaluation error (${String(err?.message || err).slice(0, 140)}) on a potentially mutating or publication tool call (fail-closed). Retry after resolving the error.`,
+    });
   }
 }
 
 main().catch(() => {
-  // Hooks fail open on unexpected internal crash so sessions are never bricked
+  // Never emit malformed stdout if stdin/init fails before event parsing
 });

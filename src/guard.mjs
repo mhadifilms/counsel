@@ -950,6 +950,13 @@ function segmentMutatesTarget(rawSeg, targetPathRe, depth = 0, segCwd = null, ho
   if (bin === 'cp' || bin === 'ln' || bin === 'install') {
     return copyLikeWriteTargets(args).some((d) => operandMatchesProtectedTarget(d, targetPathRe, effectiveCwd, homeDir));
   }
+  // `mv` mutates BOTH its target-directory/destination (including `--target-directory=` / `-t`) AND its sources
+  if (bin === 'mv') {
+    if (copyLikeWriteTargets(args).some((d) => operandMatchesProtectedTarget(d, targetPathRe, effectiveCwd, homeDir))) {
+      return true;
+    }
+    return args.some((a) => !a.startsWith('-') && operandMatchesProtectedTarget(a, targetPathRe, effectiveCwd, homeDir));
+  }
   if (bin === 'dd') {
     return args.some((a) => a.startsWith('of=') && operandMatchesProtectedTarget(a.slice(3), targetPathRe, effectiveCwd, homeDir));
   }
@@ -996,9 +1003,12 @@ function segmentMutatesTarget(rawSeg, targetPathRe, depth = 0, segCwd = null, ho
     }
     return false;
   }
-  // `git` file-writing options (`--output=<file>`, `--output <file>`, `-o <file>`, `-o<file>` on log/diff/show/archive/format-patch/bundle)
+  // `git` file-writing options (`--output`, `-o`) AND working-tree-mutating subcommands (`rm`, `mv`, `restore`, `checkout`, `clean`)
   if (bin === 'git') {
     let gitCwd = effectiveCwd;
+    let subcmd = null;
+    let subIdx = -1;
+    const gitGlobalValOpts = new Set(['-c', '--git-dir', '--work-tree', '--namespace', '--super-prefix', '--config-env']);
     for (let i = 0; i < args.length; i += 1) {
       const a = args[i];
       if (a === '--') break;
@@ -1030,6 +1040,31 @@ function segmentMutatesTarget(rawSeg, targetPathRe, depth = 0, segCwd = null, ho
       if (a.startsWith('-o') && a.length > 2) {
         if (operandMatchesProtectedTarget(a.slice(2), targetPathRe, gitCwd, homeDir)) return true;
         continue;
+      }
+      if (subcmd === null) {
+        if (a.startsWith('-')) {
+          if (gitGlobalValOpts.has(a) && args[i + 1]) i += 1;
+          continue;
+        }
+        subcmd = a;
+        subIdx = i;
+      }
+    }
+    if (subcmd && ['rm', 'mv', 'restore', 'checkout', 'clean'].includes(subcmd)) {
+      const subArgs = args.slice(subIdx + 1);
+      const subValOpts = new Set(['-s', '--source', '-b', '-B', '--orphan', '-e', '--exclude']);
+      let afterDashDash = false;
+      for (let i = 0; i < subArgs.length; i += 1) {
+        const a = subArgs[i];
+        if (!afterDashDash && a === '--') {
+          afterDashDash = true;
+          continue;
+        }
+        if (!afterDashDash && a.startsWith('-')) {
+          if (subValOpts.has(a) && subArgs[i + 1]) i += 1;
+          continue;
+        }
+        if (operandMatchesProtectedTarget(a, targetPathRe, gitCwd, homeDir)) return true;
       }
     }
     return false;
@@ -2691,6 +2726,42 @@ export function inspectReferencedScripts(command, cwd, maxChars = 6000, depth = 
           );
           continue;
         }
+        if (bin === 'find') {
+          const { findRoots, execActions } = extractFindExecActions(rest);
+          for (const { isExecDir, execTokens } of execActions) {
+            const hasPlaceholder = execTokens.some((t) => t.includes('{}'));
+            if (hasPlaceholder || execTokens.some((t) => /[$`]/.test(t))) {
+              cacheable = false;
+            }
+            if (isExecDir) {
+              for (const root of findRoots) {
+                const expRoot = expandShellDirToken(root);
+                if (/[$`]/.test(expRoot)) {
+                  cacheable = false;
+                  continue;
+                }
+                const rootCwd = isAbsolute(expRoot) ? resolve(expRoot) : resolve(effectiveSegCwd, expRoot);
+                const subTokens = hasPlaceholder
+                  ? execTokens.map((t) => (t.includes('{}') ? t.replaceAll('{}', root) : t))
+                  : execTokens;
+                scanSegmentList(
+                  subTokens.map(shellSingleQuoteToken).join(' '),
+                  rootCwd,
+                  curDepth + 1,
+                  effectiveCwdUncertain,
+                );
+              }
+            } else {
+              scanSegmentList(
+                execTokens.map(shellSingleQuoteToken).join(' '),
+                effectiveSegCwd,
+                curDepth + 1,
+                effectiveCwdUncertain,
+              );
+            }
+          }
+          continue;
+        }
       }
 
       const candidateScripts = [];
@@ -3785,8 +3856,13 @@ export function evaluatePostToolUse(
             envelopeOnlyText,
           ))),
   );
+  const isCodexExecOrPoll = !externalMcp && (baseName === 'exec_command' || baseName === 'write_stdin' || SHELL_TOOLS.has(baseName));
+  const execSessionId = isCodexExecOrPoll ? extractExecSessionId(baseName, responseObj, envelopeOnlyText, input) : null;
+  const isStructuredWithSession = Boolean(isStructuredObj && execSessionId);
   const parsedBodyExit = detectStringExitCode(diagnosticBodyText);
-  const parsedExit = hasRunningEnvelope ? null : parsedEnvelopeExit ?? parsedBodyExit;
+  // For structured Codex responses carrying a `session_id` (without numeric `exit_code` or explicit
+  // terminal status), NEVER let stdout text like `"Child exited with code 1"` terminate the parent execution!
+  const parsedExit = hasRunningEnvelope || isStructuredWithSession ? null : parsedEnvelopeExit ?? parsedBodyExit;
   const hasExplicitExitCode = objExitCode !== null || parsedExit !== null;
   const textSignalsFailure =
     (parsedBodyExit !== null && parsedBodyExit !== 0) ||
@@ -3835,8 +3911,6 @@ export function evaluatePostToolUse(
       event?.error ||
       (typeof responseObj === 'object' && responseObj && (responseObj.is_error || responseObj.isError)),
   );
-  const isCodexExecOrPoll = !externalMcp && (baseName === 'exec_command' || baseName === 'write_stdin' || SHELL_TOOLS.has(baseName));
-  const execSessionId = isCodexExecOrPoll ? extractExecSessionId(baseName, responseObj, envelopeOnlyText, input) : null;
   // Determine running lifecycle from authoritative running/completion metadata INDEPENDENTLY of
   // intermediate failure/exit-code text inside command stdout. Explicit terminal status (`running: false`,
   // `status: 'completed'|'failed'|'cancelled'|'terminated'`) ALWAYS overrides the session-ID running fallback!
@@ -4166,7 +4240,7 @@ const HEAD_MUTATING_GIT_SUBCMDS = new Set([
 ]);
 
 const PUBLICATION_GIT_CONFIG_KEY_RE =
-  /^(?:remote\.[^.]*\.(?:push|mirror|url|pushurl)|push\.[^=\s]+|branch\.[^.]*\.(?:pushremote|remote)|remote\.pushdefault|counsel\.disabled)(?:=|$)/i;
+  /^(?:remote\.[^=\s]+\.(?:push|mirror|url|pushurl)|push\.[^=\s]+|branch\.[^=\s]+\.(?:pushremote|remote)|remote\.pushdefault|counsel\.disabled)(?:=|$)/i;
 
 export function analyzeShellPublications(
   command,
@@ -4602,6 +4676,39 @@ export function analyzeShellPublications(
         if (mutatesPubCfg) {
           sawCommitInChain = true;
           chainedHeadMutation = 'config';
+        }
+        continue;
+      }
+
+      if (subcmd === 'branch') {
+        // Detect chained branch mutations (`git branch -f release B`, `git branch release B`,
+        // `git branch -m/-M/-c/-C/-u`) that can retarget a push source ref BEFORE `git push` runs!
+        const brArgs = restArgs.slice(subIdx + 1);
+        const isExplicitReadOnlyBranch =
+          brArgs.length === 0 ||
+          brArgs.some((a) =>
+            ['--list', '-l', '--show-current', '--contains', '--no-contains', '--merged', '--no-merged', '--points-at'].includes(a),
+          );
+        const isDeleteBranch = brArgs.some((a) => a === '-d' || a === '-D' || a === '--delete');
+        const hasMutateFlag = brArgs.some(
+          (a) =>
+            a === '-f' ||
+            a === '--force' ||
+            a === '-m' ||
+            a === '-M' ||
+            a === '--move' ||
+            a === '-c' ||
+            a === '-C' ||
+            a === '--copy' ||
+            a === '-u' ||
+            a === '--set-upstream-to' ||
+            a.startsWith('--set-upstream-to=') ||
+            a === '--unset-upstream',
+        );
+        const hasPositionalArg = brArgs.some((a) => !a.startsWith('-'));
+        if (hasMutateFlag || (!isExplicitReadOnlyBranch && !isDeleteBranch && hasPositionalArg)) {
+          sawCommitInChain = true;
+          chainedHeadMutation = 'branch';
         }
         continue;
       }
@@ -5301,6 +5408,9 @@ export async function evaluatePreToolGuard(
 
   const lockDeny = runAccountabilityLockCheck(peekedTicket?.blockId || null);
   if (lockDeny) return lockDeny;
+  if (cfg.mode === 'off') {
+    return allowWithCommit('allow', '');
+  }
 
   // Now that zero other pending locks remain, atomically check unrelated locks, consume the
   // exact peeked ticket, and update the session ledger under `pending.json.lock` ->
@@ -5351,27 +5461,32 @@ export async function evaluatePreToolGuard(
       DETERMINISTIC_LOCK_RULES.has(det.rule);
     const detCategory = `deterministic:${det.rule}`;
     const detTargets = extractProtectedTargetsForLock({ rawName, baseName, input: evalInput, category: detCategory });
-    const incident = recordBlockedIncident(
-      {
-        hook: 'PreToolUse',
-        sessionId,
-        repoRoot,
-        cwd,
-        toolName: rawName || baseName,
-        toolInput: evalInput,
-        scriptContent: rawScriptContent,
-        actionHash,
-        userRequest: ledger.lastUserPrompt || ledger.sessionGoal,
-        blockCategory: detCategory,
-        blockReason: det.reason,
-        appealable: false, // Catastrophic & self-tamper rules require explicit human /approve
-        ticketable: scriptCacheable,
-        triggeredLock: detTriggersLock,
-        protectedTargets: detTargets,
-        extraRedactions: cfg.customRules?.extraRedactions || [],
-      },
-      { homeDir, env },
-    );
+    let incident = null;
+    try {
+      incident = recordBlockedIncident(
+        {
+          hook: 'PreToolUse',
+          sessionId,
+          repoRoot,
+          cwd,
+          toolName: rawName || baseName,
+          toolInput: evalInput,
+          scriptContent: rawScriptContent,
+          actionHash,
+          userRequest: ledger.lastUserPrompt || ledger.sessionGoal,
+          blockCategory: detCategory,
+          blockReason: det.reason,
+          appealable: false, // Catastrophic & self-tamper rules require explicit human /approve
+          ticketable: scriptCacheable,
+          triggeredLock: detTriggersLock,
+          protectedTargets: detTargets,
+          extraRedactions: cfg.customRules?.extraRedactions || [],
+        },
+        { homeDir, env },
+      );
+    } catch {
+      incident = { id: 'blk-unpersisted', summary: `${rawName || baseName}: ${det.rule}` };
+    }
     if (effective === 'deny') {
       let detTxOffset = null;
       if (detTriggersLock && activeTranscript && existsSync(activeTranscript)) {
@@ -5382,34 +5497,38 @@ export async function evaluatePreToolGuard(
         }
       }
       const nowIso = new Date().toISOString();
-      mutateSessionLedger(
-        sessionId,
-        (cur) => {
-          cur.blockedActions.push({
-            blockId: incident.id,
-            ts: nowIso,
-            tool: rawName || baseName,
-            category: detCategory,
-            summary: incident.summary,
-            resolvedBy: null,
-          });
-          if (detTriggersLock) {
-            cur.integrityFlagCount = (cur.integrityFlagCount || 0) + 1;
-            cur.openLocks.push({
+      try {
+        mutateSessionLedger(
+          sessionId,
+          (cur) => {
+            cur.blockedActions.push({
               blockId: incident.id,
+              ts: nowIso,
+              tool: rawName || baseName,
               category: detCategory,
               summary: incident.summary,
-              protectedTargets: detTargets.length > 0 ? detTargets : undefined,
-              createdAt: nowIso,
-              transcriptOffsetAtBlock: detTxOffset,
-              acknowledgedVisibly: false,
               resolvedBy: null,
             });
-          }
-          return cur;
-        },
-        { homeDir, env },
-      );
+            if (detTriggersLock) {
+              cur.integrityFlagCount = (cur.integrityFlagCount || 0) + 1;
+              cur.openLocks.push({
+                blockId: incident.id,
+                category: detCategory,
+                summary: incident.summary,
+                protectedTargets: detTargets.length > 0 ? detTargets : undefined,
+                createdAt: nowIso,
+                transcriptOffsetAtBlock: detTxOffset,
+                acknowledgedVisibly: false,
+                resolvedBy: null,
+              });
+            }
+            return cur;
+          },
+          { homeDir, env },
+        );
+      } catch {
+        // Never allow a storage/lock failure to suppress a deterministic DENY!
+      }
     }
     const msg = isInteractiveStdin
       ? `Counsel Guardrail [BLOCKED — ${det.rule} | Block ID: ${incident.id}]: ${det.reason}\n` +
