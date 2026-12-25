@@ -18,7 +18,7 @@ const SECRET_PATTERNS = [
   [/\bxox[bpas]-[A-Za-z0-9-]{16,}\b/g, '[REDACTED_SLACK_TOKEN]'],
   [/\b(?:AKIA|ASIA|AIDA|AROA)[0-9A-Z]{16}\b/g, '[REDACTED_AWS_KEY]'],
   [/\bAIza[0-9A-Za-z_-]{35}\b/g, '[REDACTED_GOOGLE_KEY]'],
-  [/\bts_(?:live|test|key)?_[A-Za-z0-9_-]{16,}\b/g, '[REDACTED_TYPESAFE_KEY]'],
+  [/\bts_(?:(?:live|test|key)_)?[A-Za-z0-9_-]{16,}\b/g, '[REDACTED_TYPESAFE_KEY]'],
   [/\bdp\.(?:st|pt|ct)\.[A-Za-z0-9_-]{20,}\b/g, '[REDACTED_DOPPLER_TOKEN]'],
   // Connection strings with embedded password (postgres://user:pass@host)
   [/(\b(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|rediss?|amqp|https?):\/\/[^/\s:@]+:)[^@\s"']+@/gi, '$1[REDACTED_PASS]@'],

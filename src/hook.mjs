@@ -399,11 +399,11 @@ function hasSourceChangesSince(repoRoot, baseRef) {
  * Evaluates a PreToolUse hook event from Claude Code, Codex, or Antigravity.
  * Returns null (allow for Claude/Codex) or a protocol-appropriate JSON object.
  */
-export function evaluatePreToolUse(event, { client: explicitClient = null } = {}) {
+export function evaluatePreToolUse(event, { client: explicitClient = null, env = process.env } = {}) {
   const isAntigravity = explicitClient === 'antigravity' || Boolean(event?.toolCall);
   const client = isAntigravity ? 'antigravity' : explicitClient || 'claude-codex';
 
-  if (process.env.COUNSEL_SKIP === '1' || process.env.COUNSEL_HOOK_DISABLED === '1') {
+  if (env.COUNSEL_SKIP === '1' || env.COUNSEL_HOOK_DISABLED === '1') {
     return formatHookResponse(client, 'allow');
   }
 
@@ -585,7 +585,25 @@ function upsertRuleBlock(filePath) {
 }
 
 function isCounselHookEntry(entry) {
-  return (entry?.hooks || []).some((h) => typeof h?.command === 'string' && h.command.includes('counsel.mjs') && h.command.includes(' hook'));
+  return (entry?.hooks || []).some(
+    (h) =>
+      typeof h?.command === 'string' &&
+      (h.command.includes('counsel-hook.mjs') || (h.command.includes('counsel.mjs') && h.command.includes(' hook'))),
+  );
+}
+
+function resolveFastHookBin(binPath) {
+  const resolvedBin = resolve(binPath);
+  const fastCandidate = join(dirname(resolvedBin), 'counsel-hook.mjs');
+  return existsSync(fastCandidate) ? fastCandidate : resolvedBin;
+}
+
+function buildHookCommand(binPath, eventName, client) {
+  const fastBin = resolveFastHookBin(binPath);
+  if (fastBin.endsWith('counsel-hook.mjs')) {
+    return `node "${fastBin}" --event ${eventName} --client ${client}`;
+  }
+  return `node "${fastBin}" hook --event ${eventName} --client ${client}`;
 }
 
 function upsertEventHook(filePath, eventName, entry) {
@@ -613,7 +631,7 @@ function upsertAntigravityHooks(filePath, binPath, { includeRuntimeGuard = true 
         hooks: [
           {
             type: 'command',
-            command: `node "${binPath}" hook --event PreToolUse --client antigravity`,
+            command: buildHookCommand(binPath, 'PreToolUse', 'antigravity'),
             timeout: 15,
           },
         ],
@@ -648,11 +666,16 @@ export async function evaluateHookEvent(
     'PreToolUse';
 
   if (resolvedEvent === 'UserPromptSubmit') {
-    return evaluateUserPromptSubmit(event, { homeDir });
+    return evaluateUserPromptSubmit(event, { homeDir, env });
   }
 
-  if (resolvedEvent === 'PostToolUse') {
-    return evaluatePostToolUse(event, { client, homeDir });
+  if (resolvedEvent === 'PostToolUse' || resolvedEvent === 'PostToolUseFailure') {
+    return evaluatePostToolUse(event, {
+      client,
+      homeDir,
+      env,
+      forceError: resolvedEvent === 'PostToolUseFailure',
+    });
   }
 
   if (resolvedEvent === 'Stop') {
@@ -660,7 +683,7 @@ export async function evaluateHookEvent(
   }
 
   // Default: PreToolUse — enforce Pre-Push/PR Gate first, then run Jev Runtime Guardrail
-  const pushDecision = evaluatePreToolUse(event, { client });
+  const pushDecision = evaluatePreToolUse(event, { client, env });
   const pushDenied =
     pushDecision?.decision === 'deny' ||
     pushDecision?.hookSpecificOutput?.permissionDecision === 'deny';
@@ -706,7 +729,7 @@ export function installHooks({
       hooks: [
         {
           type: 'command',
-          command: `node "${resolvedBin}" hook --event PreToolUse --client codex`,
+          command: buildHookCommand(resolvedBin, 'PreToolUse', 'codex'),
           timeout: 15,
           statusMessage: 'Checking Counsel pre-push & Jev guardrails',
         },
@@ -719,7 +742,7 @@ export function installHooks({
         hooks: [
           {
             type: 'command',
-            command: `node "${resolvedBin}" hook --event UserPromptSubmit --client codex`,
+            command: buildHookCommand(resolvedBin, 'UserPromptSubmit', 'codex'),
             timeout: 5,
           },
         ],
@@ -729,7 +752,7 @@ export function installHooks({
         hooks: [
           {
             type: 'command',
-            command: `node "${resolvedBin}" hook --event PostToolUse --client codex`,
+            command: buildHookCommand(resolvedBin, 'PostToolUse', 'codex'),
             timeout: 5,
           },
         ],
@@ -738,7 +761,7 @@ export function installHooks({
         hooks: [
           {
             type: 'command',
-            command: `node "${resolvedBin}" hook --event Stop --client codex`,
+            command: buildHookCommand(resolvedBin, 'Stop', 'codex'),
             timeout: 15,
           },
         ],
@@ -770,11 +793,13 @@ export function installHooks({
     hooks: [
       {
         type: 'command',
-        command: `node "${resolvedBin}" hook --event PreToolUse --client claude`,
+        command: buildHookCommand(resolvedBin, 'PreToolUse', 'claude'),
         timeout: 15,
       },
     ],
   };
+  const approveSkillSrc = resolve(dirname(resolvedBin), '..', 'skills', 'approve', 'SKILL.md');
+  const approveCmdBody = existsSync(approveSkillSrc) ? readFileSync(approveSkillSrc, 'utf8') : null;
   for (const dir of claudeDirs) {
     const settingsPath = join(dir, 'settings.json');
     installed.hooks.push(upsertEventHook(settingsPath, 'PreToolUse', claudePreEntry));
@@ -783,7 +808,7 @@ export function installHooks({
         hooks: [
           {
             type: 'command',
-            command: `node "${resolvedBin}" hook --event UserPromptSubmit --client claude`,
+            command: buildHookCommand(resolvedBin, 'UserPromptSubmit', 'claude'),
             timeout: 5,
           },
         ],
@@ -793,7 +818,17 @@ export function installHooks({
         hooks: [
           {
             type: 'command',
-            command: `node "${resolvedBin}" hook --event PostToolUse --client claude`,
+            command: buildHookCommand(resolvedBin, 'PostToolUse', 'claude'),
+            timeout: 5,
+          },
+        ],
+      });
+      upsertEventHook(settingsPath, 'PostToolUseFailure', {
+        matcher: 'Bash|Edit|Write|MultiEdit|NotebookEdit',
+        hooks: [
+          {
+            type: 'command',
+            command: buildHookCommand(resolvedBin, 'PostToolUseFailure', 'claude'),
             timeout: 5,
           },
         ],
@@ -802,11 +837,16 @@ export function installHooks({
         hooks: [
           {
             type: 'command',
-            command: `node "${resolvedBin}" hook --event Stop --client claude`,
+            command: buildHookCommand(resolvedBin, 'Stop', 'claude'),
             timeout: 15,
           },
         ],
       });
+      if (approveCmdBody) {
+        const cmdDir = join(dir, 'commands');
+        mkdirSync(cmdDir, { recursive: true });
+        writeFileSync(join(cmdDir, 'approve.md'), approveCmdBody, 'utf8');
+      }
     }
     installed.rules.push(upsertRuleBlock(join(dir, 'CLAUDE.md')));
   }
@@ -821,8 +861,13 @@ export function installHooks({
     installed.rules.push(upsertRuleBlock(join(homeDir, '.gemini', 'GEMINI.md')));
     installed.rules.push(upsertRuleBlock(join(geminiConfigDir, 'GEMINI.md')));
 
-    const t3AgyRoot = join(homeDir, '.t3', 'userdata', 'providers', 'antigravity');
-    if (existsSync(t3AgyRoot)) {
+    const t3AgyRoots = [
+      join(homeDir, '.t3', 'userdata', 'providers', 'antigravity'),
+      join(homeDir, '.local', 'share', 't3', 'data', 'userdata', 'providers', 'antigravity'),
+      join(homeDir, '.local', 'share', 't3-nightly', 'data', 'userdata', 'providers', 'antigravity'),
+    ];
+    for (const t3AgyRoot of t3AgyRoots) {
+      if (!existsSync(t3AgyRoot)) continue;
       for (const entry of readdirSync(t3AgyRoot)) {
         const cfgDir = join(t3AgyRoot, entry, 'config');
         if (!existsSync(cfgDir)) continue;

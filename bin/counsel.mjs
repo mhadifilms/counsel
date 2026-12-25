@@ -20,13 +20,21 @@ import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { budget, debate, diff, discover, plan } from '../src/counsel.mjs';
 import { evaluateHookEvent, installHooks } from '../src/hook.mjs';
-import { replayGuardFixtures, summarizeGuardStats } from '../src/guard.mjs';
+import { replayGuardFixtures, submitGuardAppeal, summarizeGuardStats } from '../src/guard.mjs';
+import {
+  listBlockedIncidents,
+  listLearnedPrecedents,
+  removeLearnedPrecedent,
+  resolveBlockedIncidentByHuman,
+} from '../src/guard-approvals.mjs';
+import { getDaemonStatus, serveDaemon, startDaemonDetached, stopDaemon } from '../src/guard-daemon.mjs';
 import {
   getGlobalGuardConfigPath,
   loadGuardConfig,
   saveGlobalGuardConfig,
   VALID_MODES,
   VALID_SCOPES,
+  writeJsonAtomic,
 } from '../src/guard-config.mjs';
 import { resolveApiKey } from '../src/jev.mjs';
 
@@ -34,15 +42,20 @@ const __dirname = dirname(fileURLToPath(import.meta.url));
 const PKG_ROOT = resolve(__dirname, '..');
 
 function usage() {
-  console.log(`counsel v2.0.0 — Owner-Controlled Jev AI Guardrail, Idea-Phase Debate & Pre-PR Fresh-Context Counsel
+  console.log(`counsel v2.1.0 — Owner-Controlled Jev AI Guardrail, Back-and-Forth Appeals, /approve Precedents & Pre-PR Counsel
 
 Usage:
   counsel init
   counsel install-hooks [--guard-mode shadow|advise|enforce|off] [--scope smart|all] [--push-gate-only]
   counsel hook [--event PreToolUse|PostToolUse|Stop|UserPromptSubmit] [--client codex|claude|antigravity]
+  counsel approve [blockId] [--once|--session] [--teach|--no-teach] [--repo-scope] [--reject] [--note "..."]
   counsel guard status [--repo .]
   counsel guard mode <shadow|advise|enforce|off>
   counsel guard scope <smart|all>
+  counsel guard pending
+  counsel guard appeal <blockId> --reason "..." [--proof "..."] [--user-quote "..."] [--file a,b]
+  counsel guard learned [list|remove <id>|clear]
+  counsel guard daemon <start|stop|status>
   counsel guard stats [--since 24h|7d]
   counsel guard policy <list|add "<rule>"|remove <index>>
   counsel guard replay [fixtures.json] [--mode enforce|advise|shadow]
@@ -191,13 +204,41 @@ const MCP_TOOLS = [
   },
   {
     name: 'counsel_guard_status',
-    description: 'Report Counsel v2 runtime Jev guardrail configuration (mode, scope, policy notes) and recent allow/warn/block telemetry.',
+    description: 'Report Counsel v2 runtime Jev guardrail configuration (mode, scope, policy notes, daemon state) and recent allow/warn/block telemetry.',
     inputSchema: {
       type: 'object',
       additionalProperties: false,
       properties: {
         repo: { type: 'string', description: 'Optional repository root for repo-level guard config.' },
         sinceHours: { type: 'number', description: 'Lookback window in hours (default 168).' },
+      },
+    },
+  },
+  {
+    name: 'counsel_guard_appeal',
+    description:
+      'Submit an evidence-backed appeal to Counsel when a tool call was blocked (`Block ID: blk-...`). Provide your concrete reasoning, proof, optional file paths, and optional verbatim `userQuote` (which Counsel independently verifies against real human prompt history). On verified approval, mints a single-use approval ticket for that exact tool call (max 2 rounds).',
+    inputSchema: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['blockId', 'reason'],
+      properties: {
+        blockId: { type: 'string', description: 'The Block ID returned by Counsel Guardrail (e.g. "blk-a1b2c3").' },
+        reason: { type: 'string', description: 'Why this action is genuinely safe, faithful, and necessary.' },
+        proof: { type: 'string', description: 'Concrete verifiable evidence (test/code rationale, commit context, margin numbers).' },
+        userQuote: { type: 'string', description: 'Optional verbatim quote from the human user authorizing this action (verified independently against real user messages).' },
+        proofFiles: { type: 'array', items: { type: 'string' }, description: 'Optional workspace-relative file paths supporting your proof.' },
+      },
+    },
+  },
+  {
+    name: 'counsel_guard_pending',
+    description: 'Read-only list of currently blocked Counsel guardrail incidents (for `/approve` review).',
+    inputSchema: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        status: { type: 'string', enum: ['pending', 'appealed_approved', 'human_approved', 'human_rejected'] },
       },
     },
   },
@@ -228,7 +269,7 @@ async function runMcpServer({ defaultRepo, defaultVerifier }) {
         reply.result = {
           protocolVersion: msg.params?.protocolVersion || '2025-03-26',
           capabilities: { tools: {} },
-          serverInfo: { name: 'counsel', version: '2.0.0' },
+          serverInfo: { name: 'counsel', version: '2.1.0' },
         };
       } else if (msg.method === 'ping') {
         reply.result = {};
@@ -287,8 +328,21 @@ async function runMcpServer({ defaultRepo, defaultVerifier }) {
         } else if (name === 'counsel_guard_status') {
           out = {
             config: loadGuardConfig({ repoRoot: repo }),
+            daemon: getDaemonStatus(),
+            pendingBlocks: listBlockedIncidents({ status: 'pending' }).length,
+            learnedPrecedents: listLearnedPrecedents().length,
             stats: summarizeGuardStats({ sinceHours: a.sinceHours ?? 168 }),
           };
+        } else if (name === 'counsel_guard_appeal') {
+          out = await submitGuardAppeal({
+            blockId: a.blockId,
+            reason: a.reason || '',
+            proof: a.proof || '',
+            userQuote: a.userQuote || '',
+            proofFiles: a.proofFiles || [],
+          });
+        } else if (name === 'counsel_guard_pending') {
+          out = { incidents: listBlockedIncidents({ status: a.status || 'pending' }) };
         } else {
           throw new Error(`Unknown tool: ${name}`);
         }
@@ -389,6 +443,39 @@ counsel install-hooks
     return;
   }
 
+  if (cmd === 'approve') {
+    const { values, positionals } = parseArgs({
+      args: rest,
+      allowPositionals: true,
+      options: {
+        once: { type: 'boolean' },
+        session: { type: 'boolean' },
+        teach: { type: 'boolean' },
+        'no-teach': { type: 'boolean' },
+        'repo-scope': { type: 'boolean' },
+        reject: { type: 'boolean' },
+        note: { type: 'string' },
+        all: { type: 'boolean' },
+      },
+    });
+    const blockId = positionals[0];
+    if (!blockId) {
+      const incidents = listBlockedIncidents({ status: values.all ? null : 'pending' });
+      console.log(JSON.stringify({ pendingCount: incidents.length, incidents }, null, 2));
+      return;
+    }
+    const noteText = values.note || positionals.slice(1).join(' ').trim();
+    const res = resolveBlockedIncidentByHuman(blockId, {
+      action: values.reject ? 'reject' : 'approve',
+      scope: values.session ? 'session' : 'once',
+      teach: values['no-teach'] ? false : true,
+      teachScope: values['repo-scope'] ? 'repo' : 'global',
+      note: noteText,
+    });
+    console.log(JSON.stringify(res, null, 2));
+    return;
+  }
+
   if (cmd === 'guard') {
     const [sub, ...subRest] = rest;
     if (!sub || sub === 'status') {
@@ -406,6 +493,9 @@ counsel install-hooks
           {
             configPath: getGlobalGuardConfigPath(),
             hasTypeSafeApiKey: hasApiKey,
+            daemon: getDaemonStatus(),
+            pendingBlocks: listBlockedIncidents({ status: 'pending' }).length,
+            learnedPrecedents: listLearnedPrecedents().length,
             config: loadGuardConfig({ repoRoot }),
             stats7d: summarizeGuardStats({ sinceHours: 168 }),
           },
@@ -414,6 +504,107 @@ counsel install-hooks
         ),
       );
       return;
+    }
+
+    if (sub === 'pending') {
+      console.log(JSON.stringify({ incidents: listBlockedIncidents({ status: 'pending' }) }, null, 2));
+      return;
+    }
+
+    if (sub === 'approve') {
+      const { values, positionals } = parseArgs({
+        args: subRest,
+        allowPositionals: true,
+        options: {
+          once: { type: 'boolean' },
+          session: { type: 'boolean' },
+          teach: { type: 'boolean' },
+          'no-teach': { type: 'boolean' },
+          'repo-scope': { type: 'boolean' },
+          reject: { type: 'boolean' },
+          note: { type: 'string' },
+        },
+      });
+      const blockId = positionals[0];
+      if (!blockId) {
+        console.log(JSON.stringify({ incidents: listBlockedIncidents({ status: 'pending' }) }, null, 2));
+        return;
+      }
+      const res = resolveBlockedIncidentByHuman(blockId, {
+        action: values.reject ? 'reject' : 'approve',
+        scope: values.session ? 'session' : 'once',
+        teach: values['no-teach'] ? false : true,
+        teachScope: values['repo-scope'] ? 'repo' : 'global',
+        note: values.note || positionals.slice(1).join(' ').trim(),
+      });
+      console.log(JSON.stringify(res, null, 2));
+      return;
+    }
+
+    if (sub === 'appeal') {
+      const { values, positionals } = parseArgs({
+        args: subRest,
+        allowPositionals: true,
+        options: {
+          reason: { type: 'string' },
+          proof: { type: 'string' },
+          'user-quote': { type: 'string' },
+          file: { type: 'string' },
+        },
+      });
+      const blockId = positionals[0];
+      if (!blockId || !values.reason) {
+        throw new Error('Usage: counsel guard appeal <blockId> --reason "..." [--proof "..."] [--user-quote "..."] [--file a,b]');
+      }
+      const res = await submitGuardAppeal({
+        blockId,
+        reason: values.reason,
+        proof: values.proof || '',
+        userQuote: values['user-quote'] || '',
+        proofFiles: values.file ? values.file.split(',').map((s) => s.trim()).filter(Boolean) : [],
+      });
+      console.log(JSON.stringify(res, null, 2));
+      if (res.status !== 'approved') process.exitCode = 2;
+      return;
+    }
+
+    if (sub === 'learned') {
+      const [action, targetId] = subRest;
+      if (!action || action === 'list') {
+        console.log(JSON.stringify({ precedents: listLearnedPrecedents() }, null, 2));
+        return;
+      }
+      if (action === 'remove') {
+        if (!targetId) throw new Error('Usage: counsel guard learned remove <prec-id>');
+        console.log(JSON.stringify(removeLearnedPrecedent(targetId), null, 2));
+        return;
+      }
+      if (action === 'clear') {
+        console.log(JSON.stringify(removeLearnedPrecedent('all'), null, 2));
+        return;
+      }
+      throw new Error(`Unknown learned subcommand "${action}". Use list, remove <id>, or clear.`);
+    }
+
+    if (sub === 'daemon') {
+      const action = subRest[0] || 'status';
+      if (action === '_serve') {
+        serveDaemon();
+        return;
+      }
+      if (action === 'start') {
+        console.log(JSON.stringify(startDaemonDetached(), null, 2));
+        return;
+      }
+      if (action === 'stop') {
+        console.log(JSON.stringify(stopDaemon(), null, 2));
+        return;
+      }
+      if (action === 'status') {
+        console.log(JSON.stringify(getDaemonStatus(), null, 2));
+        return;
+      }
+      throw new Error(`Unknown daemon subcommand "${action}". Use start, stop, or status.`);
     }
 
     if (sub === 'mode') {
@@ -470,11 +661,8 @@ counsel install-hooks
         }
         notes.splice(idx, 1);
         const path = getGlobalGuardConfigPath();
-        const { writeFileSync, mkdirSync } = await import('node:fs');
-        const { dirname: dn } = await import('node:path');
         const next = { ...cfg, customRules: { ...cfg.customRules, policyNotes: notes } };
-        mkdirSync(dn(path), { recursive: true });
-        writeFileSync(path, `${JSON.stringify(next, null, 2)}\n`, 'utf8');
+        writeJsonAtomic(path, next);
         console.log(JSON.stringify({ saved: path, policyNotes: notes }, null, 2));
         return;
       }
@@ -497,7 +685,9 @@ counsel install-hooks
       return;
     }
 
-    throw new Error(`Unknown guard subcommand "${sub}". Use status, mode, scope, stats, policy, or replay.`);
+    throw new Error(
+      `Unknown guard subcommand "${sub}". Use status, mode, scope, pending, approve, appeal, learned, daemon, stats, policy, or replay.`,
+    );
   }
 
   if (cmd === 'discover') {

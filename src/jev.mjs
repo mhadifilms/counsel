@@ -147,12 +147,16 @@ export function validateJevResponse(raw, questions) {
 export async function callJev({
   state,
   questions,
-  model = process.env.COUNSEL_MODEL || DEFAULT_JEV_MODEL,
+  model = null,
   timeoutMs = 30_000,
   fetchImpl = fetch,
+  homeDir = homedir(),
+  env = process.env,
 }) {
-  const key = resolveApiKey();
-  const body = JSON.stringify({ model, state, questions });
+  const key = resolveApiKey({ homeDir, env });
+  const resolvedModel = model || env.COUNSEL_MODEL || DEFAULT_JEV_MODEL;
+  const apiUrl = env.JEV_API_URL || JEV_API_URL;
+  const body = JSON.stringify({ model: resolvedModel, state, questions });
   const bytes = Buffer.byteLength(body, 'utf8');
   if (bytes > MAX_REQUEST_BYTES) {
     throw new JevError(
@@ -172,7 +176,7 @@ export async function callJev({
   const t0 = Date.now();
   const postOnce = async () => {
     try {
-      return await fetchImpl(JEV_API_URL, {
+      return await fetchImpl(apiUrl, {
         method: 'POST',
         headers,
         body,
