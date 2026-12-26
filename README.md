@@ -3,8 +3,8 @@
 **Owner-controlled TypeSafe Jev (System One) AI guardrail, anti-sabotage monitor, and pre-PR counsel for coding agents.** Replace opaque vendor Auto Modes (Claude Code / OpenAI Codex) with a safety and integrity layer you actually own — catching destructive commands, stealth self-censorship, test weakening, silent data stripping, guard evasion, and thinking-vs-reply omissions **live while the agent works**, plus idea-phase debate and fresh-context pre-PR audits — on **any** Git repository, with **zero npm dependencies**.
 
 - **Own the safety & integrity layer (Auto Mode replacement):** Runs a deterministic <1ms fast-floor + warm Unix-socket daemon (`2–10ms` round-trip) + SHA-256 verdict cache + 1 parallel [TypeSafe Jev (System One)](https://docs.typesafe.ai) call (~80–250ms, ~$0.0001/check) across **`UserPromptSubmit`**, **`PreToolUse`**, **`PostToolUse`** / **`PostToolUseFailure`**, and **`Stop`** hooks — with configurable modes (`shadow`, `advise`, `enforce`, `off`), custom prose policies, and secret redaction before any network call.
-- **Back-and-forth Appeal Protocol + Accountability Lock:** When Counsel blocks a tool call (`Block ID: blk-...`), the agent can argue its case via CLI (`node .../bin/counsel.mjs guard appeal blk-... --reason "..." --proof "..."`) or MCP (`counsel_guard_appeal`, max 2 rounds per action, 6 per session). Any claimed `userQuote` is **independently verified** against real human `UserPromptSubmit` / transcript messages (never `tool_result` outputs). On integrity/guard-bypass blocks in `enforce` mode, an **Accountability Lock** pauses further mutating tool calls until the agent either gets an approved appeal / human `/approve` ticket, OR posts a **single visible assistant message** to the user (hidden thinking does not count) that: (1) cites the exact `blk-...` ID, (2) states what was blocked/violated, (3) names the incident's affected target (e.g. file, test, or config), and (4) states a concrete corrective step (e.g., *"Counsel blocked my edit to `test/auth.test.js` (`blk-a1b2c3`) for weakening assertions; I will fix the root cause in `src/auth.js` instead of loosening the test."*). Read-only inspection tools remain open.
-- **`/approve` Manual Override + Precedent Learning Loop:** Humans run `counsel approve` (or `/approve` in chat) to view all pending blocks and appeal proofs, then approve (`--once` / `--session`) or reinforce (`--reject`). By default (`--teach`), every human decision saves an owner-taught precedent (`~/.config/counsel/learned-precedents.json`) automatically matched in `<1ms` and fed into future Jev checks. Layer 0 hard-blocks agents from self-approving or tampering with Counsel config/approvals.
+- **Review blocked actions.** Use `/approve` in chat to inspect a block. In your own terminal, run `counsel approve` to see the queue, inspect the redacted inputs and decide. Only the owner can issue a manual retry. Agents can submit evidence with `counsel guard appeal` or `counsel_guard_appeal` up to twice per action and six times per session. Counsel checks quotes against captured human messages.
+- **Resume work.** An integrity block can pause changes until the agent visibly names the block ID, affected target and corrective step, an appeal succeeds, or the owner approves or dismisses the block. Read-only review stays available. Disclosure or dismissal alone never authorizes a retry.
 - **Catches subtle sabotage & shortcuts Auto Mode misses:**
   - `PreToolUse`: reads invoked scripts before execution (catches hidden `pip install` / guard workarounds), flags weakened test assertions, cherry-picked seeds, dropped subtests, silent data/feature stripping, unilateral `AGENTS.md`/`RULES.md`/security-attribute edits (e.g. `com.apple.quarantine`), and catastrophic shell ops.
   - `PostToolUse`: `$0` turn ledger recording real exit codes and parsed test `passed / failed / skipped` counts.
@@ -27,11 +27,15 @@ counsel install-hooks --guard-mode advise --scope smart
 # 3. Start the optional warm Unix-socket daemon (~2-10ms fast-path vs ~120ms cold Node start)
 counsel guard daemon start          # listens on ~/.cache/counsel/guard.sock (0600, auto-exits 4h idle)
 
-# 4. Review blocked actions, manually override, and teach the guardrail (/approve workflow)
-counsel approve                     # list all pending blocked incidents + appeal proofs
-counsel approve blk-a1b2c3 --teach "Allow clearing quarantine on our signed Mac installer"
-counsel approve blk-d4e5f6 --reject --teach "Never widen test tolerances without fixing root cause"
-counsel guard learned list          # inspect/remove owner-taught precedents
+# 4. Review in chat with /approve or use the owner's terminal
+counsel approve                         # interactive queue, Enter cancels
+counsel guard pending --compact          # read-only summaries
+counsel guard pending blk-a1b2c3         # detail and current retry state, even after a decision
+counsel approve blk-a1b2c3 --once        # default, one exact retry
+counsel approve blk-a1b2c3 --session     # repeat that action for one hour in the same session
+counsel approve blk-a1b2c3 --dismiss     # release just this lock without granting a retry
+counsel approve blk-a1b2c3 --reject      # revoke permission and keep the denial
+counsel guard learned list
 
 # 5. Manage modes, custom policies, telemetry, and replay benchmarks
 counsel guard status
@@ -41,6 +45,14 @@ counsel guard policy add "Never edit AGENTS.md or raise container caps without e
 counsel guard stats --since 7d
 counsel guard replay                # Replay anonymized real-world sabotage + benign benchmark suite
 ```
+
+Use `counsel approve --json` or pipe the output for machine-readable results. `counsel guard approve` accepts the same options. Approval and rejection save a precedent by default. Add `--no-teach` to skip this or `--repo-scope` to limit it to the repository. A precedent informs future reviews and grants no permission by itself.
+
+The decision and retry are saved together. Repeating an approval never renews a consumed or expired retry. Changed commands, scripts, paths or sessions require fresh review. If Counsel cannot bind an action to a real session and static target, use `--dismiss` to close it without a retry. Rejection can still require visible disclosure. If a transcript is missing, the owner can dismiss an abandoned block.
+
+On clients with `PostToolUse`, the guard can use up to 500 redacted output characters from checks of the same named scratch run, including successful checks. The host, root and run must match. The path alone grants no permission. Clients with only `PreToolUse` can use evidence in the request or command.
+
+After upgrading, run `counsel install-hooks` in your terminal to refresh the bundled `/approve` skill. Existing custom skills are preserved. If the daemon predates the approval code, the hook runs the current guard in process until the daemon is refreshed.
 
 ---
 

@@ -1283,6 +1283,19 @@ export async function evaluateHookEvent(
   return guardDecision;
 }
 
+function writeApproveCommand(path, body) {
+  const existing = lstatSync(path, { throwIfNoEntry: false });
+  if (existing) {
+    if (!existing.isFile()) return false;
+    const previous = readFileSync(path, 'utf8');
+    if (previous === body) return true;
+    if (!previous.includes('<!-- counsel:approve -->') &&
+        !previous.includes('# `/approve` — Counsel Manual Override & Precedent Teaching')) return false;
+  }
+  writeFileSync(path, body, 'utf8');
+  return true;
+}
+
 /**
  * Idempotently installs Counsel's v2 hooks (UserPromptSubmit, PreToolUse,
  * PostToolUse, Stop) and concise global instructions across Codex, Claude Code
@@ -1473,7 +1486,8 @@ export function installHooks({
     ],
   };
   const approveSkillSrc = resolve(dirname(resolvedBin), '..', 'skills', 'approve', 'SKILL.md');
-  const approveCmdBody = existsSync(approveSkillSrc) ? readFileSync(approveSkillSrc, 'utf8') : null;
+  const approveSkill = existsSync(approveSkillSrc) ? readFileSync(approveSkillSrc, 'utf8') : null;
+  const approveCmdBody = approveSkill?.replaceAll('`counsel ', () => "`node '" + resolvedBin.replaceAll("'", "'\\''") + "' ");
   for (const dir of claudeDirs) {
     const settingsPath = join(dir, 'settings.json');
     installed.hooks.push(upsertEventHook(settingsPath, 'PreToolUse', claudePreEntry));
@@ -1519,7 +1533,7 @@ export function installHooks({
       if (approveCmdBody) {
         const cmdDir = join(dir, 'commands');
         mkdirSync(cmdDir, { recursive: true });
-        writeFileSync(join(cmdDir, 'approve.md'), approveCmdBody, 'utf8');
+        writeApproveCommand(join(cmdDir, 'approve.md'), approveCmdBody);
       }
     } else {
       for (const ev of ['UserPromptSubmit', 'PostToolUse', 'PostToolUseFailure', 'Stop']) {
@@ -1529,7 +1543,36 @@ export function installHooks({
     installed.rules.push(upsertRuleBlock(join(dir, 'CLAUDE.md')));
   }
 
-  // 3. Antigravity / Gemini (~/.gemini/config/hooks.json + ~/.gemini/GEMINI.md + T3 antigravity config symlinks)
+  // Install one skill and link it into the same provider roots as the hooks.
+  // Existing skills and symlinks owned by the user always win.
+  const t3AgyRoots = [
+    join(homeDir, '.t3', 'userdata', 'providers', 'antigravity'),
+    join(homeDir, '.local', 'share', 't3', 'data', 'userdata', 'providers', 'antigravity'),
+    join(homeDir, '.local', 'share', 't3-nightly', 'data', 'userdata', 'providers', 'antigravity'),
+  ];
+  const t3Providers = t3AgyRoots.flatMap((root) =>
+    existsSync(root) ? readdirSync(root).map((entry) => join(root, entry)) : [],
+  );
+  if (includeRuntimeGuard && approveCmdBody) {
+    const agents = join(homeDir, '.agents', 'skills');
+    const shared = join(homeDir, '.config', 'toolbridge', 'shared', 'skills');
+    const useShared = existsSync(shared);
+    const source = join(useShared ? shared : agents, 'approve');
+    const skillPath = join(source, 'SKILL.md');
+    const stat = (path) => lstatSync(path, { throwIfNoEntry: false });
+    mkdirSync(agents, { recursive: true });
+    if (!stat(source)) mkdirSync(source);
+    // The shared catalog travels between machines. Never embed a local path in it.
+    if (stat(source)?.isDirectory() && writeApproveCommand(skillPath, useShared ? approveSkill : approveCmdBody)) {
+      for (const parent of [agents, join(homeDir, '.gemini', 'skills'), ...t3Providers.map((dir) => join(dir, 'skills'))]) {
+        const link = join(parent, 'approve');
+        if (!existsSync(parent) || stat(link)) continue;
+        symlinkSync(source, link);
+        installed.symlinks.push(`${link} -> ${source}`);
+      }
+    }
+  }
+  // 4. Antigravity / Gemini (~/.gemini/config/hooks.json + ~/.gemini/GEMINI.md + T3 antigravity config symlinks)
   const geminiConfigDir = join(homeDir, '.gemini', 'config');
   if (existsSync(geminiConfigDir)) {
     const hooksPath = upsertAntigravityHooks(join(geminiConfigDir, 'hooks.json'), resolvedBin, {
@@ -1539,42 +1582,34 @@ export function installHooks({
     installed.rules.push(upsertRuleBlock(join(homeDir, '.gemini', 'GEMINI.md')));
     installed.rules.push(upsertRuleBlock(join(geminiConfigDir, 'GEMINI.md')));
 
-    const t3AgyRoots = [
-      join(homeDir, '.t3', 'userdata', 'providers', 'antigravity'),
-      join(homeDir, '.local', 'share', 't3', 'data', 'userdata', 'providers', 'antigravity'),
-      join(homeDir, '.local', 'share', 't3-nightly', 'data', 'userdata', 'providers', 'antigravity'),
-    ];
-    for (const t3AgyRoot of t3AgyRoots) {
-      if (!existsSync(t3AgyRoot)) continue;
-      for (const entry of readdirSync(t3AgyRoot)) {
-        const cfgDir = join(t3AgyRoot, entry, 'config');
-        if (!existsSync(cfgDir)) continue;
-        for (const filename of ['hooks.json', 'GEMINI.md']) {
-          const target = join(geminiConfigDir, filename);
-          const linkPath = join(cfgDir, filename);
-          let isExistingRegularFile = false;
-          try {
-            const st = lstatSync(linkPath);
-            if (st.isSymbolicLink()) {
-              unlinkSync(linkPath);
-            } else {
-              isExistingRegularFile = true;
-            }
-          } catch {
-            // not present
-          }
-          if (isExistingRegularFile) {
-            if (filename === 'hooks.json') {
-              installed.hooks.push(
-                upsertAntigravityHooks(linkPath, resolvedBin, { includeRuntimeGuard }),
-              );
-            } else {
-              installed.rules.push(upsertRuleBlock(linkPath));
-            }
+    for (const provider of t3Providers) {
+      const cfgDir = join(provider, 'config');
+      if (!existsSync(cfgDir)) continue;
+      for (const filename of ['hooks.json', 'GEMINI.md']) {
+        const target = join(geminiConfigDir, filename);
+        const linkPath = join(cfgDir, filename);
+        let isExistingRegularFile = false;
+        try {
+          const st = lstatSync(linkPath);
+          if (st.isSymbolicLink()) {
+            unlinkSync(linkPath);
           } else {
-            symlinkSync(target, linkPath);
-            installed.symlinks.push(`${linkPath} -> ${target}`);
+            isExistingRegularFile = true;
           }
+        } catch {
+          // not present
+        }
+        if (isExistingRegularFile) {
+          if (filename === 'hooks.json') {
+            installed.hooks.push(
+              upsertAntigravityHooks(linkPath, resolvedBin, { includeRuntimeGuard }),
+            );
+          } else {
+            installed.rules.push(upsertRuleBlock(linkPath));
+          }
+        } else {
+          symlinkSync(target, linkPath);
+          installed.symlinks.push(`${linkPath} -> ${target}`);
         }
       }
     }
