@@ -52,7 +52,7 @@ The decision and retry are saved together. Repeating an approval never renews a 
 
 Unacknowledged locks stay reviewable beyond the normal 24-hour history window. Owner-only actions such as changing guard policy or approving another command cannot receive retry grants, even from an older client. Run those actions directly in your own terminal.
 
-On clients with `PostToolUse`, the guard can use up to 500 redacted output characters from checks of the same named scratch run, including successful checks. The host, root and run must match. The path alone grants no permission. Clients with only `PreToolUse` can use evidence in the request or command.
+Deleting named temporary/scratch subdirectories (`~/.cache/agent-scratch/<task>`, `projects/<project>/scratch/<run>`, or git-ignored local scratch/output directories) is treated as routine cleanup, while deleting entire or wildcarded scratch roots (`scratch/*`, `agent-scratch/*`), canonical datasets, or approved experiment results remains flagged. On clients with `PostToolUse`, the guard can also pass up to 500 redacted output characters from recent checks of the same named scratch run when host, root and run match.
 
 After upgrading, run `counsel install-hooks` in your terminal to refresh the bundled `/approve` skill. Existing custom skills are preserved. If the daemon predates the approval code, the hook runs the current guard in process until the daemon is refreshed.
 

@@ -1832,7 +1832,8 @@ export function isStandaloneCounselAppealCli(cmd, cwd = process.cwd()) {
 function isSafeReadOnlyPipeStage(stage) {
   const tokens = tokenizeSegment(stage);
   if (tokens.length === 0) return false;
-  const bin = basename(tokens[0]).toLowerCase();
+  const bin = tokens[0];
+  if (!['cat', 'wc', 'head', 'tail', 'cut'].includes(bin)) return false;
   const args = tokens.slice(1);
   if (bin === 'cat') {
     return args.every((a) => /^-[nbvseEtTAu]+$/.test(a));

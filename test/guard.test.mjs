@@ -8982,6 +8982,14 @@ test('counsel guard recovery CLI allows benign 2>&1 and read-only pipes while re
     false,
   );
   assert.equal(
+    isStandaloneCounselAppealCli('counsel guard status | ./cat', cwd),
+    false,
+  );
+  assert.equal(
+    isStandaloneCounselAppealCli('counsel guard pending 2>&1 | /tmp/head -5', cwd),
+    false,
+  );
+  assert.equal(
     isStandaloneCounselAppealCli('counsel guard appeal blk-12c7de --reason "x" > out.txt', cwd),
     false,
   );
