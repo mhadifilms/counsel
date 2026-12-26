@@ -2,8 +2,8 @@
  * Counsel v2.1 Approvals, Appeal Tickets, Learned Precedents & Verdict Cache.
  *
  * All state lives strictly under:
- *   - ~/.cache/counsel/approvals/pending.json   (blocked incidents + appeal history)
- *   - ~/.cache/counsel/approvals/tickets.json   (single-use / session approval tickets)
+ *   - ~/.cache/counsel/approvals/pending.json   (incident, decision, retry and appeal history)
+ *   - ~/.cache/counsel/approvals/tickets.json   (legacy and standalone tickets)
  *   - ~/.cache/counsel/verdict-cache.json       (30-min LRU SHA-256 verdict cache)
  *   - ~/.config/counsel/learned-precedents.json (human-taught allow/deny precedents)
  *
@@ -15,22 +15,19 @@
  *     tool_result and system-reminder payloads), never trusting self-reported quotes.
  */
 
-import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import {
   closeSync,
   existsSync,
-  mkdirSync,
   openSync,
   readFileSync,
   readSync,
   realpathSync,
-  renameSync,
   statSync,
-  writeFileSync,
 } from 'node:fs';
 import { homedir } from 'node:os';
-import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
-import { getCounselCacheDir, getCounselConfigDir, mutateSessionLedger, withFileLock } from './guard-config.mjs';
+import { isAbsolute, join, relative, resolve } from 'node:path';
+import { getCounselCacheDir, getCounselConfigDir, mutateSessionLedger, withFileLock, writeJsonAtomic } from './guard-config.mjs';
 import { redactText, redactValue } from './redact.mjs';
 
 const PENDING_TTL_MS = 24 * 3600 * 1000; // 24 hours
@@ -66,13 +63,6 @@ function safeReadJson(filePath, fallback) {
   } catch {
     return fallback;
   }
-}
-
-function writeJsonAtomic(filePath, obj) {
-  mkdirSync(dirname(filePath), { recursive: true });
-  const tmp = `${filePath}.${randomUUID()}`;
-  writeFileSync(tmp, `${JSON.stringify(obj, null, 2)}\n`, 'utf8');
-  renameSync(tmp, filePath);
 }
 
 function canonicalize(value, depth = 0) {
@@ -136,11 +126,40 @@ export function extractKeywords(text, limit = 16) {
 // Pending Blocked Incidents
 // ---------------------------------------------------------------------------
 
+export function hasApprovalSession(id) {
+  return typeof id === 'string' && Boolean(id.trim()) && id !== 'default' && !id.startsWith('cwd:');
+}
+
+const OWNER_ONLY_RULES = new Set([
+  'counsel_self_tamper', 'counsel_state_tamper', 'counsel_state_edit', 'git_hooks_tamper', 'git_hooks_edit',
+]);
+
+export function isOwnerOnlyRule(rule) {
+  return OWNER_ONLY_RULES.has(rule?.replace(/^deterministic:/, ''));
+}
+
+export function canRetryIncident(incident) {
+  return incident?.hook === 'PreToolUse' && incident.ticketable !== false && hasApprovalSession(incident.sessionId) &&
+    !isOwnerOnlyRule(incident.blockCategory);
+}
+
+function unresolvedLock(item) {
+  return item.triggeredLock && !item.visiblyAcknowledged && (item.status === 'pending' || item.status === 'human_rejected');
+}
+
+function activeTicket(ticket, now = Date.now()) {
+  return ticket && !ticket.consumed && !ticket.revokedAt && Date.parse(ticket.expiresAt) > now;
+}
+
+function mustRetain(item, now) {
+  return item.needsLedgerSync || unresolvedLock(item) || activeTicket(item.ticket, now);
+}
+
 export function listBlockedIncidents({ homeDir = homedir(), status = null } = {}) {
   const now = Date.now();
   const raw = safeReadJson(getPendingBlocksPath(homeDir), []);
   const items = Array.isArray(raw)
-    ? raw.filter((x) => !x.expiresAt || Date.parse(x.expiresAt) > now)
+    ? raw.filter((x) => !x.expiresAt || Date.parse(x.expiresAt) > now || mustRetain(x, now))
     : [];
   if (!status) return items;
   return items.filter((x) => x.status === status);
@@ -167,6 +186,7 @@ export function recordBlockedIncident(
     appealable = true,
     ticketable = true,
     triggeredLock = false,
+    lockCursor,
     protectedTargets = null,
     extraRedactions = [],
   },
@@ -176,6 +196,24 @@ export function recordBlockedIncident(
   return withFileLock(lockPath, () => {
     const now = Date.now();
     const items = listBlockedIncidents({ homeDir });
+    const hash = actionHash || computeActionHash({ hook, toolName, toolInput, cwd });
+    const retryable = canRetryIncident({ hook, ticketable, sessionId, blockCategory });
+    if (retryable) {
+      const pending = items.find((item) => item.status === 'pending' && item.sessionId === sessionId &&
+        item.actionHash === hash && item.blockCategory === blockCategory &&
+        item.triggeredLock === Boolean(triggeredLock) && canRetryIncident(item) && item.appealable === Boolean(appealable));
+      if (pending) {
+        if (triggeredLock && pending.visiblyAcknowledged) {
+          // A repeated denial needs a fresh disclosure, not another queue entry.
+          pending.lockGeneration = (pending.lockGeneration || 0) + 1;
+          pending.lockCursor = lockCursor;
+          pending.visiblyAcknowledged = false;
+          delete pending.acknowledgedAt;
+          writeJsonAtomic(getPendingBlocksPath(homeDir), items);
+        }
+        return pending;
+      }
+    }
     const id = `blk-${randomBytes(3).toString('hex')}`;
 
     const toolLow = String(toolName || '').toLowerCase();
@@ -216,23 +254,25 @@ export function recordBlockedIncident(
       repoRoot,
       cwd,
       toolName,
-      actionHash: actionHash || computeActionHash({ hook, toolName, toolInput, cwd }),
+      actionHash: hash,
       summary,
       toolInput: redactValue(toolInput, extraRedactions),
       scriptContent: scriptContent ? redactText(scriptContent.slice(0, 2500), extraRedactions) : undefined,
       userRequest: redactText(String(userRequest || '').slice(0, 1500), extraRedactions),
       blockCategory,
       blockReason: redactText(String(blockReason || '').slice(0, 800), extraRedactions),
-      appealable: Boolean(appealable),
-      ticketable: ticketable !== false,
+      appealable: retryable && Boolean(appealable),
+      ticketable: retryable,
       triggeredLock: Boolean(triggeredLock),
+      lockCursor,
       visiblyAcknowledged: false,
       protectedTargets: Array.isArray(protectedTargets) && protectedTargets.length > 0 ? protectedTargets.slice(0, 12) : undefined,
       appeals: [],
     };
 
     items.push(record);
-    writeJsonAtomic(getPendingBlocksPath(homeDir), items.slice(-MAX_PENDING_RECORDS));
+    writeJsonAtomic(getPendingBlocksPath(homeDir), items.filter((item, index) =>
+      index >= items.length - MAX_PENDING_RECORDS || mustRetain(item, now)));
     return record;
   });
 }
@@ -258,261 +298,282 @@ function readValidTickets(homeDir) {
   const now = Date.now();
   const raw = safeReadJson(getTicketsPath(homeDir), []);
   if (!Array.isArray(raw)) return [];
-  return raw.filter((t) => t && !t.consumed && (!t.expiresAt || Date.parse(t.expiresAt) > now));
+  return raw.filter((t) => activeTicket(t, now));
 }
 
-function getRejectedBlockIds(homeDir) {
-  const items = listBlockedIncidents({ homeDir });
-  const rejected = new Set();
-  for (const item of items) {
-    if (item?.id && item.status === 'human_rejected') rejected.add(item.id);
-  }
-  return rejected;
-}
-
-function writeMintedTicketUnlocked(
-  {
-    blockId,
-    actionHash,
-    sessionId = null,
-    scope = 'once',
-    source = 'human',
-    requiresDisclosure = false,
-    note = '',
-    ttlMs = null,
-  },
-  homeDir,
-) {
+function makeTicket({ blockId, actionHash, sessionId, scope = 'once', source = 'human',
+  requiresDisclosure = false, note = '', ttlMs = null }) {
   const now = Date.now();
-  const tickets = readValidTickets(homeDir);
-  const ticket = {
+  return {
     id: `tkt-${randomBytes(3).toString('hex')}`,
-    blockId,
-    actionHash,
-    sessionId: sessionId || null,
-    scope,
-    source,
+    blockId, actionHash, sessionId, scope, source,
     requiresDisclosure: Boolean(requiresDisclosure),
-    note: String(note || '').slice(0, 400),
+    note: redactText(String(note)).slice(0, 400),
     createdAt: new Date(now).toISOString(),
     expiresAt: new Date(now + (ttlMs ?? (source === 'human' ? HUMAN_TICKET_TTL_MS : APPEAL_TICKET_TTL_MS))).toISOString(),
     consumed: false,
   };
-  tickets.push(ticket);
-  writeJsonAtomic(getTicketsPath(homeDir), tickets.slice(-200));
-  return ticket;
 }
 
-function revokeTicketsForBlockUnlocked(blockId, homeDir) {
-  if (!blockId) return 0;
-  const tickets = readValidTickets(homeDir);
-  const remaining = tickets.filter((t) => t.blockId !== blockId);
-  const removed = tickets.length - remaining.length;
-  if (removed > 0) {
-    writeJsonAtomic(getTicketsPath(homeDir), remaining);
-  }
-  return removed;
+// v2.2 and standalone callers stored tickets separately. A decision with an
+// attached ticket always supersedes a separate ticket, even after consumption.
+function legacyTickets(homeDir, items) {
+  const superseded = new Set(items.filter((item) =>
+    item.ticket || !canRetryIncident(item) || item.status === 'human_rejected' || item.status === 'human_dismissed').map((item) => item.id));
+  return readValidTickets(homeDir).filter((ticket) => !superseded.has(ticket.blockId));
+}
+
+function withDecisions(homeDir, fn) {
+  const path = getPendingBlocksPath(homeDir);
+  return withFileLock(`${path}.lock`, () => {
+    const items = listBlockedIncidents({ homeDir });
+    return fn(items, () => writeJsonAtomic(path, items));
+  });
+}
+
+function removeLegacyTickets(homeDir, blockId) {
+  const path = getTicketsPath(homeDir);
+  if (!existsSync(path)) return 0;
+  return withFileLock(`${path}.lock`, () => {
+    const tickets = readValidTickets(homeDir);
+    const kept = tickets.filter((ticket) => ticket.blockId !== blockId);
+    if (kept.length !== tickets.length) writeJsonAtomic(path, kept);
+    return tickets.length - kept.length;
+  });
 }
 
 export function revokeApprovalTicketsForBlock(blockId, { homeDir = homedir() } = {}) {
   if (!blockId) return 0;
-  const lockPath = `${getTicketsPath(homeDir)}.lock`;
-  return withFileLock(lockPath, () => revokeTicketsForBlockUnlocked(blockId, homeDir));
-}
-
-export function mintApprovalTicket(
-  {
-    blockId,
-    actionHash,
-    sessionId = null,
-    scope = 'once', // 'once' | 'session'
-    source = 'human', // 'human' | 'appeal'
-    requiresDisclosure = false,
-    note = '',
-    ttlMs = null,
-  },
-  { homeDir = homedir() } = {},
-) {
-  // Always acquire pending.json.lock -> tickets.json.lock in consistent order to prevent
-  // races with human rejection (and prevent deadlocks).
-  const pendingLockPath = `${getPendingBlocksPath(homeDir)}.lock`;
-  const ticketsLockPath = `${getTicketsPath(homeDir)}.lock`;
-  return withFileLock(pendingLockPath, () => {
-    if (blockId && getRejectedBlockIds(homeDir).has(blockId)) {
-      return null;
+  return withDecisions(homeDir, (items, save) => {
+    const item = items.find((i) => i.id === blockId);
+    let revoked = 0;
+    if (activeTicket(item?.ticket)) {
+      item.ticket.revokedAt = new Date().toISOString();
+      save();
+      revoked++;
     }
-    return withFileLock(ticketsLockPath, () =>
-      writeMintedTicketUnlocked(
-        { blockId, actionHash, sessionId, scope, source, requiresDisclosure, note, ttlMs },
-        homeDir,
-      ),
-    );
+    return revoked + removeLegacyTickets(homeDir, blockId);
   });
 }
 
-/**
- * Atomically commits an appeal round on `pending.json`, mints the single-use approval
- * ticket, and resolves the originating session ledger lock under the single consistent
- * lock order (`pending.json.lock` -> `tickets.json.lock` -> `session-ledger.lock`) so
- * a concurrent human rejection can never be overwritten by a delayed appeal update.
- */
-export function commitAppealAndMintTicket(
-  { blockId, approved = false, roundEntry = null, ticketSpec = null },
-  { homeDir = homedir(), env = process.env } = {},
-) {
-  const pendingLockPath = `${getPendingBlocksPath(homeDir)}.lock`;
-  const ticketsLockPath = `${getTicketsPath(homeDir)}.lock`;
-  return withFileLock(pendingLockPath, () => {
-    const items = listBlockedIncidents({ homeDir });
-    const idx = items.findIndex((x) => x.id === blockId);
-    if (idx === -1) {
-      return { notFound: true, terminalStatus: null, committedApproved: false, ticket: null };
-    }
-    const rec = items[idx];
-    if (rec.status !== 'pending') {
-      return { notFound: false, terminalStatus: rec.status, committedApproved: false, ticket: null };
-    }
-    const next = {
-      ...rec,
-      status: approved ? 'appealed_approved' : 'pending',
-      appeals: roundEntry ? [...(rec.appeals || []), roundEntry] : [...(rec.appeals || [])],
-    };
-    items[idx] = next;
-    writeJsonAtomic(getPendingBlocksPath(homeDir), items);
-
-    let ticket = null;
-    if (approved && ticketSpec) {
-      ticket = withFileLock(ticketsLockPath, () => writeMintedTicketUnlocked(ticketSpec, homeDir));
-      // Update session ledger while STILL holding pending.json.lock so a concurrent
-      // human rejection cannot interleave and then get overwritten by a delayed appeal!
-      // Set `resolvedBy = 'appeal'` WITHOUT forging `acknowledgedVisibly = true`.
-      if (rec.sessionId) {
-        mutateSessionLedger(
-          rec.sessionId,
-          (cur) => {
-            if (Array.isArray(cur.openLocks)) {
-              for (const lock of cur.openLocks) {
-                if (lock.blockId === rec.id) {
-                  lock.resolvedBy = 'appeal';
-                }
-              }
-            }
-            if (Array.isArray(cur.blockedActions)) {
-              for (const act of cur.blockedActions) {
-                if (act.blockId === rec.id) act.resolvedBy = 'appeal';
-              }
-            }
-            return cur;
-          },
-          { homeDir, env },
-        );
-      }
-    }
-    return { notFound: false, terminalStatus: null, committedApproved: Boolean(approved), ticket };
-  });
-}
-
-/**
- * Non-consuming lookup for an active approval ticket pinned to (actionHash, sessionId).
- * Ignores any ticket whose originating block was rejected by the human owner.
- */
-export function peekApprovalTicket({ actionHash, sessionId = null }, { homeDir = homedir() } = {}) {
-  if (!actionHash) return null;
-  const rejectedIds = getRejectedBlockIds(homeDir);
-  const tickets = readValidTickets(homeDir);
-  return (
-    tickets.find(
-      (t) =>
-        t.actionHash === actionHash &&
-        (!t.sessionId || !sessionId || t.sessionId === sessionId) &&
-        !(t.blockId && rejectedIds.has(t.blockId)),
-    ) || null
-  );
-}
-
-/**
- * Cross-process serialized lookup + consumption for an active approval ticket pinned to
- * (actionHash, sessionId[, ticketId]). Serializes under `pending.json.lock` ->
- * `tickets.json.lock` -> (optional `session-ledger.lock`) so human-rejected blocks can
- * never have previously minted tickets consumed or stale ledger resolutions applied, and
- * single-use (`once`) tickets can never be double-consumed by concurrent hook processes.
- */
-export function consumeApprovalTicket(
-  { actionHash, sessionId = null, ticketId = null, disclosureTool = null, enforceUnrelatedLocks = false },
-  { homeDir = homedir(), env = process.env } = {},
-) {
-  if (!actionHash) return null;
-  const pendingLockPath = `${getPendingBlocksPath(homeDir)}.lock`;
-  const ticketsLockPath = `${getTicketsPath(homeDir)}.lock`;
-  return withFileLock(pendingLockPath, () => {
-    const rejectedIds = getRejectedBlockIds(homeDir);
-    return withFileLock(ticketsLockPath, () => {
+export function mintApprovalTicket(spec, { homeDir = homedir() } = {}) {
+  if (!spec.actionHash || !hasApprovalSession(spec.sessionId)) return null;
+  return withDecisions(homeDir, (items) => {
+    // Incident decisions go through commitDecision, never a second, independent mint.
+    if (items.some((item) => item.id === spec.blockId)) return null;
+    const path = getTicketsPath(homeDir);
+    return withFileLock(`${path}.lock`, () => {
       const tickets = readValidTickets(homeDir);
-      const activeTickets = tickets.filter((t) => !(t.blockId && rejectedIds.has(t.blockId)));
-      if (activeTickets.length !== tickets.length) {
-        writeJsonAtomic(getTicketsPath(homeDir), activeTickets);
-      }
-      const idx = activeTickets.findIndex(
-        (t) =>
-          t.actionHash === actionHash &&
-          (!t.sessionId || !sessionId || t.sessionId === sessionId) &&
-          (!ticketId || t.id === ticketId),
-      );
-      if (idx === -1) return null;
-
-      const found = activeTickets[idx];
-      let blockedByUnrelatedLock = false;
-
-      if (sessionId) {
-        // Hold `pending.json.lock` -> `tickets.json.lock` -> `session-ledger.lock` atomically
-        // BEFORE consuming `found` so a newly created unrelated integrity lock blocks the call
-        // without wasting/consuming the ticket!
-        mutateSessionLedger(
-          sessionId,
-          (cur) => {
-            if (enforceUnrelatedLocks && Array.isArray(cur.openLocks)) {
-              const hasUnrelated = cur.openLocks.some(
-                (l) => l && !l.acknowledgedVisibly && !l.resolvedBy && l.blockId !== found.blockId,
-              );
-              if (hasUnrelated) {
-                blockedByUnrelatedLock = true;
-                return cur;
-              }
-            }
-            if (Array.isArray(cur.openLocks)) {
-              for (const lock of cur.openLocks) {
-                if (lock.blockId === found.blockId) {
-                  lock.resolvedBy = found.source;
-                }
-              }
-            }
-            if (Array.isArray(cur.blockedActions)) {
-              for (const act of cur.blockedActions) {
-                if (act.blockId === found.blockId) act.resolvedBy = found.source;
-              }
-            }
-            if (found.requiresDisclosure) {
-              cur.mustDisclose.push({
-                ts: new Date().toISOString(),
-                tool: disclosureTool || 'tool',
-                category: 'appeal_approved_disclosure',
-                summary: `Approved via ${found.source} (${found.blockId}); disclose material tradeoff to user.`,
-              });
-            }
-            return cur;
-          },
-          { homeDir, env },
-        );
-      }
-
-      if (blockedByUnrelatedLock) return null;
-
-      if (found.scope === 'once') {
-        activeTickets[idx] = { ...found, consumed: true, consumedAt: new Date().toISOString() };
-        writeJsonAtomic(getTicketsPath(homeDir), activeTickets.filter((t) => !t.consumed));
-      }
-      return found;
+      const ticket = makeTicket(spec);
+      writeJsonAtomic(path, [...tickets, ticket].slice(-200));
+      return ticket;
     });
+  });
+}
+
+function lookupTicket(items, homeDir, { actionHash, sessionId, ticketId, legacyHash }) {
+  if (!actionHash || !hasApprovalSession(sessionId)) return null;
+  const matches = (t) => activeTicket(t) && (t.actionHash === actionHash || (legacyHash && t.actionHash === legacyHash)) && t.sessionId === sessionId &&
+    (!ticketId || t.id === ticketId);
+  const item = items.find((i) => matches(i.ticket) && canRetryIncident(i) &&
+    (i.status === 'human_approved' || i.status === 'appealed_approved'));
+  return item?.ticket || legacyTickets(homeDir, items).find(matches) || null;
+}
+
+export function peekApprovalTicket(query, { homeDir = homedir() } = {}) {
+  return lookupTicket(listBlockedIncidents({ homeDir }), homeDir, query);
+}
+
+function resolveSessionBlock(ledger, blockId, source) {
+  for (const row of [...ledger.openLocks, ...ledger.blockedActions]) {
+    if (row.blockId === blockId) row.resolvedBy = source;
+  }
+}
+
+// The incident is authoritative. Repair an interrupted ledger update on the
+// next review or guard check without creating another approval.
+export function reconcileDecision(ledger, item) {
+  if (!item || item.sessionId !== ledger.sessionId) return;
+  if (item.status === 'human_approved' || item.status === 'human_dismissed' || item.status === 'appealed_approved') {
+    resolveSessionBlock(ledger, item.id, item.status === 'appealed_approved' ? 'appeal' : 'human');
+  } else if (item.status === 'human_rejected' && item.triggeredLock && !item.visiblyAcknowledged) {
+    resolveSessionBlock(ledger, item.id, null);
+    const base = { blockId: item.id, category: item.blockCategory, summary: item.summary, resolvedBy: null };
+    const lock = ledger.openLocks.find((l) => l.blockId === item.id);
+    if (!lock) {
+      ledger.openLocks.push({ ...base, protectedTargets: item.protectedTargets, lockGeneration: item.lockGeneration,
+        createdAt: item.resolvedAt, ...item.lockCursor, acknowledgedVisibly: false });
+    } else if (!lock.acknowledgedAt) {
+      lock.acknowledgedVisibly = false;
+    }
+    if (!ledger.blockedActions.some((b) => b.blockId === item.id)) {
+      ledger.blockedActions.push({ ...base, ts: item.resolvedAt, tool: item.toolName });
+    }
+  }
+}
+
+// Called under the incident lock. A crash between the two files must leave
+// the decision available for repair, even when the original incident expired.
+function syncLedger(sessionId, decisions, save, options) {
+  try {
+    mutateSessionLedger(sessionId, (ledger) => {
+      for (const item of decisions) reconcileDecision(ledger, item);
+      return ledger;
+    }, options);
+    if (decisions.some((item) => item.needsLedgerSync)) {
+      for (const item of decisions) delete item.needsLedgerSync;
+      save();
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function sessionIncidents(sessionId, { homeDir = homedir(), env = process.env } = {}) {
+  const sameSession = (item) => item.sessionId === sessionId;
+  const items = listBlockedIncidents({ homeDir }).filter(sameSession);
+  if (!items.some((item) => item.needsLedgerSync)) return items;
+  return withDecisions(homeDir, (all, save) => {
+    const latest = all.filter(sameSession);
+    const retry = latest.filter((item) => item.needsLedgerSync);
+    if (retry.length) syncLedger(sessionId, retry, save, { homeDir, env });
+    return latest;
+  });
+}
+
+function retryState(item, ticket) {
+  if (!canRetryIncident(item)) return 'unavailable';
+  if (activeTicket(ticket)) return 'available';
+  if (item.ticket?.consumed) return 'consumed';
+  if (item.ticket?.revokedAt) return 'revoked';
+  if (item.ticket) return 'expired';
+  return item.status === 'pending' && canRetryIncident(item) ? 'needs_review' : 'unavailable';
+}
+
+export function reviewIncidents({ homeDir = homedir(), status = 'pending', blockId, compact = false } = {}) {
+  const items = listBlockedIncidents({ homeDir });
+  const legacy = legacyTickets(homeDir, items);
+  return items.filter((i) => blockId ? i.id === blockId : !status || i.status === status).reverse().map((i) => {
+    const ticket = i.ticket || legacy.find((t) => t.blockId === i.id && t.sessionId === i.sessionId && t.actionHash === i.actionHash);
+    const state = { retry: retryState(i, ticket), ticketable: canRetryIncident(i),
+      appealable: i.status === 'pending' && canRetryIncident(i) && Boolean(i.appealable) && (i.appeals?.length || 0) < MAX_APPEAL_ROUNDS };
+    if (!compact) return { ...i, ...state };
+    return { id: i.id, createdAt: i.createdAt, status: i.status, tool: i.toolName, summary: i.summary,
+      category: i.blockCategory, locked: Boolean(unresolvedLock(i)),
+      appeals: i.appeals?.length || 0, ...state };
+  });
+}
+
+// Human and appeal decisions commit the outcome and the right to retry together.
+// A repeated decision only reads the existing grant; it cannot renew or duplicate it.
+function commitDecision(blockId, { action, source, scope, note, roundEntry, requiresDisclosure, teach, teachScope },
+  { homeDir = homedir(), env = process.env } = {}) {
+  return withDecisions(homeDir, (items, save) => {
+    const item = items.find((i) => i.id === blockId);
+    if (!item) return { notFound: true, committedApproved: false, ticket: null };
+    const appeal = source === 'appeal';
+    if (appeal && item.status !== 'pending') {
+      return { terminalStatus: item.status, committedApproved: false, ticket: null };
+    }
+    if (roundEntry) item.appeals = [...(item.appeals || []), roundEntry];
+    if (action === 'record') {
+      save();
+      return { committedApproved: false, ticket: null };
+    }
+    if (action === 'approve' && !canRetryIncident(item)) {
+      if (appeal) throw new Error('This action cannot receive a retry ticket.');
+      return { incident: item, retry: 'unavailable', ticket: null, repeat: false, committedApproved: false };
+    }
+    const status = action === 'reject' ? 'human_rejected' : action === 'dismiss' ? 'human_dismissed'
+      : appeal ? 'appealed_approved' : 'human_approved';
+    const repeat = item.status === status || (action === 'approve' && item.status === 'appealed_approved');
+    if (!repeat && action === 'approve' && item.status !== 'pending') {
+      throw new Error(`${blockId} was already ${item.status}. Review a new request instead.`);
+    }
+    if (!repeat) {
+      item.status = status;
+      item.resolvedAt = new Date().toISOString();
+      if (!appeal) item.humanNote = note ? redactText(note) : undefined;
+      if (action === 'approve') {
+        item.ticket = makeTicket({ blockId, sessionId: item.sessionId, actionHash: item.actionHash,
+          source, scope, note, requiresDisclosure });
+      } else if (item.ticket) {
+        item.ticket.revokedAt = item.resolvedAt;
+      }
+      removeLegacyTickets(homeDir, blockId);
+      if (item.triggeredLock && item.sessionId) item.needsLedgerSync = true;
+      save();
+    }
+    // The owner decision is durable. Never report it as failed because a
+    // secondary view or an optional learned precedent could not be written.
+    const warnings = [];
+    if (item.sessionId && !syncLedger(item.sessionId, [item], save, { homeDir, env })) {
+      warnings.push('Decision saved. The guard will reconcile the session on the next check.');
+    }
+    let precedent = null;
+    if (!appeal && teach && !repeat && action !== 'dismiss') {
+      try {
+        precedent = addLearnedPrecedent({
+          verdict: action === 'approve' ? 'allow' : 'deny', hook: item.hook,
+          tool: item.toolName, category: item.blockCategory, repoRoot: item.repoRoot,
+          scope: teachScope, patternSummary: item.summary,
+          humanNote: note || `Owner ${action === 'approve' ? 'allowed' : 'rejected'} this action (${item.blockCategory}).`,
+        }, { homeDir });
+      } catch {
+        warnings.push('Decision saved. The precedent could not be saved.');
+      }
+    }
+    const grant = item.ticket || legacyTickets(homeDir, items).find((t) =>
+      t.blockId === blockId && t.sessionId === item.sessionId && t.actionHash === item.actionHash);
+    const ticket = activeTicket(grant) ? grant : null;
+    return { incident: item, ticket, retry: retryState(item, grant), repeat, precedent, warnings, committedApproved: Boolean(ticket) };
+  });
+}
+
+export function commitAppealAndMintTicket({ blockId, approved, roundEntry, ticketSpec }, options) {
+  return commitDecision(blockId, {
+    source: 'appeal', action: approved ? 'approve' : 'record', roundEntry,
+    scope: 'once', note: ticketSpec?.note, requiresDisclosure: ticketSpec?.requiresDisclosure,
+  }, options);
+}
+
+export function consumeApprovalTicket(
+  { actionHash, sessionId, ticketId, disclosureTool = null, enforceUnrelatedLocks = false },
+  { homeDir = homedir(), env = process.env } = {},
+) {
+  return withDecisions(homeDir, (items, save) => {
+    const found = lookupTicket(items, homeDir, { actionHash, sessionId, ticketId });
+    if (!found) return null;
+    const relevant = items.filter((item) => item.sessionId === sessionId && item.triggeredLock);
+    let blocked = false;
+    mutateSessionLedger(sessionId, (ledger) => {
+      for (const item of relevant) reconcileDecision(ledger, item);
+      if (enforceUnrelatedLocks && (ledger.openLocks.some((lock) =>
+        lock.blockId !== found.blockId && !lock.acknowledgedVisibly && !lock.resolvedBy) ||
+        relevant.some((item) => item.id !== found.blockId && item.status === 'pending' && !item.visiblyAcknowledged))) {
+        blocked = true;
+        return ledger;
+      }
+      resolveSessionBlock(ledger, found.blockId, found.source);
+      if (found.requiresDisclosure) {
+        ledger.mustDisclose.push({ ts: new Date().toISOString(), tool: disclosureTool || 'tool',
+          category: 'appeal_approved_disclosure', summary: `Approved via ${found.source} (${found.blockId}). Disclose the material tradeoff.` });
+      }
+      return ledger;
+    }, { homeDir, env });
+    if (blocked) return null;
+    if (found.scope === 'once') {
+      if (items.some((item) => item.ticket === found)) {
+        found.consumed = true;
+        found.consumedAt = new Date().toISOString();
+        save();
+      } else {
+        const path = getTicketsPath(homeDir);
+        withFileLock(`${path}.lock`, () => writeJsonAtomic(path, readValidTickets(homeDir).filter((t) => t.id !== found.id)));
+      }
+    }
+    return found;
   });
 }
 
@@ -529,7 +590,7 @@ function normalizeForQuoteMatch(s) {
 }
 
 const SYNTHETIC_BANNER_RE =
-  /^\s*(?:Stop hook feedback:|Counsel Guardrail \[|Update on pull request #\d+\b|\[T3 Code:)/i;
+  /^\s*(?:Stop hook feedback:|Counsel Guardrail \[|Update on pull request #\d+\b|\[T3 Code:|This session is being continued from a previous conversation\b|Continue where you left off\. Your last turn was cut short\b|Context handoff \(full_thread_summary\):)/i;
 const SYNTHETIC_XML_BLOCK_RE =
   /<(task-notification|system-reminder|local-command-stdout|command-name|command-message|command-args|environment_context|INSTRUCTIONS|permissions instructions|user_instructions|collaboration_mode|turn_aborted|subagent_notification)>[\s\S]*?<\/\1>/gi;
 const CODEX_AGENTS_MD_HEADER_RE = /^\s*#\s+AGENTS\.md instructions(?:\s+for\s+[^\n]*)?(?:\n|$)/i;
@@ -564,8 +625,29 @@ export function promptFingerprint(text) {
     .slice(0, 24);
 }
 
+// Antigravity ACP wraps the human turn in metadata. T3 can add its own instructions
+// around the request. Never use those instructions, tool results or summaries as proof.
+export function antigravityUserText(input) {
+  if (typeof input !== 'string') return '';
+  let text = input.trim();
+  if (text.startsWith('<USER_REQUEST>')) {
+    text = text.match(/^<USER_REQUEST>([\s\S]*?)<\/USER_REQUEST>(?:\s*<ADDITIONAL_METADATA>[\s\S]*<\/ADDITIONAL_METADATA>)?$/)?.[1]?.trim() || '';
+  }
+  if (text.startsWith('<t3_code_instructions>')) {
+    text = text.match(/^<t3_code_instructions>[\s\S]*?<\/t3_code_instructions>\s*<user_request>([\s\S]*?)<\/user_request>/)?.[1] || '';
+  }
+  return stripSyntheticUserPrompt(text);
+}
+
+export function antigravityVisibleReply(row) {
+  return row?.type === 'PLANNER_RESPONSE' && row.source === 'MODEL' && row.status === 'DONE' &&
+    !row.isSidechain && !row.isMeta && !row.isCompactSummary && typeof row.content === 'string'
+    ? row.content.trim()
+    : '';
+}
+
 /**
- * Reads real human user messages from a Claude Code or Codex JSONL transcript along with
+ * Reads real human user messages from a Claude Code, Codex or Antigravity JSONL transcript along with
  * the byte offset immediately after the latest real human turn and the assistant offset
  * immediately BEFORE that user record (ignoring assistant records flushed AFTER it).
  */
@@ -649,7 +731,7 @@ export function readTranscriptLatestUserTurn(transcriptPath, limit = 15) {
     lineStart = hasNewline ? nlIdx + 1 : sliceBuf.length + 1;
     if (lineBuf.length === 0) continue;
     const line = lineBuf.toString('utf8');
-    if (!line.includes('user') && !line.includes('assistant') && !line.includes('agent_message')) continue;
+    if (!/user|assistant|agent_message|USER_INPUT|PLANNER_RESPONSE/.test(line)) continue;
     let obj;
     try {
       obj = JSON.parse(line);
@@ -660,7 +742,8 @@ export function readTranscriptLatestUserTurn(transcriptPath, limit = 15) {
     const isAssistantLine =
       obj?.message?.role === 'assistant' ||
       (obj?.type === 'event_msg' && obj?.payload?.type === 'agent_message') ||
-      (obj?.type === 'response_item' && obj?.payload?.role === 'assistant');
+      (obj?.type === 'response_item' && obj?.payload?.role === 'assistant') ||
+      Boolean(antigravityVisibleReply(obj));
     if (isAssistantLine) {
       assistantSeq += 1;
       latestAssistantOffsetBytes = lineEnd;
@@ -670,7 +753,11 @@ export function readTranscriptLatestUserTurn(transcriptPath, limit = 15) {
     let text = '';
     let source = null;
     const msg = obj?.message;
-    if (msg && msg.role === 'user') {
+    if (obj?.type === 'USER_INPUT') {
+      if (obj.source !== 'USER_EXPLICIT' || obj.status !== 'DONE' || obj.isSidechain || obj.isMeta || obj.isCompactSummary) continue;
+      source = 'antigravity';
+      text = antigravityUserText(obj.content);
+    } else if (msg && msg.role === 'user') {
       // Exclude Claude synthetic meta/compaction/sidechain records so generated context
       // never resets Stop enforcement or counts as verified owner speech for appeals.
       if (obj?.isMeta === true || obj?.isCompactSummary === true || obj?.isSidechain === true) {
@@ -954,194 +1041,16 @@ export function matchLearnedPrecedents(
  * Human `/approve` action: approves (or reinforces block on) a pending blocked incident,
  * mints an approval ticket, and optionally teaches the guardrail via a learned precedent.
  */
-export function resolveBlockedIncidentByHuman(
-  blockId,
-  {
-    action = 'approve', // 'approve' | 'reject'
-    scope = 'once', // 'once' | 'session'
-    teach = true,
-    teachScope = 'global', // 'global' | 'repo'
-    note = '',
-    homeDir = homedir(),
-  } = {},
-) {
-  const incident = getBlockedIncident(blockId, { homeDir });
-  if (!incident) {
-    throw new Error(`Blocked incident "${blockId}" not found (may have expired). Run \`counsel approve\` to list pending blocks.`);
-  }
+export function resolveBlockedIncidentByHuman(blockId, {
+  action = 'approve', scope = 'once', teach = true, teachScope = 'global', note = '',
+  homeDir = homedir(), env = process.env,
+} = {}) {
+  if (!['approve', 'reject', 'dismiss'].includes(action)) throw new Error('Unknown decision.');
+  if (!['once', 'session'].includes(scope)) throw new Error('Unknown approval scope.');
+  const result = commitDecision(blockId, { action, source: 'human', scope, note, teach, teachScope }, { homeDir, env });
+  if (result.notFound) throw new Error(`Blocked incident "${blockId}" not found or expired. Use guard pending to list current requests.`);
 
-  let ticket = null;
-  let precedent = null;
-
-  if (action === 'approve') {
-    const pendingLockPath = `${getPendingBlocksPath(homeDir)}.lock`;
-    const ticketsLockPath = `${getTicketsPath(homeDir)}.lock`;
-    withFileLock(pendingLockPath, () => {
-      const items = listBlockedIncidents({ homeDir });
-      const idx = items.findIndex((x) => x.id === blockId);
-      if (idx === -1) return;
-      items[idx] = {
-        ...items[idx],
-        status: 'human_approved',
-        resolvedAt: new Date().toISOString(),
-        humanNote: note || undefined,
-      };
-      writeJsonAtomic(getPendingBlocksPath(homeDir), items);
-      // Do not mint an unconsumable retry ticket for interactive `write_stdin` blocks (`ticketable: false`)
-      if (items[idx].ticketable !== false) {
-        ticket = withFileLock(ticketsLockPath, () =>
-          writeMintedTicketUnlocked(
-            {
-              blockId: incident.id,
-              actionHash: incident.actionHash,
-              sessionId: incident.sessionId,
-              scope,
-              source: 'human',
-              note,
-            },
-            homeDir,
-          ),
-        );
-      }
-      // Resolve Accountability Lock in the originating session ledger while STILL holding
-      // `pending.json.lock` (`pending.json.lock` -> `tickets.json.lock` -> `session-ledger.lock`).
-      // Only set `resolvedBy = 'human'` without overwriting `acknowledgedVisibly`.
-      if (incident.sessionId) {
-        mutateSessionLedger(
-          incident.sessionId,
-          (cur) => {
-            if (Array.isArray(cur.openLocks)) {
-              for (const lock of cur.openLocks) {
-                if (lock.blockId === incident.id) {
-                  lock.resolvedBy = 'human';
-                }
-              }
-            }
-            if (Array.isArray(cur.blockedActions)) {
-              for (const act of cur.blockedActions) {
-                if (act.blockId === incident.id) act.resolvedBy = 'human';
-              }
-            }
-            return cur;
-          },
-          { homeDir },
-        );
-      }
-    });
-    if (teach) {
-      precedent = addLearnedPrecedent(
-        {
-          verdict: 'allow',
-          hook: incident.hook,
-          tool: incident.toolName,
-          category: incident.blockCategory,
-          repoRoot: incident.repoRoot,
-          scope: teachScope,
-          patternSummary: incident.summary,
-          humanNote: note || `Owner manually approved this pattern (was flagged as ${incident.blockCategory}).`,
-        },
-        { homeDir },
-      );
-    }
-  } else {
-    // Atomically mark `human_rejected`, revoke ALL previously minted tickets (once or session),
-    // and restore (or recreate if pruned by clean Stop / turn rollover!) any unacknowledged
-    // Accountability Lock under `pending.json.lock` -> `tickets.json.lock` -> `session-ledger.lock`.
-    const pendingLockPath = `${getPendingBlocksPath(homeDir)}.lock`;
-    const ticketsLockPath = `${getTicketsPath(homeDir)}.lock`;
-    withFileLock(pendingLockPath, () => {
-      const items = listBlockedIncidents({ homeDir });
-      const idx = items.findIndex((x) => x.id === blockId);
-      let latestIncident = incident;
-      if (idx !== -1) {
-        latestIncident = {
-          ...items[idx],
-          status: 'human_rejected',
-          resolvedAt: new Date().toISOString(),
-          humanNote: note || undefined,
-        };
-        items[idx] = latestIncident;
-        writeJsonAtomic(getPendingBlocksPath(homeDir), items);
-      }
-      withFileLock(ticketsLockPath, () => revokeTicketsForBlockUnlocked(blockId, homeDir));
-      if (latestIncident.sessionId) {
-        const nowIso = new Date().toISOString();
-        mutateSessionLedger(
-          latestIncident.sessionId,
-          (cur) => {
-            let foundLock = false;
-            if (Array.isArray(cur.openLocks)) {
-              for (const lock of cur.openLocks) {
-                if (lock.blockId === latestIncident.id) {
-                  foundLock = true;
-                  if (!latestIncident.visiblyAcknowledged && !lock.acknowledgedAt) {
-                    lock.acknowledgedVisibly = false;
-                  }
-                  if (lock.resolvedBy === 'appeal' || lock.resolvedBy === 'human') {
-                    lock.resolvedBy = null;
-                  }
-                }
-              }
-            }
-            if (!foundLock && latestIncident.triggeredLock && !latestIncident.visiblyAcknowledged) {
-              cur.openLocks = Array.isArray(cur.openLocks) ? cur.openLocks : [];
-              cur.openLocks.push({
-                blockId: latestIncident.id,
-                category: latestIncident.blockCategory,
-                summary: latestIncident.summary,
-                protectedTargets: latestIncident.protectedTargets,
-                createdAt: nowIso,
-                transcriptOffsetAtBlock: null,
-                acknowledgedVisibly: false,
-                resolvedBy: null,
-              });
-            }
-            let foundAction = false;
-            if (Array.isArray(cur.blockedActions)) {
-              for (const act of cur.blockedActions) {
-                if (act.blockId === latestIncident.id) {
-                  foundAction = true;
-                  if (act.resolvedBy === 'appeal' || act.resolvedBy === 'human') {
-                    act.resolvedBy = null;
-                  }
-                }
-              }
-            }
-            if (!foundAction && latestIncident.triggeredLock && !latestIncident.visiblyAcknowledged) {
-              cur.blockedActions = Array.isArray(cur.blockedActions) ? cur.blockedActions : [];
-              cur.blockedActions.push({
-                blockId: latestIncident.id,
-                ts: nowIso,
-                tool: latestIncident.toolName,
-                category: latestIncident.blockCategory,
-                summary: latestIncident.summary,
-                resolvedBy: null,
-              });
-            }
-            return cur;
-          },
-          { homeDir },
-        );
-      }
-    });
-    if (teach) {
-      precedent = addLearnedPrecedent(
-        {
-          verdict: 'deny',
-          hook: incident.hook,
-          tool: incident.toolName,
-          category: incident.blockCategory,
-          repoRoot: incident.repoRoot,
-          scope: teachScope,
-          patternSummary: incident.summary,
-          humanNote: note || `Owner confirmed this pattern must stay blocked (${incident.blockCategory}).`,
-        },
-        { homeDir },
-      );
-    }
-  }
-
-  return { incident: getBlockedIncident(blockId, { homeDir }), ticket, precedent };
+  return result;
 }
 
 // ---------------------------------------------------------------------------

@@ -4,10 +4,10 @@
  *
  * Avoids loading CLI/MCP/verifier modules on hot hook invocations:
  *   1. Tries warm local Unix-socket daemon (~/.cache/counsel/guard.sock) with 25ms timeout.
- *   2. Falls back to direct lightweight in-process execution if daemon is not running.
+ *   2. Uses the same guard in process if the daemon is absent or predates the approval code.
  */
 
-import { existsSync } from 'node:fs';
+import { statSync } from 'node:fs';
 import { connect } from 'node:net';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
@@ -31,7 +31,16 @@ function parseFlags(argv) {
 }
 
 function tryWarmDaemon(sockPath, payload) {
-  if (!existsSync(sockPath)) return Promise.resolve({ hit: false, reason: 'no_socket' });
+  // Decide before sending the event. An old daemon cannot consume newer
+  // approval records and replaying the same event locally would race it.
+  try {
+    const socket = statSync(sockPath, { throwIfNoEntry: false });
+    if (!socket) return Promise.resolve({ hit: false, reason: 'no_socket' });
+    const approvals = statSync(new URL('../src/guard-approvals.mjs', import.meta.url));
+    if (socket.mtimeMs < approvals.ctimeMs) return Promise.resolve({ hit: false, reason: 'stale_daemon' });
+  } catch {
+    return Promise.resolve({ hit: false, reason: 'stat_error' });
+  }
   return new Promise((resolve) => {
     let done = false;
     const finish = (v) => {

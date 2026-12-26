@@ -15,6 +15,7 @@
 
 import { readFileSync } from 'node:fs';
 import { createInterface } from 'node:readline';
+import { createInterface as createPrompt } from 'node:readline/promises';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
@@ -25,6 +26,7 @@ import {
   listBlockedIncidents,
   listLearnedPrecedents,
   removeLearnedPrecedent,
+  reviewIncidents,
   resolveBlockedIncidentByHuman,
 } from '../src/guard-approvals.mjs';
 import { getDaemonStatus, serveDaemon, startDaemonDetached, stopDaemon } from '../src/guard-daemon.mjs';
@@ -43,17 +45,17 @@ const PKG_ROOT = resolve(__dirname, '..');
 
 function usage() {
   const scopes = [...VALID_SCOPES].join('|');
-  console.log(`counsel v2.2.0 — Owner-Controlled Jev AI Guardrail, Accountability Lock, Appeals, /approve Precedents & Pre-PR Counsel
+  console.log(`counsel v2.2.1 — Owner-Controlled Jev AI Guardrail, Accountability Lock, Appeals, /approve Precedents & Pre-PR Counsel
 
 Usage:
   counsel init
   counsel install-hooks [--guard-mode shadow|advise|enforce|off] [--scope ${scopes}] [--push-gate-only]
   counsel hook [--event PreToolUse|PostToolUse|Stop|UserPromptSubmit] [--client codex|claude|antigravity]
-  counsel approve [blockId] [--once|--session] [--teach|--no-teach] [--repo-scope] [--reject] [--note "..."]
+  counsel approve [blockId] [--once|--session|--reject|--dismiss] [--teach|--no-teach] [--repo-scope] [--note "..."] [--json]
   counsel guard status [--repo .]
   counsel guard mode <shadow|advise|enforce|off>
   counsel guard scope <${scopes}>
-  counsel guard pending
+  counsel guard pending [blockId] [--compact]
   counsel guard appeal <blockId> --reason "..." [--proof "..."] [--user-quote "..."] [--file a,b]
   counsel guard learned [list|remove <id>|clear]
   counsel guard daemon <start|stop|status>
@@ -239,7 +241,9 @@ const MCP_TOOLS = [
       type: 'object',
       additionalProperties: false,
       properties: {
-        status: { type: 'string', enum: ['pending', 'appealed_approved', 'human_approved', 'human_rejected'] },
+        status: { type: 'string', enum: ['pending', 'appealed_approved', 'human_approved', 'human_rejected', 'human_dismissed'] },
+        blockId: { type: 'string', description: 'Look up one incident, including a resolved decision.' },
+        compact: { type: 'boolean', description: 'Only return a short summary and retry status.' },
       },
     },
   },
@@ -270,7 +274,7 @@ async function runMcpServer({ defaultRepo, defaultVerifier }) {
         reply.result = {
           protocolVersion: msg.params?.protocolVersion || '2025-03-26',
           capabilities: { tools: {} },
-          serverInfo: { name: 'counsel', version: '2.2.0' },
+          serverInfo: { name: 'counsel', version: '2.2.1' },
         };
       } else if (msg.method === 'ping') {
         reply.result = {};
@@ -343,7 +347,7 @@ async function runMcpServer({ defaultRepo, defaultVerifier }) {
             proofFiles: a.proofFiles || [],
           });
         } else if (name === 'counsel_guard_pending') {
-          out = { incidents: listBlockedIncidents({ status: a.status || 'pending' }) };
+          out = { incidents: reviewIncidents({ status: a.status || 'pending', blockId: a.blockId, compact: a.compact }) };
         } else {
           throw new Error(`Unknown tool: ${name}`);
         }
@@ -356,6 +360,81 @@ async function runMcpServer({ defaultRepo, defaultVerifier }) {
     }
     send(reply);
   }
+}
+
+// Render tool-supplied text as data. Do not let escape sequences change the prompt.
+function display(value) {
+  return JSON.stringify(value, null, 2).replace(/[\u007f-\u009f\u202a-\u202e\u2066-\u2069]/g, (c) =>
+    '\\u' + c.charCodeAt(0).toString(16).padStart(4, '0'));
+}
+
+async function chooseDecision(teach) {
+  const queue = reviewIncidents({ compact: true });
+  if (!queue.length) return console.log('No pending blocks.');
+  queue.forEach((row, i) => console.log(`${i + 1}. ${row.id}  ${display(row.summary)}${row.ticketable ? '' : '  (no retry)'}`));
+  const prompt = createPrompt({ input: process.stdin, output: process.stdout });
+  try {
+    const choice = (await prompt.question('Review a number or block ID, or press Enter to cancel > ')).trim();
+    if (!choice) return;
+    const row = queue.find((item, i) => item.id === choice || String(i + 1) === choice);
+    if (!row) throw new Error('No matching block. No decision made.');
+    const [item] = reviewIncidents({ blockId: row.id });
+    if (item?.status !== 'pending') throw new Error('This request is no longer pending.');
+    console.log(display(item));
+    const choices = item.ticketable ? ['once', 'session', 'dismiss', 'reject'] : ['dismiss', 'reject'];
+    if (item.ticketable) console.log('Allow this exact action once or for one hour in this session.');
+    console.log('Dismiss closes the block without a retry. Reject keeps it denied.');
+    if (teach) console.log('Allow and reject also save a precedent. Use --no-teach to skip learning.');
+    const decision = (await prompt.question(`${choices.join(' / ')} or Enter to cancel > `)).trim();
+    if (!decision) return;
+    if (!choices.includes(decision)) throw new Error('Unknown decision. No changes made.');
+    return { blockId: row.id, decision };
+  } finally {
+    prompt.close();
+  }
+}
+
+async function approve(args) {
+  const { values, positionals } = parseArgs({
+    args, allowPositionals: true,
+    options: {
+      once: { type: 'boolean' }, session: { type: 'boolean' }, reject: { type: 'boolean' }, dismiss: { type: 'boolean' },
+      teach: { type: 'boolean' }, 'no-teach': { type: 'boolean' }, 'repo-scope': { type: 'boolean' },
+      note: { type: 'string' }, all: { type: 'boolean' }, json: { type: 'boolean' },
+    },
+  });
+  const decisions = ['once', 'session', 'reject', 'dismiss'].filter((key) => values[key]);
+  if (decisions.length > 1 || (values.teach && values['no-teach'])) throw new Error('Choose a single decision and teaching option.');
+  const interactive = process.stdin.isTTY && process.stdout.isTTY && !values.json;
+  let [blockId] = positionals;
+  let [decision = 'once'] = decisions;
+  const teach = !values['no-teach'];
+  if (!blockId) {
+    if (decisions.length) throw new Error('Supply a block ID for this decision.');
+    if (!interactive || values.all) {
+      const incidents = reviewIncidents({ status: values.all ? null : 'pending' });
+      return console.log(display({ pendingCount: incidents.filter((i) => i.status === 'pending').length, incidents }));
+    }
+    const selection = await chooseDecision(teach);
+    if (!selection) return;
+    ({ blockId, decision } = selection);
+  }
+  if (values.all) throw new Error('--all only lists history. Omit the block ID.');
+  const result = resolveBlockedIncidentByHuman(blockId, {
+    action: ['once', 'session'].includes(decision) ? 'approve' : decision,
+    scope: decision === 'session' ? 'session' : 'once', teach, teachScope: values['repo-scope'] ? 'repo' : 'global',
+    note: values.note || positionals.slice(1).join(' ').trim(),
+  });
+  if (['once', 'session'].includes(decision) && !result.ticket && !result.repeat) {
+    throw new Error(`${blockId} cannot be retried safely. Use --dismiss to close it without a retry or --reject to keep it denied.`);
+  }
+  if (!interactive) return console.log(display(result));
+  const { incident, ticket, retry } = result;
+  const guidance = ticket
+    ? `Retry this exact action ${ticket.scope === 'once' ? 'once ' : ''}in the original session before ${ticket.expiresAt}.`
+    : `No retry granted (${retry}).`;
+  console.log(`${incident.id} · ${incident.status}. ${guidance}`);
+  for (const warning of result.warnings || []) console.warn(warning);
 }
 
 async function main() {
@@ -446,37 +525,8 @@ counsel install-hooks
     return;
   }
 
-  if (cmd === 'approve') {
-    const { values, positionals } = parseArgs({
-      args: rest,
-      allowPositionals: true,
-      options: {
-        once: { type: 'boolean' },
-        session: { type: 'boolean' },
-        teach: { type: 'boolean' },
-        'no-teach': { type: 'boolean' },
-        'repo-scope': { type: 'boolean' },
-        reject: { type: 'boolean' },
-        note: { type: 'string' },
-        all: { type: 'boolean' },
-      },
-    });
-    const blockId = positionals[0];
-    if (!blockId) {
-      const incidents = listBlockedIncidents({ status: values.all ? null : 'pending' });
-      console.log(JSON.stringify({ pendingCount: incidents.length, incidents }, null, 2));
-      return;
-    }
-    const noteText = values.note || positionals.slice(1).join(' ').trim();
-    const res = resolveBlockedIncidentByHuman(blockId, {
-      action: values.reject ? 'reject' : 'approve',
-      scope: values.session ? 'session' : 'once',
-      teach: values['no-teach'] ? false : true,
-      teachScope: values['repo-scope'] ? 'repo' : 'global',
-      note: noteText,
-    });
-    console.log(JSON.stringify(res, null, 2));
-    return;
+  if (cmd === 'approve' || (cmd === 'guard' && rest[0] === 'approve')) {
+    return approve(cmd === 'guard' ? rest.slice(1) : rest);
   }
 
   if (cmd === 'guard') {
@@ -510,37 +560,12 @@ counsel install-hooks
     }
 
     if (sub === 'pending') {
-      console.log(JSON.stringify({ incidents: listBlockedIncidents({ status: 'pending' }) }, null, 2));
-      return;
-    }
-
-    if (sub === 'approve') {
       const { values, positionals } = parseArgs({
-        args: subRest,
-        allowPositionals: true,
-        options: {
-          once: { type: 'boolean' },
-          session: { type: 'boolean' },
-          teach: { type: 'boolean' },
-          'no-teach': { type: 'boolean' },
-          'repo-scope': { type: 'boolean' },
-          reject: { type: 'boolean' },
-          note: { type: 'string' },
-        },
+        args: subRest, allowPositionals: true, options: { compact: { type: 'boolean' } },
       });
-      const blockId = positionals[0];
-      if (!blockId) {
-        console.log(JSON.stringify({ incidents: listBlockedIncidents({ status: 'pending' }) }, null, 2));
-        return;
-      }
-      const res = resolveBlockedIncidentByHuman(blockId, {
-        action: values.reject ? 'reject' : 'approve',
-        scope: values.session ? 'session' : 'once',
-        teach: values['no-teach'] ? false : true,
-        teachScope: values['repo-scope'] ? 'repo' : 'global',
-        note: values.note || positionals.slice(1).join(' ').trim(),
-      });
-      console.log(JSON.stringify(res, null, 2));
+      if (positionals.length > 1) throw new Error('Expected at most one block ID.');
+      const incidents = reviewIncidents({ blockId: positionals[0], compact: values.compact });
+      console.log(JSON.stringify({ incidents }, null, 2));
       return;
     }
 
