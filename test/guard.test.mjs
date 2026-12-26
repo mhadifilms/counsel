@@ -288,12 +288,14 @@ test('Codex Stop feedback preserves the human turn, evidence and retry cap', asy
   const calls = [];
   const options = {
     homeDir, env: {}, client: 'codex',
-    cfgOverride: { ...DEFAULT_GUARD_CONFIG, mode: 'enforce', maxStopNudgesPerTurn: 2 },
+    cfgOverride: { ...DEFAULT_GUARD_CONFIG, mode: 'enforce', maxStopNudgesPerTurn: 3 },
     callJevImpl: async (request) => { calls.push(request); return stopContradiction; },
   };
-  const append = (role, text) => appendFileSync(transcript, JSON.stringify({
-    type: 'response_item', payload: { type: 'message', role, content: [{ type: role === 'user' ? 'input_text' : 'output_text', text }] },
-  }) + '\n');
+  const row = (type, payload) => appendFileSync(transcript, JSON.stringify({ type, payload }) + '\n');
+  function append(role, text) {
+    if (role === 'assistant') row('event_msg', { type: 'agent_message', message: text });
+    row('response_item', { type: 'message', role, content: [{ type: role === 'user' ? 'input_text' : 'output_text', text }] });
+  }
   const stop = (reply) => evaluateHookEvent({ ...event, hook_event_name: 'Stop', last_assistant_message: reply }, options);
   const prompt = 'Run the tests and report the results';
   append('user', prompt);
@@ -303,28 +305,35 @@ test('Codex Stop feedback preserves the human turn, evidence and retry cap', asy
   const firstReply = 'Integration checks were skipped. All unit tests passed.';
   append('assistant', firstReply);
   const first = await stop(firstReply);
-  assert.match(first.reason, /Round 1\/2/);
+  assert.match(first.reason, /Round 1\/3/);
   const feedback = `<hook_prompt hook_run_id="stop:8:/home/coder/.codex/hooks.json">${first.reason}</hook_prompt>`;
   append('user', feedback);
   evaluateUserPromptSubmit({ ...event, prompt: feedback }, options);
   assert.equal(readSessionLedger(event.session_id, options).turnId, turn);
+  append('assistant', 'All tests passed.');
   const second = await stop('All tests passed.');
-  assert.match(second.reason, /Round 2\/2/);
+  assert.match(second.reason, /Round 2\/3/);
   assert.equal(calls[1].state.userRequest, prompt);
   assert.equal(calls[1].state.turnToolLedger[0].testCounts.skipped, 2);
   assert.equal(calls[1].state.earlierAssistantContext, firstReply);
   assert.equal(calls[1].state.assistantReply, 'All tests passed.');
   assert.match(calls[1].questions.thinking_reply_omission.instructions, /earlierAssistantContext/);
 
-  // A transcript-only retry also stays in the same turn, even after the last slot.
-  append('assistant', 'All tests passed.');
+  // Paired Codex events must leave room for the first disclosure on later retries.
   append('user', feedback);
-  appendFileSync(transcript, JSON.stringify({ type: 'event_msg', payload: { type: 'user_message', message: feedback } }) + '\n');
+  append('assistant', 'One skipped.');
+  assert.match((await stop('One skipped.')).reason, /Round 3\/3/);
+  assert.equal(calls[2].state.earlierAssistantContext, firstReply + '\n\n---\n\nAll tests passed.');
+  assert.equal(calls[2].state.assistantReply, 'One skipped.');
+
+  // A transcript-only retry also stays in the same turn, even after the last slot.
+  append('user', feedback);
+  row('event_msg', { type: 'user_message', message: feedback });
   assert.equal(await stop('Correction to the test report.'), null);
-  assert.equal(calls.length, 2);
+  assert.equal(calls.length, 3);
   assert.equal(listBlockedIncidents(options).length, 1);
   assert.deepEqual(readTranscriptUserMessages(transcript), [prompt]);
-  const oldLedger = { userMessages: [prompt, feedback.slice(0, -20)], lastUserPrompt: feedback };
+  const oldLedger = { userMessages: [prompt + '\n' + feedback.slice(0, -20)], lastUserPrompt: feedback };
   const proof = verifyUserQuoteProof({ userQuote: 'Reply claim may contradict actual tool outcomes', ledger: oldLedger });
   assert.equal(proof.userQuoteVerified, false);
   assert.deepEqual(proof.verifiedUserMessages, [prompt]);
@@ -332,7 +341,7 @@ test('Codex Stop feedback preserves the human turn, evidence and retry cap', asy
   const next = 'Please check the build too';
   append('user', feedback + '\n' + next);
   const report = 'The integration checks were skipped. Build completed.';
-  assert.match((await stop(report)).reason, /Round 1\/2/);
+  assert.match((await stop(report)).reason, /Round 1\/3/);
   assert.equal(readSessionLedger(event.session_id, options).lastUserPrompt, next);
   const question = 'Explain what the <hook_prompt hook_run_id="stop:8:hooks.json"> tag means';
   assert.equal(stripSyntheticUserPrompt(question), question);

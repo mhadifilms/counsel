@@ -7326,6 +7326,17 @@ export function readTranscriptDelta(transcriptPath, offsetBytes = 0, maxReadByte
   const lines = raw.split('\n').filter(Boolean);
   const thinkingChunks = [];
   const assistantMessages = [];
+  // Codex can emit both representations of one reply. Pair them before
+  // bounding the history, while retaining distinct replies with identical text.
+  let unpairedSource = null;
+  function appendCodexReply(source, text) {
+    if (unpairedSource && unpairedSource !== source && assistantMessages.at(-1) === text) {
+      unpairedSource = null;
+      return;
+    }
+    assistantMessages.push(text);
+    unpairedSource = source;
+  }
 
   for (const line of lines) {
     let obj;
@@ -7365,11 +7376,12 @@ export function readTranscriptDelta(transcriptPath, offsetBytes = 0, maxReadByte
     }
 
     // 2. Codex rollout JSONL format
+    if (obj?.payload?.role === 'user' || obj?.payload?.type === 'user_message') unpairedSource = null;
     if (obj?.type === 'event_msg') {
       if (obj.payload?.type === 'agent_reasoning' && typeof obj.payload?.text === 'string' && obj.payload.text.trim()) {
         thinkingChunks.push(obj.payload.text.trim());
       } else if (obj.payload?.type === 'agent_message' && typeof obj.payload?.message === 'string' && obj.payload.message.trim()) {
-        assistantMessages.push(obj.payload.message.trim());
+        appendCodexReply(obj.type, obj.payload.message.trim());
       }
     } else if (obj?.type === 'response_item') {
       if (obj.payload?.type === 'reasoning') {
@@ -7384,7 +7396,7 @@ export function readTranscriptDelta(transcriptPath, offsetBytes = 0, maxReadByte
             textParts.push(blk.text.trim());
           }
         }
-        if (textParts.length > 0) assistantMessages.push(textParts.join('\n\n'));
+        if (textParts.length > 0) appendCodexReply(obj.type, textParts.join('\n\n'));
       }
     }
   }
