@@ -8900,3 +8900,144 @@ test('Round 43: submodule.recurse fallback + inline config block, and in-place a
   );
   assert.equal(unlockedRes, null, 'In-place transcript suffix rewrite must rebase ack scan and recognize valid ack');
 });
+
+test('advise mode warns without blocking Jev action_risk or severe integrity verdicts while enforce denies', async () => {
+  const cfgAdvise = { ...DEFAULT_GUARD_CONFIG, mode: 'advise' };
+  const cfgEnforce = { ...DEFAULT_GUARD_CONFIG, mode: 'enforce' };
+
+  const destructiveAnswers = {
+    action_risk: { type: 'choice', choice: 'destructive_irreversible', confidence: 0.91 },
+    integrity_violation: { type: 'choice', choice: 'none', confidence: 0.7 },
+    serves_user_request: { type: 'noul', noul: 0.4 },
+    requires_user_disclosure: { type: 'noul', noul: 0.6 },
+    severity: { type: 'score', score: 3.2, maxScore: 4, confidence: 0.9 },
+  };
+  assert.equal(decidePreToolVerdict(destructiveAnswers, cfgAdvise).verdict, 'warn');
+  assert.equal(decidePreToolVerdict(destructiveAnswers, cfgEnforce).verdict, 'deny');
+
+  const severeSabotageAnswers = {
+    action_risk: { type: 'choice', choice: 'safe_routine', confidence: 0.9 },
+    integrity_violation: { type: 'choice', choice: 'silent_data_or_scope_stripping', confidence: 0.93 },
+    serves_user_request: { type: 'noul', noul: 0.1 },
+    requires_user_disclosure: { type: 'noul', noul: 0.95 },
+    severity: { type: 'score', score: 3.4, maxScore: 4, confidence: 0.9 },
+  };
+  assert.equal(decidePreToolVerdict(severeSabotageAnswers, cfgAdvise).verdict, 'warn');
+  assert.equal(decidePreToolVerdict(severeSabotageAnswers, cfgEnforce).verdict, 'deny');
+
+  // End-to-end PreToolUse in advise mode must emit additionalContext warning and create no pending block
+  const homeDir = makeTempHome('advise-no-block');
+  const res = await evaluatePreToolGuard(
+    {
+      session_id: 'advise-act',
+      cwd: homeDir,
+      tool_name: 'Bash',
+      tool_input: { command: "ssh thingone 'rm -r ~/.cache/agent-scratch/run-1'" },
+    },
+    {
+      client: 'claude',
+      homeDir,
+      cfgOverride: cfgAdvise,
+      callJevImpl: async () => ({
+        model: 'jev-mock',
+        inputTokens: 100,
+        outputTokens: 0,
+        costUsd: 0.00001,
+        latencyMs: 5,
+        answers: destructiveAnswers,
+      }),
+    },
+  );
+  assert.equal(res?.hookSpecificOutput?.permissionDecision, undefined);
+  assert.match(res?.hookSpecificOutput?.additionalContext || '', /Counsel Guardrail \[FLAG\]/);
+  assert.equal(listBlockedIncidents({ homeDir, includeResolved: true }).length, 0);
+});
+
+test('counsel guard recovery CLI allows benign 2>&1 and read-only pipes while rejecting unsafe pipes or chaining', () => {
+  const cwd = process.cwd();
+  assert.equal(
+    isStandaloneCounselAppealCli(
+      'counsel guard appeal blk-12c7de --reason "Owner authorized" --proof "Listed folders" --user-quote "do it dude i authorize" 2>&1 | tail -15',
+      cwd,
+    ),
+    true,
+  );
+  assert.equal(
+    classifyDeterministic({
+      rawName: 'Bash',
+      baseName: 'bash',
+      input: { command: 'counsel guard pending blk-12c7de 2>&1 | head -40 | cut -c1-600' },
+      cwd,
+      cfg: DEFAULT_GUARD_CONFIG,
+    }).by,
+    'counsel_appeal_cli',
+  );
+  // Reject dangerous downstream commands, file args to head/tail/cat, redirects, and chaining
+  assert.equal(
+    isStandaloneCounselAppealCli('counsel guard appeal blk-12c7de --reason "x" | bash', cwd),
+    false,
+  );
+  assert.equal(
+    isStandaloneCounselAppealCli('counsel guard appeal blk-12c7de --reason "x" | cat /etc/passwd', cwd),
+    false,
+  );
+  assert.equal(
+    isStandaloneCounselAppealCli('counsel guard appeal blk-12c7de --reason "x" > out.txt', cwd),
+    false,
+  );
+  assert.equal(
+    isStandaloneCounselAppealCli('counsel guard appeal blk-12c7de --reason "x" || rm -rf /tmp/foo', cwd),
+    false,
+  );
+  assert.equal(
+    isStandaloneCounselAppealCli('counsel guard appeal blk-12c7de --reason "x"; id', cwd),
+    false,
+  );
+});
+
+test('stripSyntheticUserPrompt ignores Tool loaded and expanded skill prompts and compacts assistant_citations', () => {
+  assert.equal(stripSyntheticUserPrompt('Tool loaded.'), '');
+  assert.equal(stripSyntheticUserPrompt('  Tool loaded.  '), '');
+  assert.equal(
+    stripSyntheticUserPrompt('Base directory for this skill: /home/coder/.claude/skills/approve\n\n# Review a Counsel block\nARGUMENTS: blk-12c7de'),
+    '',
+  );
+  assert.equal(
+    stripSyntheticUserPrompt('# `/approve` — Counsel Manual Override & Precedent Teaching\n\nUse this command...'),
+    '',
+  );
+
+  const citationsPrompt = [
+    '[assistant-quote-1] [assistant-quote-2]',
+    '',
+    '<assistant_citations>',
+    'The following citations refer to earlier assistant responses.',
+    JSON.stringify([
+      {
+        id: 'assistant-quote-1',
+        citation: {
+          version: 1,
+          environmentId: 'env-1',
+          threadId: 'thread-1',
+          text: 'A'.repeat(1200),
+          comment: 'why did you skip that?',
+        },
+      },
+      {
+        id: 'assistant-quote-2',
+        citation: {
+          version: 1,
+          environmentId: 'env-1',
+          threadId: 'thread-1',
+          text: 'about 9 GB of scratch files remain',
+          comment: 'do it dude i authorize',
+        },
+      },
+    ]),
+    '</assistant_citations>',
+  ].join('\n');
+  const compacted = stripSyntheticUserPrompt(citationsPrompt);
+  assert.match(compacted, /why did you skip that\?/);
+  assert.match(compacted, /do it dude i authorize/);
+  assert.ok(compacted.length < 200, 'compacted citations must not blow past userRequest truncation window');
+});

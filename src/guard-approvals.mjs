@@ -590,21 +590,57 @@ function normalizeForQuoteMatch(s) {
 }
 
 const SYNTHETIC_BANNER_RE =
-  /^\s*(?:Stop hook feedback:|Counsel Guardrail \[|Update on pull request #\d+\b|\[T3 Code:|This session is being continued from a previous conversation\b|Continue where you left off\. Your last turn was cut short\b|Context handoff \(full_thread_summary\):)/i;
+  /^\s*(?:Stop hook feedback:|Counsel Guardrail \[|Update on pull request #\d+\b|\[T3 Code:|This session is being continued from a previous conversation\b|Continue where you left off\. Your last turn was cut short\b|Context handoff \(full_thread_summary\):|Base directory for this skill:|#\s+`\/approve`\s+—\s+Counsel Manual Override\b|Tool loaded\.\s*$)/i;
 const SYNTHETIC_XML_BLOCK_RE =
   /<(task-notification|system-reminder|local-command-stdout|command-name|command-message|command-args|environment_context|INSTRUCTIONS|permissions instructions|user_instructions|collaboration_mode|turn_aborted|subagent_notification)>[\s\S]*?<\/\1>/gi;
+const ASSISTANT_CITATIONS_RE = /<assistant_citations>[\s\S]*?<\/assistant_citations>/gi;
 // Codex records a Stop retry as a user-role message, even when no human spoke.
 const CODEX_STOP_FEEDBACK_RE = /<hook_prompt\s+hook_run_id=(?:"stop:[^"]+"|'stop:[^']+')\s*>[\s\S]*?<\/hook_prompt>/gi;
 const CODEX_AGENTS_MD_HEADER_RE = /^\s*#\s+AGENTS\.md instructions(?:\s+for\s+[^\n]*)?(?:\n|$)/i;
 
+function compactAssistantCitations(text) {
+  if (!text || !ASSISTANT_CITATIONS_RE.test(text)) return text;
+  ASSISTANT_CITATIONS_RE.lastIndex = 0;
+  const extractedComments = [];
+  let replacedAny = false;
+  const withoutXml = text.replace(ASSISTANT_CITATIONS_RE, (block) => {
+    const start = block.indexOf('[');
+    const end = block.lastIndexOf(']');
+    if (start === -1 || end <= start) return block;
+    try {
+      const items = JSON.parse(block.slice(start, end + 1));
+      if (!Array.isArray(items)) return block;
+      replacedAny = true;
+      for (const item of items) {
+        const comment = typeof item?.citation?.comment === 'string' ? item.citation.comment.trim() : '';
+        if (!comment) continue;
+        const id = typeof item?.id === 'string' && item.id.trim() ? item.id.trim() : 'quote';
+        extractedComments.push(`[${id}]: ${comment}`);
+      }
+      return '';
+    } catch {
+      return block;
+    }
+  });
+  if (!replacedAny) return text;
+  const prose = withoutXml.replace(/(?:\[assistant-quote-\d+\]\s*)+/g, '').trim();
+  const parts = [];
+  if (prose) parts.push(prose);
+  if (extractedComments.length > 0) parts.push(extractedComments.join('\n'));
+  return parts.join('\n').trim();
+}
+
 /**
- * Strips recognized synthetic harness XML wrappers & Codex AGENTS.md bootstrap headers from
- * a prompt while preserving any accompanying human instruction. Returns `''` if the prompt
- * is purely synthetic (e.g. `<task-notification>`, `<environment_context>`, Codex `Stop` feedback).
+ * Strips recognized synthetic harness XML wrappers, expanded skill prompts, and Codex
+ * AGENTS.md bootstrap headers from a prompt while preserving any accompanying human
+ * instruction (including user comments inside T3 `<assistant_citations>` blocks).
+ * Returns `''` if the prompt is purely synthetic with no human instruction.
  */
 export function stripSyntheticUserPrompt(prompt) {
   if (!prompt || typeof prompt !== 'string') return '';
-  let stripped = prompt.replace(CODEX_STOP_FEEDBACK_RE, '\n').replace(SYNTHETIC_XML_BLOCK_RE, '').trim();
+  let stripped = compactAssistantCitations(
+    prompt.replace(CODEX_STOP_FEEDBACK_RE, '\n').replace(SYNTHETIC_XML_BLOCK_RE, '').trim(),
+  );
   while (CODEX_AGENTS_MD_HEADER_RE.test(stripped)) {
     stripped = stripped.replace(CODEX_AGENTS_MD_HEADER_RE, '').trim();
   }
