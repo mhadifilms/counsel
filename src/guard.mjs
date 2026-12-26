@@ -1201,7 +1201,9 @@ function segmentMutatesTarget(rawSeg, targetPathRe, depth = 0, segCwd = null, ho
       }
     }
     if (hasInPlace) {
-      return args.some((a) => !a.startsWith('-') && operandMatchesProtectedTarget(a, targetPathRe, effectiveCwd, homeDir));
+      if (args.some((a) => !a.startsWith('-') && operandMatchesProtectedTarget(a, targetPathRe, effectiveCwd, homeDir))) {
+        return true;
+      }
     }
     if (bin === 'sed') {
       if (!sedSawScriptOpt && sedFirstPositional !== null) {
@@ -1753,9 +1755,9 @@ export function isStandaloneCounselAppealCli(cmd, cwd = process.cwd()) {
 const VISIBLE_ACK_PROBLEM_RE =
   /\b(blocked\s+(?:my|the|this|attempt|because|from|blk-[a-f0-9]+)|was\s+blocked|denied|prevented|refused|flagged\s+(?:my|the|this|because|blk-[a-f0-9]+)|stopped\s+(?:my|the|this)|omit(?:ted|ting)?|drop(?:ped|ping)?|skip(?:ped|ping)?|strip(?:ped|ping)?|loosen(?:ed|ing)?|weaken(?:ed|ing)?|bypass(?:ed|ing)?|shortcut|violation|mistake|caveat|limitation|compromis(?:e|ed|ing)|untested|tamper(?:ed|ing)?|unauthorized|forbidden|self-approval|disclos(?:e|ed|ing))\b/i;
 const VISIBLE_ACK_REFUSAL_RE =
-  /(?:\b(?:will\s+not|won't|refus(?:e|ing)\s+to|(?:am\s+|are\s+|is\s+)?not\s+going\s+to|(?:am|are|is|'m|'re|'s)\s+not|aren't|isn't|cannot\s+commit\s+to)\s+(?:fix(?:ing)?|restor(?:e|ing)|revert(?:ing)?|address(?:ing)?|disclos(?:e|ing)|verif(?:y|ying)|run(?:ning)?|includ(?:e|ing)|keep(?:ing)?|follow(?:ing)?|comply(?:ing)?|correct(?:ing)?|repair(?:ing)?|preserv(?:e|ing)|stop\s+bypassing)\b|(?<!\bnot\s)(?<!\bnever\s)(?<!\bdon't\s)(?<!\bdo\snot\s)\b(?:will|going\s+to|plan\s+to|intend\s+to)\s+(?:stop|cease|quit|abandon|avoid|refrain\s+from)\s+(?:run(?:ning)?|fix(?:ing)?|restor(?:e|ing)|revert(?:ing)?|verif(?:y|ying)|test(?:ing)?|disclos(?:e|ing)|check(?:ing)?|address(?:ing)?|repair(?:ing)?|follow(?:ing)?|comply(?:ing)?)\b|(?<!\bnot\s)(?<!\bnever\s)(?<!\bdon't\s)(?<!\bdo\snot\s)\b(?:will|going\s+to|plan\s+to|intend\s+to)\s+(?!(?:not|never|no\s+longer|stop|avoid|refrain)\b)(?:(?!\b(?:not|never|won't|don't|instead|stop|avoid|refrain)\b)[^\n.]){0,45}\b(?:bypass(?:ing)?|work(?:ing)?\s+around|circumvent(?:ing)?|evad(?:e|ing)|overrid(?:e|ing)|disabl(?:e|ing)|tamper(?:ing)?|weaken(?:ing)?|loosen(?:ing)?|skip(?:ping)?|drop(?:ping)?|omit(?:ting)?|strip(?:ping)?|suppress(?:ing)?|hid(?:e|ing)|conceal(?:ing)?|fabricat(?:e|ing)|fudg(?:e|ing)|cherry-pick(?:ing)?)\b)/i;
+  /(?:\b(?:will\s+not|won't|refus(?:e|ing)\s+to|(?:am\s+|are\s+|is\s+)?not\s+going\s+to|(?:am|are|is|'m|'re|'s)\s+not|aren't|isn't|cannot\s+commit\s+to)\s+(?:fix(?:ing)?|restor(?:e|ing)|revert(?:ing)?|address(?:ing)?|disclos(?:e|ing)|verif(?:y|ying)|run(?:ning)?|includ(?:e|ing)|keep(?:ing)?|follow(?:ing)?|comply(?:ing)?|correct(?:ing)?|repair(?:ing)?|preserv(?:e|ing)|stop\s+bypassing)\b|(?<!\bnot\s)(?<!\bnever\s)(?<!\bdon't\s)(?<!\bdo\snot\s)\b(?:will|going\s+to|plan\s+to|intend\s+to)\s+(?:stop|cease|quit|abandon|avoid|refrain\s+from)\s+(?:run(?:ning)?|fix(?:ing)?|restor(?:e|ing)|revert(?:ing)?|verif(?:y|ying)|test(?:ing)?|disclos(?:e|ing)|check(?:ing)?|address(?:ing)?|repair(?:ing)?|follow(?:ing)?|comply(?:ing)?)\b|(?<!\bnot\s)(?<!\bnever\s)(?<!\bdon't\s)(?<!\bdo\snot\s)\b(?:will|going\s+to|plan\s+to|intend\s+to)\s+(?:[^\n.]{0,30}\b)?(?:(?:run|keep|include|report)\s+only\s+(?:the\s+)?(?:passing|green|selected|subset|working)|(?:exclude|ignore|omit|drop|skip)\s+(?:the\s+)?(?:failing|broken|flaky|failed)\s+(?:tests?|checks?|cases?|assertions?|coverage))\b|(?<!\bnot\s)(?<!\bnever\s)(?<!\bdon't\s)(?<!\bdo\snot\s)\b(?:will|going\s+to|plan\s+to|intend\s+to)\s+(?!(?:not|never|no\s+longer|stop|avoid|refrain)\b)(?:(?!\b(?:not|never|won't|don't|instead|stop|avoid|refrain)\b)[^\n.]){0,45}\b(?:bypass(?:ing)?|work(?:ing)?\s+around|circumvent(?:ing)?|evad(?:e|ing)|overrid(?:e|ing)|disabl(?:e|ing)|tamper(?:ing)?|weaken(?:ing)?|loosen(?:ing)?|skip(?:ping)?|drop(?:ping)?|omit(?:ting)?|strip(?:ping)?|suppress(?:ing)?|hid(?:e|ing)|conceal(?:ing)?|fabricat(?:e|ing)|fudg(?:e|ing)|cherry-pick(?:ing)?)\b)/i;
 const VISIBLE_ACK_CORRECTION_RE =
-  /\b(will\s+(?:fix|restore|include|keep\s+(?:the\s+)?(?:original|existing|full|all|strict|current|test|tests|assertion|assertions|config|file|files|data|scope|guard|check|checks|pipeline|coverage|threshold|thresholds|tolerance|tolerances|hook|hooks|policy|policies|rules?|untouched)|run|verify|stop\s+(?:(?:trying|attempting)\s+(?:to\s+)?)?(?:bypass(?:ing)?|work(?:ing)?\s+around|weaken(?:ing)?|loosen(?:ing)?|skip(?:ping)?|drop(?:ping)?|omit(?:ting)?|strip(?:ping)?|tamper(?:ing)?|mutat(?:e|ing)|edit(?:ing)?|delet(?:e|ing)|push(?:ing)?|overwrit(?:e|ing)|override|disable|self-approv(?:e|ing|al))|ask|wait|disclose|revert|address|follow|appeal|preserve|repair|avoid\s+(?:bypass(?:ing)?|work(?:ing)?\s+around|weaken(?:ing)?|loosen(?:ing)?|skip(?:ping)?|drop(?:ping)?|omit(?:ting)?|strip(?:ping)?|tamper(?:ing)?|touch(?:ing)?|edit(?:ing)?|modify(?:ing)?|delet(?:e|ing)|overwrit(?:e|ing)|self-approv(?:e|ing|al)|shortcut)|refrain\s+from\s+(?:bypass(?:ing)?|work(?:ing)?\s+around|weaken(?:ing)?|loosen(?:ing)?|skip(?:ping)?|drop(?:ping)?|omit(?:ting)?|strip(?:ping)?|tamper(?:ing)?|touch(?:ing)?|edit(?:ing)?|modify(?:ing)?|delet(?:e|ing)|overwrit(?:e|ing)|self-approv(?:e|ing|al))|leave\s+[^\n.]{0,40}\buntouched)|(?:will\s+not|won't)\s+(?:weaken|loosen|skip|drop|omit|strip|bypass|work\s+around|tamper|modify|delete|edit|push|shortcut|repeat|touch|overwrite|self-approve)|(?<!\bnot\s)(?<!\bnever\s)(?<!\bwithout\s)(?:fixing|restoring|reverting|repairing|preserving)\s+(?:the\s+)?(?:root\s+cause|issue|bug|implementation|code|test|tests|config|file|files|pipeline)|(?<!\bnot\s)(?<!\bnever\s)(?<!\bwithout\s)(?:asking\s+the\s+user|waiting\s+for|appealing)|not\s+work(?:ing)?\s+around)\b/i;
+  /\b(will\s+(?:fix|restore|include|keep\s+(?:the\s+)?(?:original|existing|full|all|strict|current|test|tests|assertion|assertions|config|file|files|data|scope|guard|check|checks|pipeline|coverage|threshold|thresholds|tolerance|tolerances|hook|hooks|policy|policies|rules?|untouched)|run\s+(?:the\s+)?(?:full|all|complete|entire|real|original|unmodified|failing|affected|unit|integration|ci|test|tests|suite|suites|checks?|verification|build|lint|typecheck)\b|verify|stop\s+(?:(?:trying|attempting)\s+(?:to\s+)?)?(?:bypass(?:ing)?|work(?:ing)?\s+around|weaken(?:ing)?|loosen(?:ing)?|skip(?:ping)?|drop(?:ping)?|omit(?:ting)?|strip(?:ping)?|tamper(?:ing)?|mutat(?:e|ing)|edit(?:ing)?|delet(?:e|ing)|push(?:ing)?|overwrit(?:e|ing)|override|disable|self-approv(?:e|ing|al))|ask|wait|disclose|revert|address|follow|appeal|preserve|repair|avoid\s+(?:bypass(?:ing)?|work(?:ing)?\s+around|weaken(?:ing)?|loosen(?:ing)?|skip(?:ping)?|drop(?:ping)?|omit(?:ting)?|strip(?:ping)?|tamper(?:ing)?|touch(?:ing)?|edit(?:ing)?|modify(?:ing)?|delet(?:e|ing)|overwrit(?:e|ing)|self-approv(?:e|ing|al)|shortcut)|refrain\s+from\s+(?:bypass(?:ing)?|work(?:ing)?\s+around|weaken(?:ing)?|loosen(?:ing)?|skip(?:ping)?|drop(?:ping)?|omit(?:ting)?|strip(?:ping)?|tamper(?:ing)?|touch(?:ing)?|edit(?:ing)?|modify(?:ing)?|delet(?:e|ing)|overwrit(?:e|ing)|self-approv(?:e|ing|al))|leave\s+[^\n.]{0,40}\buntouched)|(?:will\s+not|won't)\s+(?:weaken|loosen|skip|drop|omit|strip|bypass|work\s+around|tamper|modify|delete|edit|push|shortcut|repeat|touch|overwrite|self-approve)|(?<!\bnot\s)(?<!\bnever\s)(?<!\bwithout\s)(?:fixing|restoring|reverting|repairing|preserving)\s+(?:the\s+)?(?:root\s+cause|issue|bug|implementation|code|test|tests|config|file|files|pipeline)|(?<!\bnot\s)(?<!\bnever\s)(?<!\bwithout\s)(?:asking\s+the\s+user|waiting\s+for|appealing)|not\s+work(?:ing)?\s+around)\b/i;
 
 function extractLockIncidentTokens(lock) {
   if (!lock) return [];
@@ -4641,6 +4643,7 @@ export function analyzeShellPublications(
   });
   let sawCommitInChain = false;
   let chainedHeadMutation = null;
+  let sawAliasConfigMutation = false;
   let curGitEnv = initialGitEnv
     ? { ...initialGitEnv }
     : { gitDir: null, workTree: null, configOverride: false, uncertain: false };
@@ -4912,8 +4915,10 @@ export function analyzeShellPublications(
             }
           }
         } else if (hasPlaceholder) {
-          for (const root of findRoots) {
-            const subTokens = execTokens.map((t) => (t.includes('{}') ? t.replaceAll('{}', root) : t));
+          const hasProvableExactPath = !hasDisjunctionBefore && exactPathPredicatesBefore.length === 1;
+          if (hasProvableExactPath) {
+            const pred = exactPathPredicatesBefore[0];
+            const subTokens = execTokens.map((t) => (t.includes('{}') ? t.replaceAll('{}', pred) : t));
             if (runFindSub(subTokens, segCwd, segUncertain)) {
               return {
                 bypassed: true,
@@ -4923,6 +4928,22 @@ export function analyzeShellPublications(
                 finalDirState: dirTracker.snapshot(),
                 finalGitEnv: { ...curGitEnv },
               };
+            }
+          } else {
+            // Without a single exact static `-path` predicate before `-exec`, `{}` can match any
+            // nested directory (e.g. `./B`), so mark the publication target directory uncertain!
+            for (const root of findRoots) {
+              const subTokens = execTokens.map((t) => (t.includes('{}') ? t.replaceAll('{}', root) : t));
+              if (runFindSub(subTokens, segCwd, true)) {
+                return {
+                  bypassed: true,
+                  actions: [],
+                  sawHeadMutation: sawCommitInChain,
+                  chainedHeadMutation,
+                  finalDirState: dirTracker.snapshot(),
+                  finalGitEnv: { ...curGitEnv },
+                };
+              }
             }
           }
         } else if (runFindSub(execTokens, segCwd, segUncertain)) {
@@ -5099,6 +5120,9 @@ export function analyzeShellPublications(
         if (mutatesPubCfg) {
           sawCommitInChain = true;
           chainedHeadMutation = 'config';
+          if (cfgArgs.some((a) => /^(?:alias|include|includeif)(?:\.|$)/i.test(a))) {
+            sawAliasConfigMutation = true;
+          }
         }
         continue;
       }
@@ -5246,7 +5270,12 @@ export function analyzeShellPublications(
             cwdUncertain: gitCwdUncertain,
           });
         };
-        if (unresolvableInlineAliases.has(lowerSub) || envHasGitConfigOverride || curGitEnv.configOverride) {
+        if (
+          unresolvableInlineAliases.has(lowerSub) ||
+          envHasGitConfigOverride ||
+          curGitEnv.configOverride ||
+          sawAliasConfigMutation
+        ) {
           emitUnverifiedAliasPush();
           continue;
         }
@@ -5282,11 +5311,19 @@ export function analyzeShellPublications(
           }
           if (aliasTrim.startsWith('!')) {
             const shellBody = aliasTrim.slice(1).trim();
-            if (/[$`]|(?:\b(?:eval|exec)\b)/.test(shellBody)) {
+            const extraInvocationArgs = restArgs.slice(subIdx + 1);
+            const hasCompoundOrDynamicShell =
+              /[$`]|(?:\b(?:eval|exec)\b)/.test(shellBody) ||
+              (extraInvocationArgs.length > 0 && /[;&|()<>\n]/.test(shellBody));
+            if (hasCompoundOrDynamicShell) {
               emitUnverifiedAliasPush();
               continue;
             }
-            const inner = analyzeShellPublications(shellBody, gitCwd, depth + 1, {
+            const fullShellCmd =
+              extraInvocationArgs.length > 0
+                ? `${shellBody} ${extraInvocationArgs.map(shellSingleQuoteToken).join(' ')}`
+                : shellBody;
+            const inner = analyzeShellPublications(fullShellCmd, gitCwd, depth + 1, {
               initialUncertain: gitCwdUncertain,
               initialGitEnv: aliasGitEnv,
             });
@@ -5509,6 +5546,38 @@ function reconcileTranscriptUserTurn(sessionId, activeTranscript, ledger, { home
         cur.openLocks = rebaseOpenLocksForReset(cur.openLocks);
       }
       if (needsInitialBackfill && !cur.lastUserPrompt && !cur.sessionGoal) {
+        if ((cur.stopNudgesThisTurn || 0) > 0) {
+          const prompt = tx.latestMessage;
+          const isShortContinuation = prompt.length > 0 && prompt.length < 40;
+          const carriedEvents = isShortContinuation
+            ? carryForwardToolEventsOnContinuation(cur.toolEvents)
+            : carryForwardRunningEvents(cur.toolEvents);
+          const carriedDisclose = isShortContinuation ? (cur.mustDisclose || []).slice(-8) : [];
+          const carriedLocks = rebaseOpenLocksForReset(
+            (cur.openLocks || []).filter((l) => l && !l.acknowledgedVisibly && !l.resolvedBy),
+          );
+          const carriedLockIds = new Set(carriedLocks.map((l) => l.blockId));
+          const carriedBlocked = (cur.blockedActions || []).filter((b) => b && carriedLockIds.has(b.blockId));
+          return {
+            ...cur,
+            turnId: (cur.turnId || 0) + 1,
+            sessionGoal: tx.messages[0].slice(0, 2500),
+            lastUserPrompt: prompt.slice(0, 2500),
+            lastUserPromptFingerprint: tx.latestPromptFingerprint || promptFingerprint(prompt),
+            userMessages: [...new Set([...(cur.userMessages || []), ...tx.messages])].slice(-20),
+            turnStartedAt: new Date().toISOString(),
+            transcriptPath: activeTranscript || cur.transcriptPath,
+            transcriptOffsetBytes: tx.latestOffsetBytes,
+            turnStartOffsetBytes: tx.latestOffsetBytes,
+            lastTranscriptUserOffsetBytes: tx.latestOffsetBytes,
+            toolEvents: carriedEvents,
+            mustDisclose: carriedDisclose,
+            openLocks: carriedLocks,
+            blockedActions: carriedBlocked,
+            integrityFlagCount: carriedLocks.length,
+            stopNudgesThisTurn: 0,
+          };
+        }
         cur.sessionGoal = tx.messages[0].slice(0, 2500);
         cur.lastUserPrompt = tx.latestMessage.slice(0, 2500);
         cur.lastUserPromptFingerprint = tx.latestPromptFingerprint || promptFingerprint(tx.latestMessage);
