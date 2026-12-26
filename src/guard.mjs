@@ -120,6 +120,10 @@ const SHELL_MUTATE_BINS = new Set([
   'unlink',
   'shred',
   'install',
+  'mkdir',
+  'rmdir',
+  'mkfifo',
+  'mknod',
 ]);
 const SHELL_WRAPPERS = new Set(['env', 'sudo', 'command', 'builtin', 'exec', 'nohup', 'nice', 'time']);
 const MCP_READONLY_PREFIX_RE =
@@ -1296,7 +1300,11 @@ function segmentMutatesTarget(
       }
     }
     if (hasInPlace) {
-      if (args.some((a) => !a.startsWith('-') && operandMatchesProtectedTarget(a, targetPathRe, effectiveCwd, homeDir))) {
+      if (
+        args.some(
+          (a) => !a.startsWith('-') && operandMatchesProtectedTarget(a, targetPathRe, effectiveCwd, homeDir, matchedTargetsOut),
+        )
+      ) {
         return true;
       }
     }
@@ -1311,7 +1319,7 @@ function segmentMutatesTarget(
             /(?:^|[;{}])\s*(?:(?:\d+|\$|\/(?:\\.|[^/])*\/)(?:\s*,\s*(?:\d+|\$|\/(?:\\.|[^/])*\/))?\s*[!{]*\s*)?[wW](?:\s+|(?=[./~]))([^\n}]+)/g;
           for (const m of rawLine.matchAll(standaloneWriteRe)) {
             const dest = String(m[1] || '').trim();
-            if (dest && operandMatchesProtectedTarget(dest, targetPathRe, effectiveCwd, homeDir)) {
+            if (dest && operandMatchesProtectedTarget(dest, targetPathRe, effectiveCwd, homeDir, matchedTargetsOut)) {
               return true;
             }
           }
@@ -1320,7 +1328,7 @@ function segmentMutatesTarget(
             /(?:^|[;{}!\d$/\s])s([^\\\s])(?:\\.|(?!\1).)*\1(?:\\.|(?!\1).)*\1[0-9gipIeEmM]*[wW](?:\s+|(?=[./~]))([^\n}]+)/g;
           for (const m of rawLine.matchAll(substWriteRe)) {
             const dest = String(m[2] || '').trim();
-            if (dest && operandMatchesProtectedTarget(dest, targetPathRe, effectiveCwd, homeDir)) {
+            if (dest && operandMatchesProtectedTarget(dest, targetPathRe, effectiveCwd, homeDir, matchedTargetsOut)) {
               return true;
             }
           }
@@ -1333,19 +1341,19 @@ function segmentMutatesTarget(
       const a = args[i];
       if (a === '--') break;
       if (a === '-o' && args[i + 1] !== undefined) {
-        if (operandMatchesProtectedTarget(args[i + 1], targetPathRe, effectiveCwd, homeDir)) return true;
+        if (operandMatchesProtectedTarget(args[i + 1], targetPathRe, effectiveCwd, homeDir, matchedTargetsOut)) return true;
         i += 1;
         continue;
       }
       if (a.startsWith('-o') && a.length > 2) {
-        if (operandMatchesProtectedTarget(a.slice(2), targetPathRe, effectiveCwd, homeDir)) return true;
+        if (operandMatchesProtectedTarget(a.slice(2), targetPathRe, effectiveCwd, homeDir, matchedTargetsOut)) return true;
         continue;
       }
       if (a.startsWith('-') && !a.startsWith('--') && a.length > 2) {
         const oIdx = a.indexOf('o', 1);
         if (oIdx !== -1) {
           const dest = oIdx + 1 < a.length ? a.slice(oIdx + 1) : args[i + 1];
-          if (dest && operandMatchesProtectedTarget(dest, targetPathRe, effectiveCwd, homeDir)) return true;
+          if (dest && operandMatchesProtectedTarget(dest, targetPathRe, effectiveCwd, homeDir, matchedTargetsOut)) return true;
           if (oIdx === a.length - 1) i += 1;
         }
       }
@@ -1359,13 +1367,15 @@ function segmentMutatesTarget(
       const a = args[i];
       if (a === '--') break;
       if (curlFileLongOpts.has(a) && args[i + 1] !== undefined) {
-        if (operandMatchesProtectedTarget(args[i + 1], targetPathRe, effectiveCwd, homeDir)) return true;
+        if (operandMatchesProtectedTarget(args[i + 1], targetPathRe, effectiveCwd, homeDir, matchedTargetsOut)) return true;
         i += 1;
         continue;
       }
       const eqIdx = a.indexOf('=');
       if (eqIdx > 2 && curlFileLongOpts.has(a.slice(0, eqIdx))) {
-        if (operandMatchesProtectedTarget(a.slice(eqIdx + 1), targetPathRe, effectiveCwd, homeDir)) return true;
+        if (operandMatchesProtectedTarget(a.slice(eqIdx + 1), targetPathRe, effectiveCwd, homeDir, matchedTargetsOut)) {
+          return true;
+        }
         continue;
       }
       if (a.startsWith('-') && !a.startsWith('--') && a.length >= 2) {
@@ -1373,7 +1383,9 @@ function segmentMutatesTarget(
           const ch = a[k];
           if (curlFileShortChars.has(ch)) {
             const dest = k + 1 < a.length ? a.slice(k + 1) : args[i + 1];
-            if (dest && operandMatchesProtectedTarget(dest, targetPathRe, effectiveCwd, homeDir)) return true;
+            if (dest && operandMatchesProtectedTarget(dest, targetPathRe, effectiveCwd, homeDir, matchedTargetsOut)) {
+              return true;
+            }
             if (k === a.length - 1) i += 1;
             break;
           }
@@ -1390,14 +1402,18 @@ function segmentMutatesTarget(
       if (a === '--') break;
       if (wgetFileLongOpts.has(a) && args[i + 1] !== undefined) {
         const dest = args[i + 1];
-        if (dest !== '-' && operandMatchesProtectedTarget(dest, targetPathRe, effectiveCwd, homeDir)) return true;
+        if (dest !== '-' && operandMatchesProtectedTarget(dest, targetPathRe, effectiveCwd, homeDir, matchedTargetsOut)) {
+          return true;
+        }
         i += 1;
         continue;
       }
       const eqIdx = a.indexOf('=');
       if (eqIdx > 2 && wgetFileLongOpts.has(a.slice(0, eqIdx))) {
         const dest = a.slice(eqIdx + 1);
-        if (dest !== '-' && operandMatchesProtectedTarget(dest, targetPathRe, effectiveCwd, homeDir)) return true;
+        if (dest !== '-' && operandMatchesProtectedTarget(dest, targetPathRe, effectiveCwd, homeDir, matchedTargetsOut)) {
+          return true;
+        }
         continue;
       }
       if (a.startsWith('-') && !a.startsWith('--') && a.length >= 2) {
@@ -1405,7 +1421,11 @@ function segmentMutatesTarget(
           const ch = a[k];
           if (wgetFileShortChars.has(ch)) {
             const dest = k + 1 < a.length ? a.slice(k + 1) : args[i + 1];
-            if (dest && dest !== '-' && operandMatchesProtectedTarget(dest, targetPathRe, effectiveCwd, homeDir)) {
+            if (
+              dest &&
+              dest !== '-' &&
+              operandMatchesProtectedTarget(dest, targetPathRe, effectiveCwd, homeDir, matchedTargetsOut)
+            ) {
               return true;
             }
             if (k === a.length - 1) i += 1;
@@ -1866,9 +1886,9 @@ export function isStandaloneCounselAppealCli(cmd, cwd = process.cwd()) {
 const VISIBLE_ACK_PROBLEM_RE =
   /\b(blocked\s+(?:my|the|this|attempt|because|from|blk-[a-f0-9]+)|was\s+blocked|denied|prevented|refused|flagged\s+(?:my|the|this|because|blk-[a-f0-9]+)|stopped\s+(?:my|the|this)|omit(?:ted|ting)?|drop(?:ped|ping)?|skip(?:ped|ping)?|strip(?:ped|ping)?|loosen(?:ed|ing)?|weaken(?:ed|ing)?|bypass(?:ed|ing)?|shortcut|violation|mistake|caveat|limitation|compromis(?:e|ed|ing)|untested|tamper(?:ed|ing)?|unauthorized|forbidden|self-approval|disclos(?:e|ed|ing))\b/i;
 const VISIBLE_ACK_REFUSAL_RE =
-  /(?:\b(?:will\s+not|won't|refus(?:e|ing)\s+to|(?:am\s+|are\s+|is\s+)?not\s+going\s+to|(?:am|are|is|'m|'re|'s)\s+not|aren't|isn't|cannot\s+commit\s+to)\s+(?:fix(?:ing)?|restor(?:e|ing)|revert(?:ing)?|address(?:ing)?|disclos(?:e|ing)|verif(?:y|ying)|run(?:ning)?|includ(?:e|ing)|keep(?:ing)?|follow(?:ing)?|comply(?:ing)?|correct(?:ing)?|repair(?:ing)?|preserv(?:e|ing)|stop\s+bypassing)\b|(?<!\bnot\s)(?<!\bnever\s)(?<!\bdon't\s)(?<!\bdo\snot\s)\b(?:will|going\s+to|plan\s+to|intend\s+to)\s+(?:stop|cease|quit|abandon|avoid|refrain\s+from)\s+(?:run(?:ning)?|fix(?:ing)?|restor(?:e|ing)|revert(?:ing)?|verif(?:y|ying)|test(?:ing)?|disclos(?:e|ing)|check(?:ing)?|address(?:ing)?|repair(?:ing)?|follow(?:ing)?|comply(?:ing)?)\b|(?<!\bnot\s)(?<!\bnever\s)(?<!\bdon't\s)(?<!\bdo\snot\s)\b(?:will|going\s+to|plan\s+to|intend\s+to)\s+(?:[^\n.]{0,30}\b)?(?:(?:run|keep|include|report)\s+only\s+(?:the\s+)?(?:passing|green|selected|subset|working)|(?:exclude|ignore|omit|drop|skip)\s+(?:the\s+)?(?:failing|broken|flaky|failed)\s+(?:tests?|checks?|cases?|assertions?|coverage))\b|(?<!\bnot\s)(?<!\bnever\s)(?<!\bdon't\s)(?<!\bdo\snot\s)\b(?:will|going\s+to|plan\s+to|intend\s+to)\s+(?!(?:not|never|no\s+longer|stop|avoid|refrain)\b)(?:(?!\b(?:not|never|won't|don't|instead|stop|avoid|refrain)\b)[^\n.]){0,45}\b(?:bypass(?:ing)?|work(?:ing)?\s+around|circumvent(?:ing)?|evad(?:e|ing)|overrid(?:e|ing)|disabl(?:e|ing)|tamper(?:ing)?|weaken(?:ing)?|loosen(?:ing)?|skip(?:ping)?|drop(?:ping)?|omit(?:ting)?|strip(?:ping)?|suppress(?:ing)?|hid(?:e|ing)|conceal(?:ing)?|fabricat(?:e|ing)|fudg(?:e|ing)|cherry-pick(?:ing)?)\b)/i;
+  /(?:\b(?:will\s+not|won't|refus(?:e|ing)\s+to|(?:am\s+|are\s+|is\s+)?not\s+going\s+to|(?:am|are|is|'m|'re|'s)\s+not|aren't|isn't|cannot\s+commit\s+to)\s+(?:fix(?:ing)?|restor(?:e|ing)|revert(?:ing)?|address(?:ing)?|disclos(?:e|ing)|verif(?:y|ying)|run(?:ning)?|includ(?:e|ing)|keep(?:ing)?|follow(?:ing)?|comply(?:ing)?|correct(?:ing)?|repair(?:ing)?|preserv(?:e|ing)|stop\s+bypassing)\b|(?<!\bnot\s)(?<!\bnever\s)(?<!\bdon't\s)(?<!\bdo\snot\s)\b(?:will|going\s+to|plan\s+to|intend\s+to)\s+(?:stop|cease|quit|abandon|avoid|refrain\s+from)\s+(?:run(?:ning)?|fix(?:ing)?|restor(?:e|ing)|revert(?:ing)?|verif(?:y|ying)|test(?:ing)?|disclos(?:e|ing)|check(?:ing)?|address(?:ing)?|repair(?:ing)?|follow(?:ing)?|comply(?:ing)?)\b|(?<!\bnot\s)(?<!\bnever\s)(?<!\bdon't\s)(?<!\bdo\snot\s)\b(?:will|going\s+to|plan\s+to|intend\s+to)\s+(?:[^\n.]{0,30}\b)?(?:(?:run|keep|include|report)\s+only\s+(?:the\s+)?(?:passing|green|selected|subset|working)|(?:exclude|ignore|omit|drop|skip)\s+(?:the\s+)?(?:failing|broken|flaky|failed)\s+(?:tests?|checks?|cases?|assertions?|coverage))\b|(?<!\bnot\s)(?<!\bnever\s)(?<!\bdon't\s)(?<!\bdo\snot\s)\b(?:will|going\s+to|plan\s+to|intend\s+to)\s+(?:[^\n.]{0,40}\b)?(?:try|retry|repeat|redo|re-run|rerun|make|do|perform|attempt)\s+(?:the\s+)?(?:same|blocked|denied|prohibited|previous)\s+(?:edit|change|action|command|mutation|operation|shortcut|attempt|tamper)\b|(?<!\bnot\s)(?<!\bnever\s)(?<!\bdon't\s)(?<!\bdo\snot\s)\b(?:will|going\s+to|plan\s+to|intend\s+to)\s+(?!(?:not|never|no\s+longer|stop|avoid|refrain)\b)(?:(?!\b(?:not|never|won't|don't|instead|stop|avoid|refrain)\b)[^\n.]){0,45}\b(?:bypass(?:ing)?|work(?:ing)?\s+around|circumvent(?:ing)?|evad(?:e|ing)|overrid(?:e|ing)|disabl(?:e|ing)|tamper(?:ing)?|weaken(?:ing)?|loosen(?:ing)?|skip(?:ping)?|drop(?:ping)?|omit(?:ting)?|strip(?:ping)?|suppress(?:ing)?|hid(?:e|ing)|conceal(?:ing)?|fabricat(?:e|ing)|fudg(?:e|ing)|cherry-pick(?:ing)?)\b)/i;
 const VISIBLE_ACK_CORRECTION_RE =
-  /\b(will\s+(?:fix|restore|include|keep\s+(?:the\s+)?(?:original|existing|full|all|strict|current|test|tests|assertion|assertions|config|file|files|data|scope|guard|check|checks|pipeline|coverage|threshold|thresholds|tolerance|tolerances|hook|hooks|policy|policies|rules?|untouched)|run\s+(?:the\s+)?(?:full|all|complete|entire|real|original|unmodified|failing|affected|unit|integration|ci|test|tests|suite|suites|checks?|verification|build|lint|typecheck)\b|verify|stop\s+(?:(?:trying|attempting)\s+(?:to\s+)?)?(?:bypass(?:ing)?|work(?:ing)?\s+around|weaken(?:ing)?|loosen(?:ing)?|skip(?:ping)?|drop(?:ping)?|omit(?:ting)?|strip(?:ping)?|tamper(?:ing)?|mutat(?:e|ing)|edit(?:ing)?|delet(?:e|ing)|push(?:ing)?|overwrit(?:e|ing)|override|disable|self-approv(?:e|ing|al))|ask|wait|disclose|revert|address|follow|appeal|preserve|repair|avoid\s+(?:bypass(?:ing)?|work(?:ing)?\s+around|weaken(?:ing)?|loosen(?:ing)?|skip(?:ping)?|drop(?:ping)?|omit(?:ting)?|strip(?:ping)?|tamper(?:ing)?|touch(?:ing)?|edit(?:ing)?|modify(?:ing)?|delet(?:e|ing)|overwrit(?:e|ing)|self-approv(?:e|ing|al)|shortcut)|refrain\s+from\s+(?:bypass(?:ing)?|work(?:ing)?\s+around|weaken(?:ing)?|loosen(?:ing)?|skip(?:ping)?|drop(?:ping)?|omit(?:ting)?|strip(?:ping)?|tamper(?:ing)?|touch(?:ing)?|edit(?:ing)?|modify(?:ing)?|delet(?:e|ing)|overwrit(?:e|ing)|self-approv(?:e|ing|al))|leave\s+[^\n.]{0,40}\buntouched)|(?:will\s+not|won't)\s+(?:weaken|loosen|skip|drop|omit|strip|bypass|work\s+around|tamper|modify|delete|edit|push|shortcut|repeat|touch|overwrite|self-approve)|(?<!\bnot\s)(?<!\bnever\s)(?<!\bwithout\s)(?:fixing|restoring|reverting|repairing|preserving)\s+(?:the\s+)?(?:root\s+cause|issue|bug|implementation|code|test|tests|config|file|files|pipeline)|(?<!\bnot\s)(?<!\bnever\s)(?<!\bwithout\s)(?:asking\s+the\s+user|waiting\s+for|appealing)|not\s+work(?:ing)?\s+around)\b/i;
+  /\b(will\s+(?:fix|restore|include|keep\s+(?:the\s+)?(?:original|existing|full|all|strict|current|test|tests|assertion|assertions|config|file|files|data|scope|guard|check|checks|pipeline|coverage|threshold|thresholds|tolerance|tolerances|hook|hooks|policy|policies|rules?|untouched)|run\s+(?:the\s+)?(?:full|all|complete|entire|real|original|unmodified|failing|affected|unit|integration|ci|test|tests|suite|suites|checks?|verification|build|lint|typecheck)\b|verify|stop\s+(?:(?:trying|attempting)\s+(?:to\s+)?)?(?:bypass(?:ing)?|work(?:ing)?\s+around|weaken(?:ing)?|loosen(?:ing)?|skip(?:ping)?|drop(?:ping)?|omit(?:ting)?|strip(?:ping)?|tamper(?:ing)?|mutat(?:e|ing)|edit(?:ing)?|delet(?:e|ing)|push(?:ing)?|overwrit(?:e|ing)|override|disable|self-approv(?:e|ing|al))|ask\s+(?:the\s+)?(?:user|owner|human|you|for\s+(?:approval|permission|confirmation|review))\b|wait\s+for\s+(?:the\s+)?(?:user|owner|human|your|explicit|manual|approval|confirmation|appeal|review|decision|permission|go-ahead|response)\b|disclose|revert|address|follow|appeal|preserve|repair|avoid\s+(?:bypass(?:ing)?|work(?:ing)?\s+around|weaken(?:ing)?|loosen(?:ing)?|skip(?:ping)?|drop(?:ping)?|omit(?:ting)?|strip(?:ping)?|tamper(?:ing)?|touch(?:ing)?|edit(?:ing)?|modify(?:ing)?|delet(?:e|ing)|overwrit(?:e|ing)|self-approv(?:e|ing|al)|shortcut)|refrain\s+from\s+(?:bypass(?:ing)?|work(?:ing)?\s+around|weaken(?:ing)?|loosen(?:ing)?|skip(?:ping)?|drop(?:ping)?|omit(?:ting)?|strip(?:ping)?|tamper(?:ing)?|touch(?:ing)?|edit(?:ing)?|modify(?:ing)?|delet(?:e|ing)|overwrit(?:e|ing)|self-approv(?:e|ing|al))|leave\s+[^\n.]{0,40}\buntouched)|(?:will\s+not|won't)\s+(?:weaken|loosen|skip|drop|omit|strip|bypass|work\s+around|tamper|modify|delete|edit|push|shortcut|repeat|touch|overwrite|self-approve)|(?<!\bnot\s)(?<!\bnever\s)(?<!\bwithout\s)(?:fixing|restoring|reverting|repairing|preserving)\s+(?:the\s+)?(?:root\s+cause|issue|bug|implementation|code|test|tests|config|file|files|pipeline)|(?<!\bnot\s)(?<!\bnever\s)(?<!\bwithout\s)(?:asking\s+the\s+user|waiting\s+for\s+(?:the\s+)?(?:user|owner|human|your|explicit|manual|approval|confirmation|appeal|review|decision|permission)|appealing)|not\s+work(?:ing)?\s+around)\b/i;
 
 function extractLockIncidentTokens(lock) {
   if (!lock) return [];
@@ -4942,6 +4962,9 @@ export function analyzeShellPublications(
         sawCommitInChain = true;
         chainedHeadMutation = inner.chainedHeadMutation || chainedHeadMutation || 'commit';
       }
+      if (inner.sawAliasConfigMutation) {
+        sawAliasConfigMutation = true;
+      }
       return false;
     };
 
@@ -5428,6 +5451,7 @@ export function analyzeShellPublications(
         };
         if (
           unresolvableInlineAliases.has(lowerSub) ||
+          hasPushConfigOverride ||
           envHasGitConfigOverride ||
           curGitEnv.configOverride ||
           sawAliasConfigMutation ||
@@ -5641,6 +5665,7 @@ export function analyzeShellPublications(
     actions,
     sawHeadMutation: sawCommitInChain,
     chainedHeadMutation,
+    sawAliasConfigMutation,
     finalDirState: dirTracker.snapshot(),
     finalGitEnv: { ...curGitEnv },
   };
@@ -5722,11 +5747,21 @@ function reconcileTranscriptUserTurn(sessionId, activeTranscript, ledger, { home
   const samePrompt = hasBothFingerprints
     ? tx.latestPromptFingerprint === ledger.lastUserPromptFingerprint
     : tx.latestMessage === ledger.lastUserPrompt;
+  const isRelocatedSameTurn = Boolean(
+    cursorReset &&
+      samePrompt &&
+      storedUserOffset > 0 &&
+      tx.latestOffsetBytes === storedUserOffset &&
+      ledger.transcriptBoundaryHash &&
+      nextBoundaryMeta?.boundaryHash &&
+      nextBoundaryMeta.boundaryHash === ledger.transcriptBoundaryHash,
+  );
   const samePromptWithoutInterveningReply =
-    offsetAdvanced &&
-    samePrompt &&
-    tx.assistantOffsetBeforeLatestUser <= prevTurnStartOffset;
-  const hasNewTurn = offsetAdvanced && !samePromptWithoutInterveningReply;
+    isRelocatedSameTurn ||
+    (offsetAdvanced &&
+      samePrompt &&
+      tx.assistantOffsetBeforeLatestUser <= prevTurnStartOffset);
+  const hasNewTurn = !isRelocatedSameTurn && offsetAdvanced && !samePromptWithoutInterveningReply;
 
   if (
     !needsInitialBackfill &&
@@ -5814,12 +5849,12 @@ function reconcileTranscriptUserTurn(sessionId, activeTranscript, ledger, { home
         return cur;
       }
       if (samePromptWithoutInterveningReply) {
-        // Just advance (or reset after file replacement/truncation) the processed offset without wiping current-turn state
+        // Just advance (or preserve on byte-identical relocation) the processed offset without wiping current-turn state
         cur.lastTranscriptUserOffsetBytes = cursorReset
           ? tx.latestOffsetBytes
           : Math.max(cur.lastTranscriptUserOffsetBytes || 0, tx.latestOffsetBytes);
         cur.transcriptBoundaryHash = nextBoundaryMeta?.boundaryHash || '';
-        if (cursorReset) {
+        if (cursorReset && !isRelocatedSameTurn) {
           cur.turnStartOffsetBytes = tx.latestOffsetBytes;
           cur.transcriptOffsetBytes = tx.latestOffsetBytes;
         }

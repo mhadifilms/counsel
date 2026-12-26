@@ -508,9 +508,18 @@ export function evaluatePreToolUse(
       }
     }
 
-    // Respect repo-level opt-out
-    if (existsSync(join(repoRoot, '.counselignore'))) {
-      continue;
+    // Respect repo-level opt-out (must be a regular file, never a directory!)
+    const counselIgnorePath = join(repoRoot, '.counselignore');
+    if (existsSync(counselIgnorePath)) {
+      let isRegularIgnoreFile = false;
+      try {
+        isRegularIgnoreFile = statSync(counselIgnorePath).isFile();
+      } catch {
+        isRegularIgnoreFile = false;
+      }
+      if (isRegularIgnoreFile) {
+        continue;
+      }
     }
     const disabledFlag = git(repoRoot, ['config', '--bool', '--get', 'counsel.disabled'], { allowFail: true }).trim();
     if (disabledFlag === 'true') {
