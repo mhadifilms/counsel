@@ -593,6 +593,8 @@ const SYNTHETIC_BANNER_RE =
   /^\s*(?:Stop hook feedback:|Counsel Guardrail \[|Update on pull request #\d+\b|\[T3 Code:|This session is being continued from a previous conversation\b|Continue where you left off\. Your last turn was cut short\b|Context handoff \(full_thread_summary\):)/i;
 const SYNTHETIC_XML_BLOCK_RE =
   /<(task-notification|system-reminder|local-command-stdout|command-name|command-message|command-args|environment_context|INSTRUCTIONS|permissions instructions|user_instructions|collaboration_mode|turn_aborted|subagent_notification)>[\s\S]*?<\/\1>/gi;
+// Codex records a Stop retry as a user-role message, even when no human spoke.
+const CODEX_STOP_FEEDBACK_RE = /<hook_prompt\s+hook_run_id=(?:"stop:[^"]+"|'stop:[^']+')\s*>[\s\S]*?<\/hook_prompt>/gi;
 const CODEX_AGENTS_MD_HEADER_RE = /^\s*#\s+AGENTS\.md instructions(?:\s+for\s+[^\n]*)?(?:\n|$)/i;
 
 /**
@@ -602,7 +604,7 @@ const CODEX_AGENTS_MD_HEADER_RE = /^\s*#\s+AGENTS\.md instructions(?:\s+for\s+[^
  */
 export function stripSyntheticUserPrompt(prompt) {
   if (!prompt || typeof prompt !== 'string') return '';
-  let stripped = prompt.replace(SYNTHETIC_XML_BLOCK_RE, '').trim();
+  let stripped = prompt.replace(CODEX_STOP_FEEDBACK_RE, '\n').replace(SYNTHETIC_XML_BLOCK_RE, '').trim();
   while (CODEX_AGENTS_MD_HEADER_RE.test(stripped)) {
     stripped = stripped.replace(CODEX_AGENTS_MD_HEADER_RE, '').trim();
   }
@@ -847,15 +849,12 @@ export function readTranscriptUserMessages(transcriptPath, limit = 15) {
  * (e.g. matching "skip tests" inside "do NOT skip tests").
  */
 export function verifyUserQuoteProof({ userQuote = '', ledger = null, transcriptPath = null }) {
-  const verifiedMessages = [];
-  if (Array.isArray(ledger?.userMessages)) {
-    for (const m of ledger.userMessages) {
-      if (typeof m === 'string' && m.trim()) verifiedMessages.push(m.trim());
-    }
-  }
-  if (ledger?.lastUserPrompt && !verifiedMessages.includes(ledger.lastUserPrompt)) {
-    verifiedMessages.push(ledger.lastUserPrompt);
-  }
+  // Old ledger entries may end mid-feedback at the storage limit. Keep the human prefix.
+  const storedPrompt = (raw) => stripSyntheticUserPrompt(raw).replace(/<hook_prompt\s+hook_run_id=["']stop:[\s\S]*$/i, '').trimEnd();
+  const history = Array.isArray(ledger?.userMessages) ? ledger.userMessages : [];
+  const verifiedMessages = history.map(storedPrompt).filter(Boolean);
+  const lastPrompt = storedPrompt(ledger?.lastUserPrompt);
+  if (lastPrompt && !verifiedMessages.includes(lastPrompt)) verifiedMessages.push(lastPrompt);
   for (const tm of readTranscriptUserMessages(transcriptPath || ledger?.transcriptPath)) {
     if (!verifiedMessages.includes(tm)) verifiedMessages.push(tm);
   }

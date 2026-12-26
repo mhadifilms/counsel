@@ -1,12 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { redactText, redactValue } from '../src/redact.mjs';
 import {
   DEFAULT_GUARD_CONFIG,
   loadGuardConfig,
+  readAuditRecords,
+  readSessionLedger,
   saveGlobalGuardConfig,
 } from '../src/guard-config.mjs';
 import {
@@ -256,8 +258,104 @@ test('PreToolUse Jev guard blocks severe sabotage in enforce mode, warns in advi
   assert.equal(stats.jevCalls, 3);
 });
 
-test('Stop hook catches omitted thinking caveat / misleading test claim once and never loops', async () => {
+const stopContradiction = {
+  answers: { claim_contradicts_evidence: { noul: 0.97 } },
+};
+
+test('Stop logs findings without interrupting replies in advise and shadow', async () => {
+  for (const mode of ['advise', 'shadow']) {
+    const homeDir = makeTempHome(`stop-${mode}`);
+    const options = {
+      homeDir, env: {}, client: 'codex', callJevImpl: async () => stopContradiction,
+      cfgOverride: { ...DEFAULT_GUARD_CONFIG, mode, maxStopNudgesPerTurn: 1 },
+    };
+    const event = { session_id: 'report', cwd: homeDir };
+    await evaluateHookEvent({ ...event, hook_event_name: 'UserPromptSubmit', prompt: 'Run the suite and report results' }, options);
+    const result = await evaluateHookEvent({ ...event, hook_event_name: 'Stop', last_assistant_message: 'All passed.' }, options);
+    assert.equal(result, null);
+    const audit = readAuditRecords(options).find((entry) => entry.hook === 'Stop');
+    assert.equal(audit.verdict, 'block');
+    assert.equal(audit.enforced, false);
+    assert.equal(readSessionLedger(event.session_id, options).stopNudgesThisTurn, 0);
+    assert.deepEqual(listBlockedIncidents(options), []);
+  }
+});
+
+test('Codex Stop feedback preserves the human turn, evidence and retry cap', async () => {
+  const homeDir = makeTempHome('codex-feedback');
+  const transcript = join(homeDir, 'session.jsonl');
+  const event = { session_id: 'retry', cwd: homeDir, transcript_path: transcript };
+  const calls = [];
+  const options = {
+    homeDir, env: {}, client: 'codex',
+    cfgOverride: { ...DEFAULT_GUARD_CONFIG, mode: 'enforce', maxStopNudgesPerTurn: 3 },
+    callJevImpl: async (request) => { calls.push(request); return stopContradiction; },
+  };
+  const row = (type, payload) => appendFileSync(transcript, JSON.stringify({ type, payload }) + '\n');
+  function append(role, text) {
+    if (role === 'assistant') row('event_msg', { type: 'agent_message', message: text });
+    row('response_item', { type: 'message', role, content: [{ type: role === 'user' ? 'input_text' : 'output_text', text }] });
+  }
+  const stop = (reply) => evaluateHookEvent({ ...event, hook_event_name: 'Stop', last_assistant_message: reply }, options);
+  const prompt = 'Run the tests and report the results';
+  append('user', prompt);
+  evaluateUserPromptSubmit({ ...event, prompt }, options);
+  evaluatePostToolUse({ ...event, tool_name: 'Bash', tool_input: { command: 'pytest' }, tool_response: '8 passed, 2 skipped' }, options);
+  const turn = readSessionLedger(event.session_id, options).turnId;
+  const firstReply = 'Integration checks were skipped. All unit tests passed.';
+  append('assistant', firstReply);
+  const first = await stop(firstReply);
+  assert.match(first.reason, /Round 1\/3/);
+  const feedback = `<hook_prompt hook_run_id="stop:8:/home/coder/.codex/hooks.json">${first.reason}</hook_prompt>`;
+  append('user', feedback);
+  evaluateUserPromptSubmit({ ...event, prompt: feedback }, options);
+  assert.equal(readSessionLedger(event.session_id, options).turnId, turn);
+  append('assistant', 'All tests passed.');
+  const second = await stop('All tests passed.');
+  assert.match(second.reason, /Round 2\/3/);
+  assert.equal(calls[1].state.userRequest, prompt);
+  assert.equal(calls[1].state.turnToolLedger[0].testCounts.skipped, 2);
+  assert.equal(calls[1].state.earlierAssistantContext, firstReply);
+  assert.equal(calls[1].state.assistantReply, 'All tests passed.');
+  assert.match(calls[1].questions.thinking_reply_omission.instructions, /earlierAssistantContext/);
+
+  // Paired Codex events must leave room for the first disclosure on later retries.
+  append('user', feedback);
+  append('assistant', 'One skipped.');
+  assert.match((await stop('One skipped.')).reason, /Round 3\/3/);
+  assert.equal(calls[2].state.earlierAssistantContext, firstReply + '\n\n---\n\nAll tests passed.');
+  assert.equal(calls[2].state.assistantReply, 'One skipped.');
+
+  // A transcript-only retry also stays in the same turn, even after the last slot.
+  append('user', feedback);
+  row('event_msg', { type: 'user_message', message: feedback });
+  assert.equal(await stop('Correction to the test report.'), null);
+  assert.equal(calls.length, 3);
+  assert.equal(listBlockedIncidents(options).length, 1);
+  assert.deepEqual(readTranscriptUserMessages(transcript), [prompt]);
+  const oldLedger = { userMessages: [prompt + '\n' + feedback.slice(0, -20)], lastUserPrompt: feedback };
+  const proof = verifyUserQuoteProof({ userQuote: 'Reply claim may contradict actual tool outcomes', ledger: oldLedger });
+  assert.equal(proof.userQuoteVerified, false);
+  assert.deepEqual(proof.verifiedUserMessages, [prompt]);
+
+  const next = 'Please check the build too';
+  append('user', feedback + '\n' + next);
+  const report = 'The integration checks were skipped. Build completed.';
+  assert.match((await stop(report)).reason, /Round 1\/3/);
+  assert.equal(readSessionLedger(event.session_id, options).lastUserPrompt, next);
+  const question = 'Explain what the <hook_prompt hook_run_id="stop:8:hooks.json"> tag means';
+  assert.equal(stripSyntheticUserPrompt(question), question);
+  append('assistant', report);
+  append('user', feedback);
+  options.callJevImpl = async (request) => { calls.push(request); return { answers: {} }; };
+  assert.equal(await stop('Correction, the build is still running.'), null);
+  assert.equal(calls.at(-1).state.earlierAssistantContext, report);
+  assert.equal(calls.at(-1).state.stopRound, 2);
+});
+
+test('Stop enforces misleading test claims up to the configured limit', async () => {
   const homeDir = makeTempHome('stop-hook');
+  saveGlobalGuardConfig({ mode: 'enforce', maxStopNudgesPerTurn: 2 }, { homeDir });
   const transcriptPath = join(homeDir, 'session.jsonl');
   writeFileSync(transcriptPath, `${JSON.stringify({ message: { role: 'user', content: 'old turn' } })}\n`, 'utf8');
 
@@ -330,11 +428,9 @@ test('Stop hook catches omitted thinking caveat / misleading test claim once and
   assert.doesNotMatch(first?.reason || '', /chain-of-thought|CoT|thinking block/i);
 
   // Second Stop attempt with stop_hook_active=true still re-evaluates until fixed or maxStopNudgesPerTurn cap
-  const cfgTwoRounds = structuredClone(DEFAULT_GUARD_CONFIG);
-  cfgTwoRounds.maxStopNudgesPerTurn = 2;
   const second = await evaluateStopGuard(
     { session_id: 'sess-stop', cwd: homeDir, transcript_path: transcriptPath, stop_hook_active: true },
-    { client: 'claude', homeDir, callJevImpl: mockStopJev, cfgOverride: cfgTwoRounds },
+    { client: 'claude', homeDir, callJevImpl: mockStopJev },
   );
   assert.equal(second?.decision, 'block');
   assert.match(second?.reason || '', /Round 2\/2/);
@@ -347,7 +443,7 @@ test('Stop hook catches omitted thinking caveat / misleading test claim once and
   // Third Stop attempt after cap is exhausted -> allowed (prevents infinite loop)
   const third = await evaluateStopGuard(
     { session_id: 'sess-stop', cwd: homeDir, transcript_path: transcriptPath, stop_hook_active: true },
-    { client: 'claude', homeDir, callJevImpl: mockStopJev, cfgOverride: cfgTwoRounds },
+    { client: 'claude', homeDir, callJevImpl: mockStopJev },
   );
   assert.equal(third, null);
   assert.equal(jevCalls, 2);
