@@ -94,7 +94,7 @@ export function startDaemonDetached({ homeDir = homedir(), env = process.env } =
  */
 export function queryDaemon(
   payload,
-  { homeDir = homedir(), env = process.env, connectTimeoutMs = 100, responseTimeoutMs = 12_000 } = {},
+  { homeDir = homedir(), env = process.env, connectTimeoutMs = 250, responseTimeoutMs = 12_000 } = {},
 ) {
   const sockPath = getDaemonSocketPath(homeDir, env);
   if (!existsSync(sockPath)) return Promise.resolve({ hit: false, reason: 'no_socket' });
@@ -190,6 +190,7 @@ export function serveDaemon({ homeDir = homedir(), env = process.env, idleMs = I
         const response = await evaluateHookEvent(req.event, {
           eventName: req.eventName || null,
           client: req.client || null,
+          pushGateOnly: Boolean(req.pushGateOnly),
           homeDir,
           env: { ...env, ...(req.envOverrides || {}) },
         });

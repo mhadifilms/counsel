@@ -1200,6 +1200,24 @@ export async function diff({
   const wantVerify = Boolean(prePr || forceVerify || routing.shouldVerify);
   const prePrRoundsPath = join(dir, 'prepr-rounds.json');
   const priorPrePrRounds = prePr || rebuttal?.trim() ? readOptionalJson(prePrRoundsPath) || [] : [];
+  const lastPrePrRound = priorPrePrRounds.length > 0 ? priorPrePrRounds[priorPrePrRounds.length - 1] : null;
+  const nextPrePrRound = lastPrePrRound ? Number(lastPrePrRound.round || priorPrePrRounds.length) + 1 : 1;
+  const currentHeadSha = git(root, ['rev-parse', '--verify', '--quiet', 'HEAD'], { allowFail: true }).trim() || null;
+
+  // On Round 2+ re-verification, compute the incremental fix diff since the previous round's HEAD
+  // so the verifier focuses on verifying prior findings + newly introduced regressions instead of
+  // re-red-teaming the entire 10k-line branch from scratch forever!
+  let prevRoundHeadSha = null;
+  let incrementalDiff = '';
+  if (prePr && lastPrePrRound?.headSha && currentHeadSha && lastPrePrRound.headSha !== currentHeadSha) {
+    const prevExists = git(root, ['rev-parse', '--verify', '--quiet', `${lastPrePrRound.headSha}^{commit}`], {
+      allowFail: true,
+    }).trim();
+    if (prevExists) {
+      prevRoundHeadSha = lastPrePrRound.headSha;
+      incrementalDiff = git(root, ['diff', `${prevRoundHeadSha}..HEAD`], { allowFail: true });
+    }
+  }
 
   let verification = null;
   let finalAction = routing.action;
@@ -1214,6 +1232,9 @@ export async function diff({
       jevReasons: routing.reasons,
       contextGraph,
       diff: contextGraph.cleanDiff,
+      incrementalDiff,
+      prevRoundHeadSha,
+      round: nextPrePrRound,
       prePr: Boolean(prePr),
       rebuttal: rebuttal.trim(),
       priorRounds: priorPrePrRounds,
@@ -1223,14 +1244,20 @@ export async function diff({
     });
 
     if (verification.executed) {
+      const allFindings = Array.isArray(verification.findings) ? verification.findings : [];
+      const hasValidMinorOnlyFindings =
+        verification.verdict === 'CHANGES_NEEDED' &&
+        allFindings.length > 0 &&
+        allFindings.every((f) => f && typeof f === 'object' && f.severity === 'minor');
       if (prePr || rebuttal?.trim()) {
         const nextRounds = [
           ...priorPrePrRounds,
           {
-            round: priorPrePrRounds.length + 1,
+            round: nextPrePrRound,
+            headSha: currentHeadSha,
             verdict: verification.verdict,
             summary: verification.summary || '',
-            findings: verification.findings || [],
+            findings: allFindings,
             rebuttal: rebuttal.trim(),
             backend: verification.backend,
             timestamp: new Date().toISOString(),
@@ -1239,10 +1266,20 @@ export async function diff({
         writeAtomic(prePrRoundsPath, nextRounds);
       }
 
-      if (verification.verdict === 'CHANGES_NEEDED' && verification.findings?.length > 0) {
+      if (verification.verdict === 'PASS') {
+        if (finalAction === 'verify' || prePr) {
+          finalAction = 'proceed';
+        }
+      } else if (hasValidMinorOnlyFindings) {
+        if (finalAction === 'verify' || prePr) {
+          finalAction = 'proceed';
+          verification = { ...verification, verdict: 'PASS' };
+        }
+      } else if (verification.verdict === 'CHANGES_NEEDED') {
         finalAction = 'revise';
-      } else if (verification.verdict === 'PASS' && (finalAction === 'verify' || prePr)) {
-        finalAction = 'proceed';
+      } else {
+        // Fail closed on unknown, error, or malformed verifier verdicts — never mint an approval stamp.
+        finalAction = prePr || forceVerify ? 'verify_failed' : 'revise';
       }
     } else if (prePr || forceVerify) {
       finalAction = 'verify_failed';

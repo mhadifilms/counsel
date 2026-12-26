@@ -42,16 +42,17 @@ const __dirname = dirname(fileURLToPath(import.meta.url));
 const PKG_ROOT = resolve(__dirname, '..');
 
 function usage() {
-  console.log(`counsel v2.1.0 — Owner-Controlled Jev AI Guardrail, Back-and-Forth Appeals, /approve Precedents & Pre-PR Counsel
+  const scopes = [...VALID_SCOPES].join('|');
+  console.log(`counsel v2.2.0 — Owner-Controlled Jev AI Guardrail, Accountability Lock, Appeals, /approve Precedents & Pre-PR Counsel
 
 Usage:
   counsel init
-  counsel install-hooks [--guard-mode shadow|advise|enforce|off] [--scope smart|all] [--push-gate-only]
+  counsel install-hooks [--guard-mode shadow|advise|enforce|off] [--scope ${scopes}] [--push-gate-only]
   counsel hook [--event PreToolUse|PostToolUse|Stop|UserPromptSubmit] [--client codex|claude|antigravity]
   counsel approve [blockId] [--once|--session] [--teach|--no-teach] [--repo-scope] [--reject] [--note "..."]
   counsel guard status [--repo .]
   counsel guard mode <shadow|advise|enforce|off>
-  counsel guard scope <smart|all>
+  counsel guard scope <${scopes}>
   counsel guard pending
   counsel guard appeal <blockId> --reason "..." [--proof "..."] [--user-quote "..."] [--file a,b]
   counsel guard learned [list|remove <id>|clear]
@@ -269,7 +270,7 @@ async function runMcpServer({ defaultRepo, defaultVerifier }) {
         reply.result = {
           protocolVersion: msg.params?.protocolVersion || '2025-03-26',
           capabilities: { tools: {} },
-          serverInfo: { name: 'counsel', version: '2.1.0' },
+          serverInfo: { name: 'counsel', version: '2.2.0' },
         };
       } else if (msg.method === 'ping') {
         reply.result = {};
@@ -421,6 +422,7 @@ counsel install-hooks
       options: {
         client: { type: 'string' },
         event: { type: 'string' },
+        'push-gate-only': { type: 'boolean' },
       },
     });
     const chunks = [];
@@ -436,6 +438,7 @@ counsel install-hooks
     const response = await evaluateHookEvent(event, {
       eventName: values.event || null,
       client: values.client || null,
+      pushGateOnly: Boolean(values['push-gate-only']),
     });
     if (response) {
       process.stdout.write(`${JSON.stringify(response)}\n`);
@@ -620,7 +623,7 @@ counsel install-hooks
     if (sub === 'scope') {
       const target = subRest[0];
       if (!target || !VALID_SCOPES.has(target)) {
-        throw new Error(`Invalid guard scope "${target || ''}". Expected one of: smart, all.`);
+        throw new Error(`Invalid guard scope "${target || ''}". Expected one of: smart, all_writes, all.`);
       }
       const saved = saveGlobalGuardConfig({ scope: target });
       console.log(JSON.stringify({ saved: saved.path, scope: saved.config.scope }, null, 2));

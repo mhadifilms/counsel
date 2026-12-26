@@ -903,3 +903,167 @@ test('installHooks idempotently wires Codex, Claude (multi-account), and Antigra
   assert.equal(agyHooks['counsel-pre-push'].enabled, true);
   assert.equal(agyHooks['custom-user-hook'].enabled, true, 'Must preserve existing per-instance Antigravity hooks');
 });
+
+test('Pre-PR re-verification passes incremental fix diff, keeps monotonic round numbers past 5 rounds, and proceeds on minor-only findings', async (t) => {
+  const { dir, git } = makeTempRepo(t);
+  writeFileSync(join(dir, 'app.js'), 'export const x = 1;\n');
+  git('add', '.');
+  git('commit', '-qm', 'base');
+  git('branch', '-M', 'main');
+  git('checkout', '-b', 'feat-conv');
+  writeFileSync(join(dir, 'app.js'), 'export const x = 2;\n');
+  git('add', 'app.js');
+  git('commit', '-qm', 'round 1 change');
+
+  const seenCalls = [];
+  // Round 1: raises a major finding
+  const r1 = await diff({
+    repo: dir,
+    task: 'feat-conv',
+    base: 'main',
+    prePr: true,
+    verifier: 'codex',
+    evaluate: async () => ({
+      model: 'jev-fixture',
+      inputTokens: 100,
+      outputTokens: 0,
+      costUsd: 0.00001,
+      latencyMs: 20,
+      answers: mockDiffAnswers(),
+    }),
+    runVerifier: async (args) => {
+      seenCalls.push(args);
+      return {
+        executed: true,
+        backend: 'codex',
+        verdict: 'CHANGES_NEEDED',
+        summary: 'Major issue on x=2.',
+        findings: [
+          {
+            severity: 'major',
+            category: 'bug',
+            file: 'app.js',
+            line: 1,
+            title: 'x should be 3',
+            trigger: 'import x',
+            wrongOutcome: 'returns 2',
+            minimalFix: 'set x = 3',
+          },
+        ],
+      };
+    },
+  });
+  assert.equal(r1.action, 'revise');
+  assert.equal(seenCalls[0].round, 1);
+  assert.equal(seenCalls[0].incrementalDiff, '');
+
+  // Commit fix for Round 2
+  writeFileSync(join(dir, 'app.js'), 'export const x = 3;\n');
+  git('add', 'app.js');
+  git('commit', '-qm', 'fix x to 3');
+
+  // Round 2: returns minor-only finding -> Counsel proceeds & stamps HEAD, AND receives incremental diff!
+  const r2 = await diff({
+    repo: dir,
+    task: 'feat-conv',
+    base: 'main',
+    prePr: true,
+    verifier: 'codex',
+    evaluate: async () => ({
+      model: 'jev-fixture',
+      inputTokens: 100,
+      outputTokens: 0,
+      costUsd: 0.00001,
+      latencyMs: 20,
+      answers: mockDiffAnswers(),
+    }),
+    runVerifier: async (args) => {
+      seenCalls.push(args);
+      return {
+        executed: true,
+        backend: 'codex',
+        verdict: 'CHANGES_NEEDED',
+        summary: 'Minor nit only.',
+        findings: [
+          {
+            severity: 'minor',
+            category: 'docs',
+            file: 'app.js',
+            line: 1,
+            title: 'Consider adding JSDoc',
+            trigger: 'read file',
+            wrongOutcome: 'no comment',
+            minimalFix: 'optional comment',
+          },
+        ],
+      };
+    },
+  });
+  assert.equal(r2.action, 'proceed', 'Minor-only verifier findings must not block Pre-PR proceed');
+  assert.equal(seenCalls[1].round, 2);
+  assert.match(seenCalls[1].incrementalDiff, /-export const x = 2;/);
+  assert.match(seenCalls[1].incrementalDiff, /\+export const x = 3;/);
+
+  const reverifyPrompt = buildVerifierPrompt({
+    goal: 'Set x to 3',
+    contextGraph: { sourceFiles: ['app.js'] },
+    diff: 'full-diff',
+    incrementalDiff: seenCalls[1].incrementalDiff,
+    prevRoundHeadSha: seenCalls[1].prevRoundHeadSha,
+    round: 2,
+    prePr: true,
+    priorRounds: [{ round: 1, verdict: 'CHANGES_NEEDED', findings: [] }],
+  });
+  assert.match(reverifyPrompt, /Re-Verification Round 2/i);
+  assert.match(reverifyPrompt, /Do NOT move goalposts/i);
+  assert.match(reverifyPrompt, /Incremental Fix Diff Since Prior Round/i);
+
+  // Fail-closed: CHANGES_NEEDED with empty findings OR unknown/error verdict MUST NOT convert to proceed!
+  const emptyChanges = await diff({
+    repo: dir,
+    task: 'feat-conv-failclosed',
+    base: 'main',
+    prePr: true,
+    verifier: 'codex',
+    evaluate: async () => ({
+      model: 'jev-fixture',
+      inputTokens: 100,
+      outputTokens: 0,
+      costUsd: 0.00001,
+      latencyMs: 20,
+      answers: mockDiffAnswers(),
+    }),
+    runVerifier: async () => ({
+      executed: true,
+      backend: 'codex',
+      verdict: 'CHANGES_NEEDED',
+      summary: 'Refused without populated findings array.',
+      findings: [],
+    }),
+  });
+  assert.equal(emptyChanges.action, 'revise', 'CHANGES_NEEDED with empty findings must fail closed to revise');
+
+  const errorVerdict = await diff({
+    repo: dir,
+    task: 'feat-conv-failclosed',
+    base: 'main',
+    prePr: true,
+    verifier: 'codex',
+    evaluate: async () => ({
+      model: 'jev-fixture',
+      inputTokens: 100,
+      outputTokens: 0,
+      costUsd: 0.00001,
+      latencyMs: 20,
+      answers: mockDiffAnswers(),
+    }),
+    runVerifier: async () => ({
+      executed: true,
+      backend: 'codex',
+      verdict: 'ERROR',
+      summary: 'Malformed verdict.',
+      findings: [],
+    }),
+  });
+  assert.equal(errorVerdict.action, 'verify_failed', 'Unknown/error verdict must fail closed to verify_failed');
+});

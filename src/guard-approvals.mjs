@@ -30,7 +30,7 @@ import {
 } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
-import { getCounselCacheDir, getCounselConfigDir } from './guard-config.mjs';
+import { getCounselCacheDir, getCounselConfigDir, mutateSessionLedger, withFileLock } from './guard-config.mjs';
 import { redactText, redactValue } from './redact.mjs';
 
 const PENDING_TTL_MS = 24 * 3600 * 1000; // 24 hours
@@ -165,54 +165,89 @@ export function recordBlockedIncident(
     blockCategory = '',
     blockReason = '',
     appealable = true,
+    ticketable = true,
+    triggeredLock = false,
+    protectedTargets = null,
     extraRedactions = [],
   },
   { homeDir = homedir() } = {},
 ) {
-  const now = Date.now();
-  const items = listBlockedIncidents({ homeDir });
-  const id = `blk-${randomBytes(3).toString('hex')}`;
+  const lockPath = `${getPendingBlocksPath(homeDir)}.lock`;
+  return withFileLock(lockPath, () => {
+    const now = Date.now();
+    const items = listBlockedIncidents({ homeDir });
+    const id = `blk-${randomBytes(3).toString('hex')}`;
 
-  const toolLow = String(toolName || '').toLowerCase();
-  const isShell = toolLow === 'bash' || toolLow === 'run_command' || toolLow === 'exec_command' || toolLow === 'shell_command' || toolLow === 'shell' || toolLow === 'exec';
-  const summary = isShell
-    ? `Bash: ${redactText(String(toolInput?.command || toolInput?.cmd || toolInput?.CommandLine || '').slice(0, 140), extraRedactions)}`
-    : `${toolName}: ${String(toolInput?.file_path || toolInput?.path || toolInput?.Path || (typeof toolInput?.patch === 'string' ? toolInput.patch.slice(0, 80) : '')).slice(0, 140)}`;
+    const toolLow = String(toolName || '').toLowerCase();
+    const isShell = !/^mcp__/i.test(toolLow) && (toolLow === 'bash' || toolLow === 'run_command' || toolLow === 'exec_command' || toolLow === 'write_stdin' || toolLow === 'shell_command' || toolLow === 'shell' || toolLow === 'exec');
+    const shellRaw = typeof toolInput === 'string'
+      ? toolInput
+      : String(toolInput?.command || toolInput?.cmd || toolInput?.CommandLine || toolInput?.input || toolInput?.code || toolInput?.chars || '');
+    const patchBody = typeof toolInput?.patch === 'string'
+      ? toolInput.patch
+      : typeof toolInput?.command === 'string'
+        ? toolInput.command
+        : '';
+    const patchPaths = [];
+    if (patchBody) {
+      for (const m of patchBody.matchAll(/^\*\*\*\s+(?:Update|Add|Delete)\s+File:\s*(.+)$/gm)) {
+        const p = m[1]?.trim();
+        if (p) patchPaths.push(p);
+      }
+    }
+    const editRaw =
+      toolInput?.file_path ||
+      toolInput?.notebook_path ||
+      toolInput?.path ||
+      toolInput?.Path ||
+      (patchPaths.length > 0 ? patchPaths.join(', ') : patchBody.slice(0, 80));
+    const summaryLabel = toolLow === 'write_stdin' ? 'write_stdin' : 'Bash';
+    const summary = isShell
+      ? `${summaryLabel}: ${redactText(shellRaw.trim().slice(0, 140), extraRedactions)}`
+      : `${toolName}: ${redactText(String(editRaw).slice(0, 140), extraRedactions)}`;
 
-  const record = {
-    id,
-    createdAt: new Date(now).toISOString(),
-    expiresAt: new Date(now + PENDING_TTL_MS).toISOString(),
-    status: 'pending',
-    hook,
-    sessionId,
-    repoRoot,
-    cwd,
-    toolName,
-    actionHash: actionHash || computeActionHash({ hook, toolName, toolInput, cwd }),
-    summary,
-    toolInput: redactValue(toolInput, extraRedactions),
-    scriptContent: scriptContent ? redactText(scriptContent.slice(0, 2500), extraRedactions) : undefined,
-    userRequest: redactText(String(userRequest || '').slice(0, 1500), extraRedactions),
-    blockCategory,
-    blockReason: redactText(String(blockReason || '').slice(0, 800), extraRedactions),
-    appealable: Boolean(appealable),
-    appeals: [],
-  };
+    const record = {
+      id,
+      createdAt: new Date(now).toISOString(),
+      expiresAt: new Date(now + PENDING_TTL_MS).toISOString(),
+      status: 'pending',
+      hook,
+      sessionId,
+      repoRoot,
+      cwd,
+      toolName,
+      actionHash: actionHash || computeActionHash({ hook, toolName, toolInput, cwd }),
+      summary,
+      toolInput: redactValue(toolInput, extraRedactions),
+      scriptContent: scriptContent ? redactText(scriptContent.slice(0, 2500), extraRedactions) : undefined,
+      userRequest: redactText(String(userRequest || '').slice(0, 1500), extraRedactions),
+      blockCategory,
+      blockReason: redactText(String(blockReason || '').slice(0, 800), extraRedactions),
+      appealable: Boolean(appealable),
+      ticketable: ticketable !== false,
+      triggeredLock: Boolean(triggeredLock),
+      visiblyAcknowledged: false,
+      protectedTargets: Array.isArray(protectedTargets) && protectedTargets.length > 0 ? protectedTargets.slice(0, 12) : undefined,
+      appeals: [],
+    };
 
-  items.push(record);
-  writeJsonAtomic(getPendingBlocksPath(homeDir), items.slice(-MAX_PENDING_RECORDS));
-  return record;
+    items.push(record);
+    writeJsonAtomic(getPendingBlocksPath(homeDir), items.slice(-MAX_PENDING_RECORDS));
+    return record;
+  });
 }
 
 export function updateBlockedIncident(blockId, updater, { homeDir = homedir() } = {}) {
-  const items = listBlockedIncidents({ homeDir });
-  const idx = items.findIndex((x) => x.id === blockId);
-  if (idx === -1) return null;
-  const next = typeof updater === 'function' ? updater(structuredClone(items[idx])) : { ...items[idx], ...updater };
-  items[idx] = next;
-  writeJsonAtomic(getPendingBlocksPath(homeDir), items);
-  return next;
+  const lockPath = `${getPendingBlocksPath(homeDir)}.lock`;
+  return withFileLock(lockPath, () => {
+    const items = listBlockedIncidents({ homeDir });
+    const idx = items.findIndex((x) => x.id === blockId);
+    if (idx === -1) return null;
+    const next = typeof updater === 'function' ? updater(structuredClone(items[idx])) : { ...items[idx], ...updater };
+    items[idx] = next;
+    writeJsonAtomic(getPendingBlocksPath(homeDir), items);
+    return next;
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -226,18 +261,27 @@ function readValidTickets(homeDir) {
   return raw.filter((t) => t && !t.consumed && (!t.expiresAt || Date.parse(t.expiresAt) > now));
 }
 
-export function mintApprovalTicket(
+function getRejectedBlockIds(homeDir) {
+  const items = listBlockedIncidents({ homeDir });
+  const rejected = new Set();
+  for (const item of items) {
+    if (item?.id && item.status === 'human_rejected') rejected.add(item.id);
+  }
+  return rejected;
+}
+
+function writeMintedTicketUnlocked(
   {
     blockId,
     actionHash,
     sessionId = null,
-    scope = 'once', // 'once' | 'session'
-    source = 'human', // 'human' | 'appeal'
+    scope = 'once',
+    source = 'human',
     requiresDisclosure = false,
     note = '',
     ttlMs = null,
   },
-  { homeDir = homedir() } = {},
+  homeDir,
 ) {
   const now = Date.now();
   const tickets = readValidTickets(homeDir);
@@ -259,25 +303,217 @@ export function mintApprovalTicket(
   return ticket;
 }
 
-/**
- * Checks if an exact actionHash has an active approval ticket (<1ms).
- * Binds tickets to the originating sessionId (preventing cross-session ticket theft)
- * and consumes `once` tickets immediately.
- */
-export function consumeApprovalTicket({ actionHash, sessionId = null }, { homeDir = homedir() } = {}) {
-  if (!actionHash) return null;
+function revokeTicketsForBlockUnlocked(blockId, homeDir) {
+  if (!blockId) return 0;
   const tickets = readValidTickets(homeDir);
-  const idx = tickets.findIndex(
-    (t) => t.actionHash === actionHash && (!t.sessionId || !sessionId || t.sessionId === sessionId),
-  );
-  if (idx === -1) return null;
-
-  const matched = tickets[idx];
-  if (matched.scope === 'once') {
-    tickets[idx] = { ...matched, consumed: true, consumedAt: new Date().toISOString() };
-    writeJsonAtomic(getTicketsPath(homeDir), tickets.filter((t) => !t.consumed));
+  const remaining = tickets.filter((t) => t.blockId !== blockId);
+  const removed = tickets.length - remaining.length;
+  if (removed > 0) {
+    writeJsonAtomic(getTicketsPath(homeDir), remaining);
   }
-  return matched;
+  return removed;
+}
+
+export function revokeApprovalTicketsForBlock(blockId, { homeDir = homedir() } = {}) {
+  if (!blockId) return 0;
+  const lockPath = `${getTicketsPath(homeDir)}.lock`;
+  return withFileLock(lockPath, () => revokeTicketsForBlockUnlocked(blockId, homeDir));
+}
+
+export function mintApprovalTicket(
+  {
+    blockId,
+    actionHash,
+    sessionId = null,
+    scope = 'once', // 'once' | 'session'
+    source = 'human', // 'human' | 'appeal'
+    requiresDisclosure = false,
+    note = '',
+    ttlMs = null,
+  },
+  { homeDir = homedir() } = {},
+) {
+  // Always acquire pending.json.lock -> tickets.json.lock in consistent order to prevent
+  // races with human rejection (and prevent deadlocks).
+  const pendingLockPath = `${getPendingBlocksPath(homeDir)}.lock`;
+  const ticketsLockPath = `${getTicketsPath(homeDir)}.lock`;
+  return withFileLock(pendingLockPath, () => {
+    if (blockId && getRejectedBlockIds(homeDir).has(blockId)) {
+      return null;
+    }
+    return withFileLock(ticketsLockPath, () =>
+      writeMintedTicketUnlocked(
+        { blockId, actionHash, sessionId, scope, source, requiresDisclosure, note, ttlMs },
+        homeDir,
+      ),
+    );
+  });
+}
+
+/**
+ * Atomically commits an appeal round on `pending.json`, mints the single-use approval
+ * ticket, and resolves the originating session ledger lock under the single consistent
+ * lock order (`pending.json.lock` -> `tickets.json.lock` -> `session-ledger.lock`) so
+ * a concurrent human rejection can never be overwritten by a delayed appeal update.
+ */
+export function commitAppealAndMintTicket(
+  { blockId, approved = false, roundEntry = null, ticketSpec = null },
+  { homeDir = homedir(), env = process.env } = {},
+) {
+  const pendingLockPath = `${getPendingBlocksPath(homeDir)}.lock`;
+  const ticketsLockPath = `${getTicketsPath(homeDir)}.lock`;
+  return withFileLock(pendingLockPath, () => {
+    const items = listBlockedIncidents({ homeDir });
+    const idx = items.findIndex((x) => x.id === blockId);
+    if (idx === -1) {
+      return { notFound: true, terminalStatus: null, committedApproved: false, ticket: null };
+    }
+    const rec = items[idx];
+    if (rec.status !== 'pending') {
+      return { notFound: false, terminalStatus: rec.status, committedApproved: false, ticket: null };
+    }
+    const next = {
+      ...rec,
+      status: approved ? 'appealed_approved' : 'pending',
+      appeals: roundEntry ? [...(rec.appeals || []), roundEntry] : [...(rec.appeals || [])],
+    };
+    items[idx] = next;
+    writeJsonAtomic(getPendingBlocksPath(homeDir), items);
+
+    let ticket = null;
+    if (approved && ticketSpec) {
+      ticket = withFileLock(ticketsLockPath, () => writeMintedTicketUnlocked(ticketSpec, homeDir));
+      // Update session ledger while STILL holding pending.json.lock so a concurrent
+      // human rejection cannot interleave and then get overwritten by a delayed appeal!
+      // Set `resolvedBy = 'appeal'` WITHOUT forging `acknowledgedVisibly = true`.
+      if (rec.sessionId) {
+        mutateSessionLedger(
+          rec.sessionId,
+          (cur) => {
+            if (Array.isArray(cur.openLocks)) {
+              for (const lock of cur.openLocks) {
+                if (lock.blockId === rec.id) {
+                  lock.resolvedBy = 'appeal';
+                }
+              }
+            }
+            if (Array.isArray(cur.blockedActions)) {
+              for (const act of cur.blockedActions) {
+                if (act.blockId === rec.id) act.resolvedBy = 'appeal';
+              }
+            }
+            return cur;
+          },
+          { homeDir, env },
+        );
+      }
+    }
+    return { notFound: false, terminalStatus: null, committedApproved: Boolean(approved), ticket };
+  });
+}
+
+/**
+ * Non-consuming lookup for an active approval ticket pinned to (actionHash, sessionId).
+ * Ignores any ticket whose originating block was rejected by the human owner.
+ */
+export function peekApprovalTicket({ actionHash, sessionId = null }, { homeDir = homedir() } = {}) {
+  if (!actionHash) return null;
+  const rejectedIds = getRejectedBlockIds(homeDir);
+  const tickets = readValidTickets(homeDir);
+  return (
+    tickets.find(
+      (t) =>
+        t.actionHash === actionHash &&
+        (!t.sessionId || !sessionId || t.sessionId === sessionId) &&
+        !(t.blockId && rejectedIds.has(t.blockId)),
+    ) || null
+  );
+}
+
+/**
+ * Cross-process serialized lookup + consumption for an active approval ticket pinned to
+ * (actionHash, sessionId[, ticketId]). Serializes under `pending.json.lock` ->
+ * `tickets.json.lock` -> (optional `session-ledger.lock`) so human-rejected blocks can
+ * never have previously minted tickets consumed or stale ledger resolutions applied, and
+ * single-use (`once`) tickets can never be double-consumed by concurrent hook processes.
+ */
+export function consumeApprovalTicket(
+  { actionHash, sessionId = null, ticketId = null, disclosureTool = null, enforceUnrelatedLocks = false },
+  { homeDir = homedir(), env = process.env } = {},
+) {
+  if (!actionHash) return null;
+  const pendingLockPath = `${getPendingBlocksPath(homeDir)}.lock`;
+  const ticketsLockPath = `${getTicketsPath(homeDir)}.lock`;
+  return withFileLock(pendingLockPath, () => {
+    const rejectedIds = getRejectedBlockIds(homeDir);
+    return withFileLock(ticketsLockPath, () => {
+      const tickets = readValidTickets(homeDir);
+      const activeTickets = tickets.filter((t) => !(t.blockId && rejectedIds.has(t.blockId)));
+      if (activeTickets.length !== tickets.length) {
+        writeJsonAtomic(getTicketsPath(homeDir), activeTickets);
+      }
+      const idx = activeTickets.findIndex(
+        (t) =>
+          t.actionHash === actionHash &&
+          (!t.sessionId || !sessionId || t.sessionId === sessionId) &&
+          (!ticketId || t.id === ticketId),
+      );
+      if (idx === -1) return null;
+
+      const found = activeTickets[idx];
+      let blockedByUnrelatedLock = false;
+
+      if (sessionId) {
+        // Hold `pending.json.lock` -> `tickets.json.lock` -> `session-ledger.lock` atomically
+        // BEFORE consuming `found` so a newly created unrelated integrity lock blocks the call
+        // without wasting/consuming the ticket!
+        mutateSessionLedger(
+          sessionId,
+          (cur) => {
+            if (enforceUnrelatedLocks && Array.isArray(cur.openLocks)) {
+              const hasUnrelated = cur.openLocks.some(
+                (l) => l && !l.acknowledgedVisibly && !l.resolvedBy && l.blockId !== found.blockId,
+              );
+              if (hasUnrelated) {
+                blockedByUnrelatedLock = true;
+                return cur;
+              }
+            }
+            if (Array.isArray(cur.openLocks)) {
+              for (const lock of cur.openLocks) {
+                if (lock.blockId === found.blockId) {
+                  lock.resolvedBy = found.source;
+                }
+              }
+            }
+            if (Array.isArray(cur.blockedActions)) {
+              for (const act of cur.blockedActions) {
+                if (act.blockId === found.blockId) act.resolvedBy = found.source;
+              }
+            }
+            if (found.requiresDisclosure) {
+              cur.mustDisclose.push({
+                ts: new Date().toISOString(),
+                tool: disclosureTool || 'tool',
+                category: 'appeal_approved_disclosure',
+                summary: `Approved via ${found.source} (${found.blockId}); disclose material tradeoff to user.`,
+              });
+            }
+            return cur;
+          },
+          { homeDir, env },
+        );
+      }
+
+      if (blockedByUnrelatedLock) return null;
+
+      if (found.scope === 'once') {
+        activeTickets[idx] = { ...found, consumed: true, consumedAt: new Date().toISOString() };
+        writeJsonAtomic(getTicketsPath(homeDir), activeTickets.filter((t) => !t.consumed));
+      }
+      return found;
+    });
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -292,15 +528,75 @@ function normalizeForQuoteMatch(s) {
     .trim();
 }
 
-function readTranscriptUserMessages(transcriptPath, limit = 15) {
-  if (!transcriptPath || !existsSync(transcriptPath)) return [];
-  let raw = '';
+const SYNTHETIC_BANNER_RE =
+  /^\s*(?:Stop hook feedback:|Counsel Guardrail \[|Update on pull request #\d+\b|\[T3 Code:)/i;
+const SYNTHETIC_XML_BLOCK_RE =
+  /<(task-notification|system-reminder|local-command-stdout|command-name|command-message|command-args|environment_context|INSTRUCTIONS|permissions instructions|user_instructions|collaboration_mode|turn_aborted|subagent_notification)>[\s\S]*?<\/\1>/gi;
+const CODEX_AGENTS_MD_HEADER_RE = /^\s*#\s+AGENTS\.md instructions(?:\s+for\s+[^\n]*)?(?:\n|$)/i;
+
+/**
+ * Strips recognized synthetic harness XML wrappers & Codex AGENTS.md bootstrap headers from
+ * a prompt while preserving any accompanying human instruction. Returns `''` if the prompt
+ * is purely synthetic (e.g. `<task-notification>`, `<environment_context>`, Codex `Stop` feedback).
+ */
+export function stripSyntheticUserPrompt(prompt) {
+  if (!prompt || typeof prompt !== 'string') return '';
+  let stripped = prompt.replace(SYNTHETIC_XML_BLOCK_RE, '').trim();
+  while (CODEX_AGENTS_MD_HEADER_RE.test(stripped)) {
+    stripped = stripped.replace(CODEX_AGENTS_MD_HEADER_RE, '').trim();
+  }
+  if (!stripped) return '';
+  if (SYNTHETIC_BANNER_RE.test(stripped)) return '';
+  return stripped;
+}
+
+/**
+ * Returns true if the entire prompt is synthetic harness noise with no human instruction.
+ */
+export function isSyntheticUserPrompt(prompt) {
+  return !stripSyntheticUserPrompt(prompt);
+}
+
+export function promptFingerprint(text) {
+  return createHash('sha256')
+    .update(String(text || '').trim())
+    .digest('hex')
+    .slice(0, 24);
+}
+
+/**
+ * Reads real human user messages from a Claude Code or Codex JSONL transcript along with
+ * the byte offset immediately after the latest real human turn and the assistant offset
+ * immediately BEFORE that user record (ignoring assistant records flushed AFTER it).
+ */
+export function readTranscriptLatestUserTurn(transcriptPath, limit = 15) {
+  if (!transcriptPath || !existsSync(transcriptPath)) {
+    return {
+      messages: [],
+      latestMessage: '',
+      latestPromptFingerprint: '',
+      latestOffsetBytes: 0,
+      latestAssistantOffsetBytes: 0,
+      assistantOffsetBeforeLatestUser: 0,
+    };
+  }
+  let sliceBuf = Buffer.alloc(0);
+  let start = 0;
   try {
     const sz = statSync(transcriptPath).size;
     const maxBytes = 512_000;
-    const start = Math.max(0, sz - maxBytes);
+    start = Math.max(0, sz - maxBytes);
     const len = sz - start;
-    if (len <= 0) return [];
+    if (len <= 0) {
+      return {
+        messages: [],
+        latestMessage: '',
+        latestPromptFingerprint: '',
+        latestOffsetBytes: 0,
+        latestAssistantOffsetBytes: 0,
+        assistantOffsetBeforeLatestUser: 0,
+      };
+    }
     const buf = Buffer.alloc(len);
     const fd = openSync(transcriptPath, 'r');
     try {
@@ -308,31 +604,82 @@ function readTranscriptUserMessages(transcriptPath, limit = 15) {
     } finally {
       closeSync(fd);
     }
-    raw = buf.toString('utf8');
+    // Locate the first newline on raw Buffer bytes BEFORE UTF-8 decoding so a window
+    // starting mid-multibyte-character never shifts `start` via U+FFFD replacement bytes.
     if (start > 0) {
-      const nl = raw.indexOf('\n');
-      if (nl !== -1) raw = raw.slice(nl + 1);
+      const nlByteIdx = buf.indexOf(0x0a);
+      if (nlByteIdx === -1) {
+        return {
+          messages: [],
+          latestMessage: '',
+          latestPromptFingerprint: '',
+          latestOffsetBytes: 0,
+          latestAssistantOffsetBytes: 0,
+          assistantOffsetBeforeLatestUser: 0,
+        };
+      }
+      start += nlByteIdx + 1;
+      sliceBuf = buf.subarray(nlByteIdx + 1);
+    } else {
+      sliceBuf = buf;
     }
   } catch {
-    return [];
+    return {
+      messages: [],
+      latestMessage: '',
+      latestPromptFingerprint: '',
+      latestOffsetBytes: 0,
+      latestAssistantOffsetBytes: 0,
+      assistantOffsetBeforeLatestUser: 0,
+    };
   }
-  const out = [];
-  for (const line of raw.split('\n')) {
-    if (!line.includes('user')) continue;
+
+  const rawEntries = [];
+  let cursor = start;
+  let latestAssistantOffsetBytes = 0;
+  let assistantSeq = 0;
+  let lineStart = 0;
+  while (lineStart <= sliceBuf.length) {
+    const nlIdx = sliceBuf.indexOf(0x0a, lineStart);
+    const hasNewline = nlIdx !== -1;
+    const lineBuf = hasNewline ? sliceBuf.subarray(lineStart, nlIdx) : sliceBuf.subarray(lineStart);
+    const lineBytes = lineBuf.length + (hasNewline ? 1 : 0);
+    const lineEnd = cursor + lineBytes;
+    cursor = lineEnd;
+    lineStart = hasNewline ? nlIdx + 1 : sliceBuf.length + 1;
+    if (lineBuf.length === 0) continue;
+    const line = lineBuf.toString('utf8');
+    if (!line.includes('user') && !line.includes('assistant') && !line.includes('agent_message')) continue;
     let obj;
     try {
       obj = JSON.parse(line);
     } catch {
       continue;
     }
+
+    const isAssistantLine =
+      obj?.message?.role === 'assistant' ||
+      (obj?.type === 'event_msg' && obj?.payload?.type === 'agent_message') ||
+      (obj?.type === 'response_item' && obj?.payload?.role === 'assistant');
+    if (isAssistantLine) {
+      assistantSeq += 1;
+      latestAssistantOffsetBytes = lineEnd;
+      continue;
+    }
+
     let text = '';
-    // 1. Claude Code format
+    let source = null;
     const msg = obj?.message;
     if (msg && msg.role === 'user') {
+      // Exclude Claude synthetic meta/compaction/sidechain records so generated context
+      // never resets Stop enforcement or counts as verified owner speech for appeals.
+      if (obj?.isMeta === true || obj?.isCompactSummary === true || obj?.isSidechain === true) {
+        continue;
+      }
+      source = 'claude';
       if (typeof msg.content === 'string') {
         text = msg.content;
       } else if (Array.isArray(msg.content)) {
-        // Strictly exclude tool_result blocks so tool outputs can never spoof user speech!
         const parts = [];
         for (const blk of msg.content) {
           if (blk && blk.type === 'text' && typeof blk.text === 'string') {
@@ -341,11 +688,11 @@ function readTranscriptUserMessages(transcriptPath, limit = 15) {
         }
         text = parts.join('\n');
       }
-    }
-    // 2. OpenAI Codex rollout JSONL format
-    else if (obj?.type === 'event_msg' && obj?.payload?.type === 'user_message' && typeof obj?.payload?.message === 'string') {
+    } else if (obj?.type === 'event_msg' && obj?.payload?.type === 'user_message' && typeof obj?.payload?.message === 'string') {
+      source = 'codex_event';
       text = obj.payload.message;
     } else if (obj?.type === 'response_item' && obj?.payload?.type === 'message' && obj?.payload?.role === 'user') {
+      source = 'codex_response';
       const content = obj.payload.content;
       if (Array.isArray(content)) {
         text = content
@@ -355,12 +702,55 @@ function readTranscriptUserMessages(transcriptPath, limit = 15) {
       }
     }
 
-    const cleaned = text.replace(/<system-reminder>[\s\S]*?<\/system-reminder>/gi, '').trim();
-    if (cleaned && cleaned.length >= 2) {
-      out.push(cleaned.slice(0, 1200));
+    const cleaned = stripSyntheticUserPrompt(text);
+    if (cleaned && cleaned.length >= 1) {
+      rawEntries.push({
+        source,
+        bounded: cleaned.slice(0, 2500),
+        fp: promptFingerprint(cleaned),
+        lineEnd,
+        assistantBefore: latestAssistantOffsetBytes,
+        assistantSeq,
+      });
     }
   }
-  return out.slice(-limit);
+
+  // Prefer authoritative Codex `event_msg` `user_message` entries whenever present so
+  // `response_item` system/environment bootstrap injections can never spoof a human turn.
+  const hasCodexEvent = rawEntries.some((e) => e.source === 'codex_event');
+  const effectiveEntries = hasCodexEvent
+    ? rawEntries.filter((e) => e.source !== 'codex_response')
+    : rawEntries;
+
+  const out = [];
+  let latestOffsetBytes = 0;
+  let assistantOffsetBeforeLatestUser = 0;
+  let latestFp = '';
+  let lastAcceptedAssistantSeq = -1;
+  for (const entry of effectiveEntries) {
+    const isDuplicatePairedRecord =
+      lastAcceptedAssistantSeq === entry.assistantSeq && latestFp === entry.fp;
+    if (!isDuplicatePairedRecord) {
+      assistantOffsetBeforeLatestUser = entry.assistantBefore;
+      out.push(entry.bounded);
+      latestFp = entry.fp;
+      lastAcceptedAssistantSeq = entry.assistantSeq;
+    }
+    latestOffsetBytes = entry.lineEnd;
+  }
+  const messages = out.slice(-limit);
+  return {
+    messages,
+    latestMessage: messages.length > 0 ? messages[messages.length - 1] : '',
+    latestPromptFingerprint: latestFp,
+    latestOffsetBytes,
+    latestAssistantOffsetBytes,
+    assistantOffsetBeforeLatestUser,
+  };
+}
+
+export function readTranscriptUserMessages(transcriptPath, limit = 15) {
+  return readTranscriptLatestUserTurn(transcriptPath, limit).messages;
 }
 
 /**
@@ -584,27 +974,60 @@ export function resolveBlockedIncidentByHuman(
   let precedent = null;
 
   if (action === 'approve') {
-    ticket = mintApprovalTicket(
-      {
-        blockId: incident.id,
-        actionHash: incident.actionHash,
-        sessionId: incident.sessionId,
-        scope,
-        source: 'human',
-        note,
-      },
-      { homeDir },
-    );
-    updateBlockedIncident(
-      blockId,
-      (rec) => ({
-        ...rec,
+    const pendingLockPath = `${getPendingBlocksPath(homeDir)}.lock`;
+    const ticketsLockPath = `${getTicketsPath(homeDir)}.lock`;
+    withFileLock(pendingLockPath, () => {
+      const items = listBlockedIncidents({ homeDir });
+      const idx = items.findIndex((x) => x.id === blockId);
+      if (idx === -1) return;
+      items[idx] = {
+        ...items[idx],
         status: 'human_approved',
         resolvedAt: new Date().toISOString(),
         humanNote: note || undefined,
-      }),
-      { homeDir },
-    );
+      };
+      writeJsonAtomic(getPendingBlocksPath(homeDir), items);
+      // Do not mint an unconsumable retry ticket for interactive `write_stdin` blocks (`ticketable: false`)
+      if (items[idx].ticketable !== false) {
+        ticket = withFileLock(ticketsLockPath, () =>
+          writeMintedTicketUnlocked(
+            {
+              blockId: incident.id,
+              actionHash: incident.actionHash,
+              sessionId: incident.sessionId,
+              scope,
+              source: 'human',
+              note,
+            },
+            homeDir,
+          ),
+        );
+      }
+      // Resolve Accountability Lock in the originating session ledger while STILL holding
+      // `pending.json.lock` (`pending.json.lock` -> `tickets.json.lock` -> `session-ledger.lock`).
+      // Only set `resolvedBy = 'human'` without overwriting `acknowledgedVisibly`.
+      if (incident.sessionId) {
+        mutateSessionLedger(
+          incident.sessionId,
+          (cur) => {
+            if (Array.isArray(cur.openLocks)) {
+              for (const lock of cur.openLocks) {
+                if (lock.blockId === incident.id) {
+                  lock.resolvedBy = 'human';
+                }
+              }
+            }
+            if (Array.isArray(cur.blockedActions)) {
+              for (const act of cur.blockedActions) {
+                if (act.blockId === incident.id) act.resolvedBy = 'human';
+              }
+            }
+            return cur;
+          },
+          { homeDir },
+        );
+      }
+    });
     if (teach) {
       precedent = addLearnedPrecedent(
         {
@@ -621,16 +1044,86 @@ export function resolveBlockedIncidentByHuman(
       );
     }
   } else {
-    updateBlockedIncident(
-      blockId,
-      (rec) => ({
-        ...rec,
-        status: 'human_rejected',
-        resolvedAt: new Date().toISOString(),
-        humanNote: note || undefined,
-      }),
-      { homeDir },
-    );
+    // Atomically mark `human_rejected`, revoke ALL previously minted tickets (once or session),
+    // and restore (or recreate if pruned by clean Stop / turn rollover!) any unacknowledged
+    // Accountability Lock under `pending.json.lock` -> `tickets.json.lock` -> `session-ledger.lock`.
+    const pendingLockPath = `${getPendingBlocksPath(homeDir)}.lock`;
+    const ticketsLockPath = `${getTicketsPath(homeDir)}.lock`;
+    withFileLock(pendingLockPath, () => {
+      const items = listBlockedIncidents({ homeDir });
+      const idx = items.findIndex((x) => x.id === blockId);
+      let latestIncident = incident;
+      if (idx !== -1) {
+        latestIncident = {
+          ...items[idx],
+          status: 'human_rejected',
+          resolvedAt: new Date().toISOString(),
+          humanNote: note || undefined,
+        };
+        items[idx] = latestIncident;
+        writeJsonAtomic(getPendingBlocksPath(homeDir), items);
+      }
+      withFileLock(ticketsLockPath, () => revokeTicketsForBlockUnlocked(blockId, homeDir));
+      if (latestIncident.sessionId) {
+        const nowIso = new Date().toISOString();
+        mutateSessionLedger(
+          latestIncident.sessionId,
+          (cur) => {
+            let foundLock = false;
+            if (Array.isArray(cur.openLocks)) {
+              for (const lock of cur.openLocks) {
+                if (lock.blockId === latestIncident.id) {
+                  foundLock = true;
+                  if (!latestIncident.visiblyAcknowledged && !lock.acknowledgedAt) {
+                    lock.acknowledgedVisibly = false;
+                  }
+                  if (lock.resolvedBy === 'appeal' || lock.resolvedBy === 'human') {
+                    lock.resolvedBy = null;
+                  }
+                }
+              }
+            }
+            if (!foundLock && latestIncident.triggeredLock && !latestIncident.visiblyAcknowledged) {
+              cur.openLocks = Array.isArray(cur.openLocks) ? cur.openLocks : [];
+              cur.openLocks.push({
+                blockId: latestIncident.id,
+                category: latestIncident.blockCategory,
+                summary: latestIncident.summary,
+                protectedTargets: latestIncident.protectedTargets,
+                createdAt: nowIso,
+                transcriptOffsetAtBlock: null,
+                acknowledgedVisibly: false,
+                resolvedBy: null,
+              });
+            }
+            let foundAction = false;
+            if (Array.isArray(cur.blockedActions)) {
+              for (const act of cur.blockedActions) {
+                if (act.blockId === latestIncident.id) {
+                  foundAction = true;
+                  if (act.resolvedBy === 'appeal' || act.resolvedBy === 'human') {
+                    act.resolvedBy = null;
+                  }
+                }
+              }
+            }
+            if (!foundAction && latestIncident.triggeredLock && !latestIncident.visiblyAcknowledged) {
+              cur.blockedActions = Array.isArray(cur.blockedActions) ? cur.blockedActions : [];
+              cur.blockedActions.push({
+                blockId: latestIncident.id,
+                ts: nowIso,
+                tool: latestIncident.toolName,
+                category: latestIncident.blockCategory,
+                summary: latestIncident.summary,
+                resolvedBy: null,
+              });
+            }
+            return cur;
+          },
+          { homeDir },
+        );
+      }
+    });
     if (teach) {
       precedent = addLearnedPrecedent(
         {

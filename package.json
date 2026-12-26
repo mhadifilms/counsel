@@ -1,6 +1,6 @@
 {
   "name": "counsel",
-  "version": "2.1.0",
+  "version": "2.2.0",
   "description": "Owner-controlled TypeSafe Jev (System One) AI guardrail, live anti-sabotage monitor, appeal & /approve learning loop, idea-phase debate, and fresh-context pre-PR counsel across Claude Code, Codex, and Antigravity.",
   "license": "MIT",
   "type": "module",
