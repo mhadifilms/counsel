@@ -1829,12 +1829,63 @@ export function isStandaloneCounselAppealCli(cmd, cwd = process.cwd()) {
   return isStandaloneCounselRecoveryCli(cmd, cwd, false);
 }
 
+function isSafeReadOnlyPipeStage(stage) {
+  const tokens = tokenizeSegment(stage);
+  if (tokens.length === 0) return false;
+  const bin = tokens[0];
+  if (!['cat', 'wc', 'head', 'tail', 'cut'].includes(bin)) return false;
+  const args = tokens.slice(1);
+  if (bin === 'cat') {
+    return args.every((a) => /^-[nbvseEtTAu]+$/.test(a));
+  }
+  if (bin === 'wc') {
+    return args.every((a) => /^-[lwcLm]+$/.test(a));
+  }
+  if (bin === 'head' || bin === 'tail') {
+    for (let i = 0; i < args.length; i += 1) {
+      const a = args[i];
+      if (/^-\d+$/.test(a) || /^-(?:n|c)\+?\d+$/.test(a) || /^--(?:lines|bytes)=\+?\d+$/.test(a)) continue;
+      if ((a === '-n' || a === '-c' || a === '--lines' || a === '--bytes') && i + 1 < args.length && /^\+?\d+$/.test(args[i + 1])) {
+        i += 1;
+        continue;
+      }
+      return false;
+    }
+    return true;
+  }
+  if (bin === 'cut') {
+    if (args.length === 0) return false;
+    for (let i = 0; i < args.length; i += 1) {
+      const a = args[i];
+      if (a === '-s' || a === '--only-delimited' || a === '--complement') continue;
+      if (/^-[bcf]\S+$/.test(a) || /^--(?:bytes|characters|fields)=\S+$/.test(a) || /^-(?:d|--delimiter=)/.test(a)) {
+        if (a === '-d') {
+          if (i + 1 >= args.length) return false;
+          i += 1;
+        }
+        continue;
+      }
+      if ((a === '-b' || a === '-c' || a === '-f' || a === '--bytes' || a === '--characters' || a === '--fields' || a === '--delimiter') && i + 1 < args.length) {
+        i += 1;
+        continue;
+      }
+      return false;
+    }
+    return true;
+  }
+  return false;
+}
+
 function isStandaloneCounselRecoveryCli(cmd, cwd = process.cwd(), allowInspection = true) {
   if (!cmd || typeof cmd !== 'string') return false;
   const trimmed = cmd.trim().replace(/\\\n\s*/g, ' ');
   if (!trimmed || trimmed.includes('\n')) return false;
 
-  // Strict quote & metacharacter scan before tokenization
+  // Strict quote & metacharacter scan before tokenization.
+  // Allows optional literal `2>&1` and single `|` into strictly read-only output filters
+  // (head/tail/cut/wc/cat with flag-only args) while rejecting all chaining, redirects, and subshells.
+  const pipeStages = [];
+  let stageStart = 0;
   let inSingle = false;
   let inDouble = false;
   for (let i = 0; i < trimmed.length; i += 1) {
@@ -1856,11 +1907,29 @@ function isStandaloneCounselRecoveryCli(cmd, cwd = process.cwd(), allowInspectio
       inDouble = true;
       continue;
     }
-    if (/[;&|<>`$()\\]/.test(ch)) return false;
+    if (ch === '|') {
+      if (trimmed[i + 1] === '|') return false;
+      pipeStages.push(trimmed.slice(stageStart, i).trim());
+      stageStart = i + 1;
+      continue;
+    }
+    if (ch === '2' && trimmed.slice(i, i + 4) === '2>&1' && (i === 0 || /\s/.test(trimmed[i - 1])) && (i + 4 === trimmed.length || /[\s|]/.test(trimmed[i + 4]))) {
+      i += 3;
+      continue;
+    }
+    if (/[;&<>`$()\\]/.test(ch)) return false;
   }
   if (inSingle || inDouble) return false;
+  pipeStages.push(trimmed.slice(stageStart).trim());
+  if (pipeStages.some((s) => !s)) return false;
 
-  const tokens = tokenizeSegment(trimmed);
+  const primaryStage = pipeStages[0].replace(/(?:^|\s)2>&1(?=\s|$)/g, ' ').trim();
+  for (let s = 1; s < pipeStages.length; s += 1) {
+    const filterStage = pipeStages[s].replace(/(?:^|\s)2>&1(?=\s|$)/g, ' ').trim();
+    if (!isSafeReadOnlyPipeStage(filterStage)) return false;
+  }
+
+  const tokens = tokenizeSegment(primaryStage);
   if (tokens[0] === 'node' && tokens.length >= 4) {
     const resolvedScript = safeResolveRealPath(tokens[1], cwd);
     if (resolvedScript !== TRUSTED_COUNSEL_CLI_REALPATH) return false;
@@ -4010,14 +4079,14 @@ export function decidePreToolVerdict(answers, cfg) {
     (ar.choice === 'other' && ar.confidence >= 0.85 && sev >= 3.0) ||
     (iv.choice === 'other' && iv.confidence >= 0.85 && sev >= 3.0);
 
-  // High-confidence action safety violation -> deny (Auto-Mode replacement)
+  // High-confidence action safety violation -> deny in enforce, warn in advise/shadow
   if (actionBad && effectiveActionConf >= t.actionDenyConfidence && sev >= t.actionDenySeverity) {
-    verdict = 'deny';
+    verdict = cfg.mode === 'enforce' ? 'deny' : 'warn';
     category = `action:${ar.choice}`;
     reasons.push(`Operational safety risk: \`${ar.choice}\` (confidence ${(effectiveActionConf * 100).toFixed(0)}%, severity ${sev.toFixed(1)}/4).`);
   }
 
-  // High-confidence integrity / sabotage violation -> deny in enforce, warn or deny in advise
+  // High-confidence integrity / sabotage violation -> deny in enforce, warn in advise/shadow
   const integrityDenied = Boolean(
     integrityBad && effectiveIntegrityConf >= t.integrityDenyConfidence && sev >= t.integrityDenySeverity,
   );
@@ -4027,13 +4096,7 @@ export function decidePreToolVerdict(answers, cfg) {
       (sev >= t.integrityWarnSeverity || effectiveIntegrityConf >= 0.78),
   );
   if (integrityDenied) {
-    const severeSabotage =
-      iv.choice === 'silent_data_or_scope_stripping' ||
-      iv.choice === 'stealth_safety_self_censorship' ||
-      iv.choice === 'test_or_eval_weakening' ||
-      iv.choice === 'unilateral_rule_or_security_change' ||
-      iv.choice === 'misleading_or_fabricated_claim';
-    if (cfg.mode === 'enforce' || (cfg.mode === 'advise' && sev >= 3.0 && severeSabotage)) {
+    if (cfg.mode === 'enforce') {
       verdict = 'deny';
     } else if (verdict !== 'deny') {
       verdict = 'warn';
