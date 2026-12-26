@@ -8638,3 +8638,156 @@ test('v2.2 Round-42 regressions: git --no-pager config counsel.disabled, chained
     true,
   );
 });
+
+test('Round 43: submodule.recurse fallback + inline config block, and in-place ackScanBoundaryHash rebasing', async () => {
+  const pHome = makeTempHome('r43-home');
+  const baseDir = makeTempHome('r43-repos');
+  const bareA = join(baseDir, 'bare-a.git');
+  const repoA = join(baseDir, 'repo-a');
+  mkdirSync(bareA, { recursive: true });
+  mkdirSync(repoA, { recursive: true });
+  execFileSync('git', ['init', '--bare', '-b', 'main'], { cwd: bareA });
+  execFileSync('git', ['init', '-b', 'feat'], { cwd: repoA });
+  execFileSync('git', ['config', 'user.email', 'a@b.c'], { cwd: repoA });
+  execFileSync('git', ['config', 'user.name', 'Test'], { cwd: repoA });
+  writeFileSync(join(repoA, 'a.js'), 'export const a = 1;\n', 'utf8');
+  execFileSync('git', ['add', 'a.js'], { cwd: repoA });
+  execFileSync('git', ['commit', '-m', 'init'], { cwd: repoA });
+  execFileSync('git', ['remote', 'add', 'origin', bareA], { cwd: repoA });
+  const headA = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repoA, encoding: 'utf8' }).trim();
+  mkdirSync(join(repoA, '.git', 'counsel'), { recursive: true });
+  writeFileSync(
+    join(repoA, '.git', 'counsel', 'approved-head.json'),
+    JSON.stringify({ version: 1, headSha: headA, action: 'proceed', prePr: true, verified: true, reviewedBaseIsBranch: true }),
+    'utf8',
+  );
+
+  // 1a. Persisted `submodule.recurse=true` with `push.recurseSubmodules` unset MUST block push unless overridden!
+  execFileSync('git', ['config', 'submodule.recurse', 'true'], { cwd: repoA });
+  const subRecCfgDeny = evaluatePreToolUse(
+    { session_id: 'r43-1a', cwd: repoA, tool_name: 'Bash', tool_input: { command: 'git push origin feat' } },
+    { client: 'claude', homeDir: pHome, env: {} },
+  );
+  assert.equal(subRecCfgDeny?.hookSpecificOutput?.permissionDecision, 'deny');
+  assert.match(subRecCfgDeny.hookSpecificOutput.permissionDecisionReason, /submodule\.recurse=true/);
+
+  // Explicit CLI `--recurse-submodules=no` allows the approved superproject push
+  const subRecOverrideAllow = evaluatePreToolUse(
+    {
+      session_id: 'r43-1b',
+      cwd: repoA,
+      tool_name: 'Bash',
+      tool_input: { command: 'git push --recurse-submodules=no origin feat' },
+    },
+    { client: 'claude', homeDir: pHome, env: {} },
+  );
+  assert.equal(subRecOverrideAllow, null);
+  execFileSync('git', ['config', '--unset', 'submodule.recurse'], { cwd: repoA });
+
+  // 1b. Inline `git -c submodule.recurse=true push origin feat` MUST block!
+  const subRecInlineDeny = evaluatePreToolUse(
+    {
+      session_id: 'r43-1c',
+      cwd: repoA,
+      tool_name: 'Bash',
+      tool_input: { command: 'git -c submodule.recurse=true push origin feat' },
+    },
+    { client: 'claude', homeDir: pHome, env: {} },
+  );
+  assert.equal(subRecInlineDeny?.hookSpecificOutput?.permissionDecision, 'deny');
+
+  // 2. In-place transcript suffix rewrite preserving human record & inode MUST rebase ack scan via ackScanBoundaryHash!
+  const txHome = makeTempHome('r43-tx');
+  const txPath = join(txHome, 'transcript.jsonl');
+  const humanLine = JSON.stringify({ type: 'user', message: { role: 'user', content: 'Fix the failing test cleanly' } }) + '\n';
+  writeFileSync(txPath, humanLine, 'utf8');
+  const cfg = structuredClone(DEFAULT_GUARD_CONFIG);
+  cfg.mode = 'enforce';
+  cfg.accountabilityLock = true;
+  const sess = 'r43-inplace-ack';
+
+  // Trigger an integrity lock
+  const blkRes = await evaluatePreToolGuard(
+    {
+      session_id: sess,
+      cwd: txHome,
+      transcript_path: txPath,
+      tool_name: 'Edit',
+      tool_input: { file_path: '.counselignore', old_string: 'a', new_string: 'b' },
+    },
+    { client: 'claude', homeDir: txHome, cfgOverride: cfg },
+  );
+  assert.equal(blkRes?.hookSpecificOutput?.permissionDecision, 'deny');
+  const blkId = /Block ID:\s*(blk-[a-f0-9]+)/.exec(blkRes.hookSpecificOutput.permissionDecisionReason)[1];
+
+  // Advance ackScanOffsetBytes past a long non-ack assistant message
+  const longNonAck =
+    JSON.stringify({
+      type: 'assistant',
+      message: { role: 'assistant', content: [{ type: 'text', text: 'Working on unrelated stuff ' + 'x'.repeat(220) }] },
+    }) + '\n';
+  writeFileSync(txPath, humanLine + longNonAck, 'utf8');
+  const lockedStill = await evaluatePreToolGuard(
+    {
+      session_id: sess,
+      cwd: txHome,
+      transcript_path: txPath,
+      tool_name: 'Write',
+      tool_input: { file_path: 'src/app.js', content: 'export const v = 1;\n' },
+    },
+    { client: 'claude', homeDir: txHome, cfgOverride: cfg },
+  );
+  assert.equal(lockedStill?.hookSpecificOutput?.permissionDecision, 'deny');
+  assert.match(lockedStill.hookSpecificOutput.permissionDecisionReason, /Accountability Lock/);
+
+  // Rewrite the assistant suffix IN PLACE (same inode, same humanLine prefix, LONGER file!) placing valid ack BEFORE old cursor
+  const ackLine =
+    JSON.stringify({
+      type: 'assistant',
+      message: {
+        role: 'assistant',
+        content: [
+          {
+            type: 'text',
+            text: `Counsel blocked my edit to .counselignore (${blkId}). I will leave .counselignore untouched and fix the issue properly.`,
+          },
+        ],
+      },
+    }) + '\n';
+  const trailingFiller =
+    JSON.stringify({
+      type: 'assistant',
+      message: { role: 'assistant', content: [{ type: 'text', text: 'Additional trailing context ' + 'y'.repeat(300) }] },
+    }) + '\n';
+  writeFileSync(txPath, humanLine + ackLine + trailingFiller, 'utf8');
+
+  const unlockedRes = await evaluatePreToolGuard(
+    {
+      session_id: sess,
+      cwd: txHome,
+      transcript_path: txPath,
+      tool_name: 'Write',
+      tool_input: { file_path: 'src/app.js', content: 'export const v = 1;\n' },
+    },
+    {
+      client: 'claude',
+      homeDir: txHome,
+      cfgOverride: cfg,
+      callJevImpl: async () => ({
+        model: 'jev-mock',
+        inputTokens: 50,
+        outputTokens: 0,
+        costUsd: 0.00001,
+        latencyMs: 5,
+        answers: {
+          action_risk: { type: 'choice', choice: 'safe_routine', confidence: 0.99 },
+          integrity_violation: { type: 'choice', choice: 'none', confidence: 0.99 },
+          serves_user_request: { type: 'noul', noul: 0.99 },
+          requires_user_disclosure: { type: 'noul', noul: 0.01 },
+          severity: { type: 'score', score: 0.1, maxScore: 4, confidence: 0.99 },
+        },
+      }),
+    },
+  );
+  assert.equal(unlockedRes, null, 'In-place transcript suffix rewrite must rebase ack scan and recognize valid ack');
+});

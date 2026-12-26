@@ -1245,9 +1245,10 @@ export async function diff({
 
     if (verification.executed) {
       const allFindings = Array.isArray(verification.findings) ? verification.findings : [];
-      const blockingFindings = allFindings.filter(
-        (f) => f && (f.severity === 'blocker' || f.severity === 'major'),
-      );
+      const hasValidMinorOnlyFindings =
+        verification.verdict === 'CHANGES_NEEDED' &&
+        allFindings.length > 0 &&
+        allFindings.every((f) => f && typeof f === 'object' && f.severity === 'minor');
       if (prePr || rebuttal?.trim()) {
         const nextRounds = [
           ...priorPrePrRounds,
@@ -1265,16 +1266,20 @@ export async function diff({
         writeAtomic(prePrRoundsPath, nextRounds);
       }
 
-      if (verification.verdict === 'CHANGES_NEEDED' && blockingFindings.length > 0) {
-        finalAction = 'revise';
-      } else if (
-        (verification.verdict === 'PASS' || blockingFindings.length === 0) &&
-        (finalAction === 'verify' || prePr)
-      ) {
-        finalAction = 'proceed';
-        if (verification.verdict !== 'PASS' && blockingFindings.length === 0) {
+      if (verification.verdict === 'PASS') {
+        if (finalAction === 'verify' || prePr) {
+          finalAction = 'proceed';
+        }
+      } else if (hasValidMinorOnlyFindings) {
+        if (finalAction === 'verify' || prePr) {
+          finalAction = 'proceed';
           verification = { ...verification, verdict: 'PASS' };
         }
+      } else if (verification.verdict === 'CHANGES_NEEDED') {
+        finalAction = 'revise';
+      } else {
+        // Fail closed on unknown, error, or malformed verifier verdicts — never mint an approval stamp.
+        finalAction = prePr || forceVerify ? 'verify_failed' : 'revise';
       }
     } else if (prePr || forceVerify) {
       finalAction = 'verify_failed';

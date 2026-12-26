@@ -1017,4 +1017,53 @@ test('Pre-PR re-verification passes incremental fix diff, keeps monotonic round 
   assert.match(reverifyPrompt, /Re-Verification Round 2/i);
   assert.match(reverifyPrompt, /Do NOT move goalposts/i);
   assert.match(reverifyPrompt, /Incremental Fix Diff Since Prior Round/i);
+
+  // Fail-closed: CHANGES_NEEDED with empty findings OR unknown/error verdict MUST NOT convert to proceed!
+  const emptyChanges = await diff({
+    repo: dir,
+    task: 'feat-conv-failclosed',
+    base: 'main',
+    prePr: true,
+    verifier: 'codex',
+    evaluate: async () => ({
+      model: 'jev-fixture',
+      inputTokens: 100,
+      outputTokens: 0,
+      costUsd: 0.00001,
+      latencyMs: 20,
+      answers: mockDiffAnswers(),
+    }),
+    runVerifier: async () => ({
+      executed: true,
+      backend: 'codex',
+      verdict: 'CHANGES_NEEDED',
+      summary: 'Refused without populated findings array.',
+      findings: [],
+    }),
+  });
+  assert.equal(emptyChanges.action, 'revise', 'CHANGES_NEEDED with empty findings must fail closed to revise');
+
+  const errorVerdict = await diff({
+    repo: dir,
+    task: 'feat-conv-failclosed',
+    base: 'main',
+    prePr: true,
+    verifier: 'codex',
+    evaluate: async () => ({
+      model: 'jev-fixture',
+      inputTokens: 100,
+      outputTokens: 0,
+      costUsd: 0.00001,
+      latencyMs: 20,
+      answers: mockDiffAnswers(),
+    }),
+    runVerifier: async () => ({
+      executed: true,
+      backend: 'codex',
+      verdict: 'ERROR',
+      summary: 'Malformed verdict.',
+      findings: [],
+    }),
+  });
+  assert.equal(errorVerdict.action, 'verify_failed', 'Unknown/error verdict must fail closed to verify_failed');
 });

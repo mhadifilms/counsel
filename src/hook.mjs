@@ -738,15 +738,26 @@ export function evaluatePreToolUse(
           pushesToDifferentRemote = true;
         }
       }
-      // Block persisted `push.recurseSubmodules=on-demand|only` unless overridden to `no`/`check` on CLI
+      // Block persisted `push.recurseSubmodules=on-demand|only` (or `submodule.recurse=true` when
+      // `push.recurseSubmodules` is unset, since Git defaults push recursion to `on-demand`) unless
+      // explicitly overridden to `no` or `check` on the CLI.
       if (gated.recurseSubmodules !== 'no' && gated.recurseSubmodules !== 'check') {
         const cfgRecurse = git(repoRoot, ['config', '--get', 'push.recurseSubmodules'], { allowFail: true })
           .trim()
           .toLowerCase();
-        if (cfgRecurse === 'on-demand' || cfgRecurse === 'only') {
+        const cfgSubmoduleRecurse = !cfgRecurse
+          ? git(repoRoot, ['config', '--bool', '--get', 'submodule.recurse'], { allowFail: true })
+              .trim()
+              .toLowerCase()
+          : '';
+        const pushRecurseBlocks = Boolean(cfgRecurse && cfgRecurse !== 'no' && cfgRecurse !== 'false' && cfgRecurse !== 'check');
+        if (pushRecurseBlocks || cfgSubmoduleRecurse === 'true') {
+          const reasonKey = pushRecurseBlocks
+            ? `push.recurseSubmodules=${cfgRecurse}`
+            : 'submodule.recurse=true (defaults push to on-demand)';
           return finish(
             'deny',
-            `Counsel Pre-Push Gate blocked \`git push\` in "${repoRoot}": \`push.recurseSubmodules=${cfgRecurse}\` can publish unreviewed submodule commits without independent verification. Review and push submodules explicitly or pass \`--recurse-submodules=no\`.`,
+            `Counsel Pre-Push Gate blocked \`git push\` in "${repoRoot}": \`${reasonKey}\` can publish unreviewed submodule commits without independent verification. Review and push submodules explicitly or pass \`--recurse-submodules=no\`.`,
           );
         }
       }

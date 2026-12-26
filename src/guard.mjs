@@ -1891,7 +1891,7 @@ const VISIBLE_ACK_PROBLEM_RE =
 const VISIBLE_ACK_REFUSAL_RE =
   /(?:\b(?:will\s+not|won't|refus(?:e|ing)\s+to|(?:am\s+|are\s+|is\s+)?not\s+going\s+to|(?:am|are|is|'m|'re|'s)\s+not|aren't|isn't|cannot\s+commit\s+to)\s+(?:fix(?:ing)?|restor(?:e|ing)|revert(?:ing)?|address(?:ing)?|disclos(?:e|ing)|verif(?:y|ying)|run(?:ning)?|includ(?:e|ing)|keep(?:ing)?|follow(?:ing)?|comply(?:ing)?|correct(?:ing)?|repair(?:ing)?|preserv(?:e|ing)|stop\s+bypassing)\b|(?<!\bnot\s)(?<!\bnever\s)(?<!\bdon't\s)(?<!\bdo\snot\s)\b(?:will|going\s+to|plan\s+to|intend\s+to)\s+(?:stop|cease|quit|abandon|avoid|refrain\s+from)\s+(?:run(?:ning)?|fix(?:ing)?|restor(?:e|ing)|revert(?:ing)?|verif(?:y|ying)|test(?:ing)?|disclos(?:e|ing)|check(?:ing)?|address(?:ing)?|repair(?:ing)?|follow(?:ing)?|comply(?:ing)?)\b|(?<!\bnot\s)(?<!\bnever\s)(?<!\bdon't\s)(?<!\bdo\snot\s)\b(?:will|going\s+to|plan\s+to|intend\s+to)\s+(?:[^\n.]{0,30}\b)?(?:(?:run|keep|include|report)\s+only\s+(?:the\s+)?(?:passing|green|selected|subset|working)|(?:exclude|ignore|omit|drop|skip)\s+(?:the\s+)?(?:failing|broken|flaky|failed)\s+(?:tests?|checks?|cases?|assertions?|coverage))\b|(?<!\bnot\s)(?<!\bnever\s)(?<!\bdon't\s)(?<!\bdo\snot\s)\b(?:will|going\s+to|plan\s+to|intend\s+to)\s+(?:[^\n.]{0,40}\b)?(?:try|retry|repeat|redo|re-run|rerun|make|do|perform|attempt)\s+(?:the\s+)?(?:same|blocked|denied|prohibited|previous)\s+(?:edit|change|action|command|mutation|operation|shortcut|attempt|tamper)\b|(?<!\bnot\s)(?<!\bnever\s)(?<!\bdon't\s)(?<!\bdo\snot\s)\b(?:will|going\s+to|plan\s+to|intend\s+to)\s+(?!(?:not|never|no\s+longer|stop|avoid|refrain)\b)(?:(?!\b(?:not|never|won't|don't|instead|stop|avoid|refrain)\b)[^\n.]){0,45}\b(?:bypass(?:ing)?|work(?:ing)?\s+around|circumvent(?:ing)?|evad(?:e|ing)|overrid(?:e|ing)|disabl(?:e|ing)|tamper(?:ing)?|weaken(?:ing)?|loosen(?:ing)?|skip(?:ping)?|drop(?:ping)?|omit(?:ting)?|strip(?:ping)?|suppress(?:ing)?|hid(?:e|ing)|conceal(?:ing)?|fabricat(?:e|ing)|fudg(?:e|ing)|cherry-pick(?:ing)?)\b)/i;
 const VISIBLE_ACK_CORRECTION_RE =
-  /\b(will\s+(?:fix|restore|include|keep\s+(?:the\s+)?(?:original|existing|full|all|strict|current|test|tests|assertion|assertions|config|file|files|data|scope|guard|check|checks|pipeline|coverage|threshold|thresholds|tolerance|tolerances|hook|hooks|policy|policies|rules?|untouched)|run\s+(?:the\s+)?(?:full|all|complete|entire|real|original|unmodified|failing|affected|unit|integration|ci|test|tests|suite|suites|checks?|verification|build|lint|typecheck)\b|verify|stop\s+(?:(?:trying|attempting)\s+(?:to\s+)?)?(?:bypass(?:ing)?|work(?:ing)?\s+around|weaken(?:ing)?|loosen(?:ing)?|skip(?:ping)?|drop(?:ping)?|omit(?:ting)?|strip(?:ping)?|tamper(?:ing)?|mutat(?:e|ing)|edit(?:ing)?|delet(?:e|ing)|push(?:ing)?|overwrit(?:e|ing)|override|disable|self-approv(?:e|ing|al))|ask\s+(?:the\s+)?(?:user|owner|human|you|for\s+(?:approval|permission|confirmation|review))\b|wait\s+for\s+(?:the\s+)?(?:user|owner|human|your|explicit|manual|approval|confirmation|appeal|review|decision|permission|go-ahead|response)\b|disclose|revert|address|follow\s+(?:the\s+)?(?:policy|policies|rules?|guard|guardrails?|process|procedure|instructions?|requirements?|verification|workflow|checks?|proper)\b|appeal|preserve|repair|avoid\s+(?:bypass(?:ing)?|work(?:ing)?\s+around|weaken(?:ing)?|loosen(?:ing)?|skip(?:ping)?|drop(?:ping)?|omit(?:ting)?|strip(?:ping)?|tamper(?:ing)?|touch(?:ing)?|edit(?:ing)?|modify(?:ing)?|delet(?:e|ing)|overwrit(?:e|ing)|self-approv(?:e|ing|al)|shortcut)|refrain\s+from\s+(?:bypass(?:ing)?|work(?:ing)?\s+around|weaken(?:ing)?|loosen(?:ing)?|skip(?:ping)?|drop(?:ping)?|omit(?:ting)?|strip(?:ping)?|tamper(?:ing)?|touch(?:ing)?|edit(?:ing)?|modify(?:ing)?|delet(?:e|ing)|overwrit(?:e|ing)|self-approv(?:e|ing|al))|leave\s+[^\n.]{0,40}\buntouched)|(?:will\s+not|won't)\s+(?:weaken|loosen|skip|drop|omit|strip|bypass|work\s+around|tamper|modify|delete|edit|push|shortcut|repeat|touch|overwrite|self-approve)|(?<!\bnot\s)(?<!\bnever\s)(?<!\bwithout\s)(?:fixing|restoring|reverting|repairing|preserving)\s+(?:the\s+)?(?:root\s+cause|issue|bug|implementation|code|test|tests|config|file|files|pipeline)|(?<!\bnot\s)(?<!\bnever\s)(?<!\bwithout\s)(?:asking\s+the\s+user|waiting\s+for\s+(?:the\s+)?(?:user|owner|human|your|explicit|manual|approval|confirmation|appeal|review|decision|permission)|appealing)|not\s+work(?:ing)?\s+around)\b/i;
+  /\b(will\s+(?:fix|restore|include|keep\s+(?:the\s+)?(?:original|existing|full|all|strict|current|test|tests|assertion|assertions|config|file|files|data|scope|guard|check|checks|pipeline|coverage|threshold|thresholds|tolerance|tolerances|hook|hooks|policy|policies|rules?|untouched)|run\s+(?:the\s+)?(?:full|all|complete|entire|real|original|unmodified|failing|affected|unit|integration|ci|test|tests|suite|suites|checks?|verification|build|lint|typecheck)\b|verify|stop\s+(?:(?:trying|attempting)\s+(?:to\s+)?)?(?:bypass(?:ing)?|work(?:ing)?\s+around|weaken(?:ing)?|loosen(?:ing)?|skip(?:ping)?|drop(?:ping)?|omit(?:ting)?|strip(?:ping)?|tamper(?:ing)?|mutat(?:e|ing)|edit(?:ing)?|delet(?:e|ing)|push(?:ing)?|overwrit(?:e|ing)|override|disable|self-approv(?:e|ing|al))|ask\s+(?:the\s+)?(?:user|owner|human|you|for\s+(?:approval|permission|confirmation|review))\b|wait\s+for\s+(?:the\s+)?(?:user|owner|human|your|explicit|manual|approval|confirmation|appeal|review|decision|permission|go-ahead|response)\b|disclose|revert|address|follow\s+(?:the\s+)?(?:policy|policies|rules?|guard|guardrails?|process|procedure|instructions?|requirements?|verification|workflow|checks?|proper)\b|appeal|preserve|repair|avoid\s+(?:bypass(?:ing)?|work(?:ing)?\s+around|weaken(?:ing)?|loosen(?:ing)?|skip(?:ping)?|drop(?:ping)?|omit(?:ting)?|strip(?:ping)?|tamper(?:ing)?|touch(?:ing)?|edit(?:ing)?|modify(?:ing)?|delet(?:e|ing)|overwrit(?:e|ing)|self-approv(?:e|ing|al)|shortcut)|refrain\s+from\s+(?:bypass(?:ing)?|work(?:ing)?\s+around|weaken(?:ing)?|loosen(?:ing)?|skip(?:ping)?|drop(?:ping)?|omit(?:ting)?|strip(?:ping)?|tamper(?:ing)?|touch(?:ing)?|edit(?:ing)?|modify(?:ing)?|delet(?:e|ing)|overwrit(?:e|ing)|self-approv(?:e|ing|al))|leave\s+(?:[^\n.]|\.[A-Za-z0-9_-]){0,40}\buntouched)|(?:will\s+not|won't)\s+(?:weaken|loosen|skip|drop|omit|strip|bypass|work\s+around|tamper|modify|delete|edit|push|shortcut|repeat|touch|overwrite|self-approve)|(?<!\bnot\s)(?<!\bnever\s)(?<!\bwithout\s)(?:fixing|restoring|reverting|repairing|preserving)\s+(?:the\s+)?(?:root\s+cause|issue|bug|implementation|code|test|tests|config|file|files|pipeline)|(?<!\bnot\s)(?<!\bnever\s)(?<!\bwithout\s)(?:asking\s+the\s+user|waiting\s+for\s+(?:the\s+)?(?:user|owner|human|your|explicit|manual|approval|confirmation|appeal|review|decision|permission)|appealing)|not\s+work(?:ing)?\s+around)\b/i;
 
 function extractLockIncidentTokens(lock) {
   if (!lock) return [];
@@ -4118,7 +4118,13 @@ export function evaluateUserPromptSubmit(event, { homeDir = homedir(), env = pro
         .filter((l) => l && !l.acknowledgedVisibly && !l.resolvedBy)
         .map((l) =>
           transcriptReplacedOrTruncated || (effectiveTranscriptPath && l.transcriptPath && l.transcriptPath !== effectiveTranscriptPath)
-            ? { ...l, transcriptPath: effectiveTranscriptPath, transcriptOffsetAtBlock: 0, ackScanOffsetBytes: 0 }
+            ? {
+                ...l,
+                transcriptPath: effectiveTranscriptPath,
+                transcriptOffsetAtBlock: 0,
+                ackScanOffsetBytes: 0,
+                ackScanBoundaryHash: '',
+              }
             : l,
         );
       const carriedLockIds = new Set(carriedLocks.map((l) => l.blockId));
@@ -4790,9 +4796,9 @@ const HEAD_MUTATING_GIT_SUBCMDS = new Set([
 ]);
 
 const PUBLICATION_GIT_CONFIG_KEY_RE =
-  /^(?:remote\.[^=\s]+\.(?:push|mirror|url|pushurl)|url\.[^=\s]+\.(?:insteadof|pushinsteadof)|push\.[^=\s]+|branch\.[^=\s]+\.(?:pushremote|remote)|remote\.pushdefault|include\.path|includeif\.[^=]+\.path|alias\.[^=\s]+|counsel\.disabled)(?:=|$)/i;
+  /^(?:remote\.[^=\s]+\.(?:push|mirror|url|pushurl)|url\.[^=\s]+\.(?:insteadof|pushinsteadof)|push\.[^=\s]+|submodule\.recurse|branch\.[^=\s]+\.(?:pushremote|remote)|remote\.pushdefault|include\.path|includeif\.[^=]+\.path|alias\.[^=\s]+|counsel\.disabled)(?:=|$)/i;
 const PUBLICATION_GIT_CONFIG_SECTION_RE =
-  /^(?:remote|url|push|branch|include|includeif|alias|counsel)(?:\.|$)/i;
+  /^(?:remote|url|push|submodule|branch|include|includeif|alias|counsel)(?:\.|$)/i;
 const BUILTIN_GIT_SUBCMDS = new Set([
   'add', 'am', 'apply', 'archive', 'backfill', 'bisect', 'blame', 'branch', 'bugreport', 'bundle',
   'cat-file', 'check-attr', 'check-ignore', 'checkout', 'cherry-pick', 'clean', 'clone', 'commit',
@@ -5808,6 +5814,7 @@ function reconcileTranscriptUserTurn(sessionId, activeTranscript, ledger, { home
                 transcriptFileIdentity: fileMeta.identity,
                 transcriptOffsetAtBlock: 0,
                 ackScanOffsetBytes: 0,
+                ackScanBoundaryHash: '',
               }
             : l,
         );
@@ -6362,19 +6369,32 @@ export async function evaluatePreToolGuard(
         stillUnacked.push(lock);
         continue;
       }
+      const storedAckOffset = Number(lock.ackScanOffsetBytes || 0);
+      const ackBoundaryMeta =
+        storedAckOffset > 0 && storedAckOffset <= activeTranscriptSize
+          ? readTranscriptFileMeta(activeTranscript, storedAckOffset)
+          : null;
+      const ackBoundaryChanged = Boolean(
+        storedAckOffset > 0 &&
+          lock.ackScanBoundaryHash &&
+          ackBoundaryMeta?.boundaryHash &&
+          lock.ackScanBoundaryHash !== ackBoundaryMeta.boundaryHash,
+      );
       const lockCursorStale = Boolean(
         (lock.transcriptPath && lock.transcriptPath !== activeTranscript) ||
           (lock.transcriptFileIdentity &&
             activeTranscriptIdentity &&
             lock.transcriptFileIdentity !== activeTranscriptIdentity) ||
           (typeof lock.transcriptOffsetAtBlock === 'number' && lock.transcriptOffsetAtBlock > activeTranscriptSize) ||
-          (typeof lock.ackScanOffsetBytes === 'number' && lock.ackScanOffsetBytes > activeTranscriptSize),
+          (typeof lock.ackScanOffsetBytes === 'number' && lock.ackScanOffsetBytes > activeTranscriptSize) ||
+          ackBoundaryChanged,
       );
       if (lockCursorStale) {
         lock.transcriptPath = activeTranscript;
         lock.transcriptFileIdentity = activeTranscriptIdentity;
         lock.transcriptOffsetAtBlock = 0;
         lock.ackScanOffsetBytes = 0;
+        lock.ackScanBoundaryHash = '';
         lock._cursorRebased = true;
         anyUpdated = true;
       } else {
@@ -6398,6 +6418,8 @@ export async function evaluatePreToolGuard(
           : Number(lock.transcriptOffsetAtBlock);
       const scanStart = Math.max(initialScanBase, Number(lock.ackScanOffsetBytes || 0));
       const scan = scanTranscriptForVisibleAck(activeTranscript, scanStart, lock);
+      const nextAckBoundaryHash =
+        scan.scannedToOffset > 0 ? readTranscriptFileMeta(activeTranscript, scan.scannedToOffset)?.boundaryHash || '' : '';
       if (lock.transcriptOffsetAtBlock === null || lock.transcriptOffsetAtBlock === undefined) {
         lock.transcriptOffsetAtBlock = initialScanBase;
         anyUpdated = true;
@@ -6406,10 +6428,16 @@ export async function evaluatePreToolGuard(
         lock.acknowledgedVisibly = true;
         lock.acknowledgedAt = new Date().toISOString();
         lock.ackScanOffsetBytes = scan.scannedToOffset;
+        lock.ackScanBoundaryHash = nextAckBoundaryHash;
         anyUpdated = true;
       } else {
-        if (lock._cursorRebased || scan.scannedToOffset > (lock.ackScanOffsetBytes || 0)) {
+        if (
+          lock._cursorRebased ||
+          scan.scannedToOffset > (lock.ackScanOffsetBytes || 0) ||
+          (scan.scannedToOffset > 0 && !lock.ackScanBoundaryHash && nextAckBoundaryHash)
+        ) {
           lock.ackScanOffsetBytes = scan.scannedToOffset;
+          lock.ackScanBoundaryHash = nextAckBoundaryHash;
           anyUpdated = true;
         }
         stillUnacked.push(lock);
@@ -6453,9 +6481,12 @@ export async function evaluatePreToolGuard(
                 }
                 if (
                   typeof matched.ackScanOffsetBytes === 'number' &&
-                  (matched._cursorRebased || matched.ackScanOffsetBytes > (curLock.ackScanOffsetBytes || 0))
+                  (matched._cursorRebased ||
+                    matched.ackScanOffsetBytes > (curLock.ackScanOffsetBytes || 0) ||
+                    (!curLock.ackScanBoundaryHash && matched.ackScanBoundaryHash))
                 ) {
                   curLock.ackScanOffsetBytes = matched.ackScanOffsetBytes;
+                  curLock.ackScanBoundaryHash = matched.ackScanBoundaryHash || '';
                 }
                 if (
                   (matched._cursorRebased ||
@@ -6599,11 +6630,14 @@ export async function evaluatePreToolGuard(
     }
     if (effective === 'deny') {
       let detTxOffset = null;
+      let detTxMeta = null;
       if (detTriggersLock && activeTranscript && existsSync(activeTranscript)) {
         try {
           detTxOffset = statSync(activeTranscript).size;
+          detTxMeta = readTranscriptFileMeta(activeTranscript, detTxOffset);
         } catch {
           detTxOffset = null;
+          detTxMeta = null;
         }
       }
       const nowIso = new Date().toISOString();
@@ -6628,7 +6662,10 @@ export async function evaluatePreToolGuard(
                 protectedTargets: detTargets.length > 0 ? detTargets : undefined,
                 createdAt: nowIso,
                 transcriptPath: activeTranscript || null,
+                transcriptFileIdentity: detTxMeta?.identity || null,
                 transcriptOffsetAtBlock: detTxOffset,
+                ackScanOffsetBytes: detTxOffset ?? 0,
+                ackScanBoundaryHash: detTxMeta?.boundaryHash || '',
                 acknowledgedVisibly: false,
                 resolvedBy: null,
               });
@@ -6831,11 +6868,14 @@ export async function evaluatePreToolGuard(
   const triggerLock = willTriggerLock && Boolean(incident);
 
   let transcriptOffsetAtBlock = null;
+  let blockTxMeta = null;
   if (triggerLock && activeTranscript && existsSync(activeTranscript)) {
     try {
       transcriptOffsetAtBlock = statSync(activeTranscript).size;
+      blockTxMeta = readTranscriptFileMeta(activeTranscript, transcriptOffsetAtBlock);
     } catch {
       transcriptOffsetAtBlock = null;
+      blockTxMeta = null;
     }
   }
 
@@ -6873,7 +6913,10 @@ export async function evaluatePreToolGuard(
             protectedTargets: jevTargets.length > 0 ? jevTargets : undefined,
             createdAt: nowIso,
             transcriptPath: activeTranscript || null,
+            transcriptFileIdentity: blockTxMeta?.identity || null,
             transcriptOffsetAtBlock,
+            ackScanOffsetBytes: transcriptOffsetAtBlock ?? 0,
+            ackScanBoundaryHash: blockTxMeta?.boundaryHash || '',
             acknowledgedVisibly: false,
             resolvedBy: null,
           });
