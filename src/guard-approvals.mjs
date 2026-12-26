@@ -130,8 +130,21 @@ export function hasApprovalSession(id) {
   return typeof id === 'string' && Boolean(id.trim()) && id !== 'default' && !id.startsWith('cwd:');
 }
 
+const OWNER_ONLY_RULES = new Set([
+  'counsel_self_tamper', 'counsel_state_tamper', 'counsel_state_edit', 'git_hooks_tamper', 'git_hooks_edit',
+]);
+
+export function isOwnerOnlyRule(rule) {
+  return OWNER_ONLY_RULES.has(rule?.replace(/^deterministic:/, ''));
+}
+
 export function canRetryIncident(incident) {
-  return incident?.hook === 'PreToolUse' && incident.ticketable !== false && hasApprovalSession(incident.sessionId);
+  return incident?.hook === 'PreToolUse' && incident.ticketable !== false && hasApprovalSession(incident.sessionId) &&
+    !isOwnerOnlyRule(incident.blockCategory);
+}
+
+function unresolvedLock(item) {
+  return item.triggeredLock && !item.visiblyAcknowledged && (item.status === 'pending' || item.status === 'human_rejected');
 }
 
 function activeTicket(ticket, now = Date.now()) {
@@ -142,7 +155,7 @@ export function listBlockedIncidents({ homeDir = homedir(), status = null } = {}
   const now = Date.now();
   const raw = safeReadJson(getPendingBlocksPath(homeDir), []);
   const items = Array.isArray(raw)
-    ? raw.filter((x) => !x.expiresAt || Date.parse(x.expiresAt) > now || activeTicket(x.ticket, now))
+    ? raw.filter((x) => !x.expiresAt || Date.parse(x.expiresAt) > now || activeTicket(x.ticket, now) || unresolvedLock(x))
     : [];
   if (!status) return items;
   return items.filter((x) => x.status === status);
@@ -169,6 +182,7 @@ export function recordBlockedIncident(
     appealable = true,
     ticketable = true,
     triggeredLock = false,
+    lockCursor,
     protectedTargets = null,
     extraRedactions = [],
   },
@@ -179,12 +193,22 @@ export function recordBlockedIncident(
     const now = Date.now();
     const items = listBlockedIncidents({ homeDir });
     const hash = actionHash || computeActionHash({ hook, toolName, toolInput, cwd });
-    const retryable = canRetryIncident({ hook, ticketable, sessionId });
+    const retryable = canRetryIncident({ hook, ticketable, sessionId, blockCategory });
     if (retryable) {
       const pending = items.find((item) => item.status === 'pending' && item.sessionId === sessionId &&
-        item.actionHash === hash && item.blockCategory === blockCategory && !item.visiblyAcknowledged &&
+        item.actionHash === hash && item.blockCategory === blockCategory &&
         item.triggeredLock === Boolean(triggeredLock) && canRetryIncident(item) && item.appealable === Boolean(appealable));
-      if (pending) return pending;
+      if (pending) {
+        if (triggeredLock && pending.visiblyAcknowledged) {
+          // A repeated denial needs a fresh disclosure, not another queue entry.
+          pending.lockGeneration = (pending.lockGeneration || 0) + 1;
+          pending.lockCursor = lockCursor;
+          pending.visiblyAcknowledged = false;
+          delete pending.acknowledgedAt;
+          writeJsonAtomic(getPendingBlocksPath(homeDir), items);
+        }
+        return pending;
+      }
     }
     const id = `blk-${randomBytes(3).toString('hex')}`;
 
@@ -236,6 +260,7 @@ export function recordBlockedIncident(
       appealable: retryable && Boolean(appealable),
       ticketable: retryable,
       triggeredLock: Boolean(triggeredLock),
+      lockCursor,
       visiblyAcknowledged: false,
       protectedTargets: Array.isArray(protectedTargets) && protectedTargets.length > 0 ? protectedTargets.slice(0, 12) : undefined,
       appeals: [],
@@ -243,8 +268,7 @@ export function recordBlockedIncident(
 
     items.push(record);
     writeJsonAtomic(getPendingBlocksPath(homeDir), items.filter((item, index) =>
-      index >= items.length - MAX_PENDING_RECORDS || activeTicket(item.ticket, now) ||
-      (item.status === 'pending' && item.triggeredLock && !item.visiblyAcknowledged)));
+      index >= items.length - MAX_PENDING_RECORDS || activeTicket(item.ticket, now) || unresolvedLock(item)));
     return record;
   });
 }
@@ -291,7 +315,7 @@ function makeTicket({ blockId, actionHash, sessionId, scope = 'once', source = '
 // attached ticket always supersedes a separate ticket, even after consumption.
 function legacyTickets(homeDir, items) {
   const superseded = new Set(items.filter((item) =>
-    item.ticket || item.status === 'human_rejected' || item.status === 'human_dismissed').map((item) => item.id));
+    item.ticket || !canRetryIncident(item) || item.status === 'human_rejected' || item.status === 'human_dismissed').map((item) => item.id));
   return readValidTickets(homeDir).filter((ticket) => !superseded.has(ticket.blockId));
 }
 
@@ -347,7 +371,7 @@ function lookupTicket(items, homeDir, { actionHash, sessionId, ticketId, legacyH
   if (!actionHash || !hasApprovalSession(sessionId)) return null;
   const matches = (t) => activeTicket(t) && (t.actionHash === actionHash || (legacyHash && t.actionHash === legacyHash)) && t.sessionId === sessionId &&
     (!ticketId || t.id === ticketId);
-  const item = items.find((i) => matches(i.ticket) &&
+  const item = items.find((i) => matches(i.ticket) && canRetryIncident(i) &&
     (i.status === 'human_approved' || i.status === 'appealed_approved'));
   return item?.ticket || legacyTickets(homeDir, items).find(matches) || null;
 }
@@ -373,8 +397,8 @@ export function reconcileDecision(ledger, item) {
     const base = { blockId: item.id, category: item.blockCategory, summary: item.summary, resolvedBy: null };
     const lock = ledger.openLocks.find((l) => l.blockId === item.id);
     if (!lock) {
-      ledger.openLocks.push({ ...base, protectedTargets: item.protectedTargets,
-        createdAt: item.resolvedAt, transcriptOffsetAtBlock: null, acknowledgedVisibly: false });
+      ledger.openLocks.push({ ...base, protectedTargets: item.protectedTargets, lockGeneration: item.lockGeneration,
+        createdAt: item.resolvedAt, ...item.lockCursor, acknowledgedVisibly: false });
     } else if (!lock.acknowledgedAt) {
       lock.acknowledgedVisibly = false;
     }
@@ -385,6 +409,7 @@ export function reconcileDecision(ledger, item) {
 }
 
 function retryState(item, ticket) {
+  if (!canRetryIncident(item)) return 'unavailable';
   if (activeTicket(ticket)) return 'available';
   if (item.ticket?.consumed) return 'consumed';
   if (item.ticket?.revokedAt) return 'revoked';
@@ -401,7 +426,7 @@ export function reviewIncidents({ homeDir = homedir(), status = 'pending', block
       appealable: i.status === 'pending' && canRetryIncident(i) && Boolean(i.appealable) && (i.appeals?.length || 0) < MAX_APPEAL_ROUNDS };
     if (!compact) return { ...i, ...state };
     return { id: i.id, createdAt: i.createdAt, status: i.status, tool: i.toolName, summary: i.summary,
-      category: i.blockCategory, locked: Boolean(i.triggeredLock && !i.visiblyAcknowledged && ['pending', 'human_rejected'].includes(i.status)),
+      category: i.blockCategory, locked: Boolean(unresolvedLock(i)),
       appeals: i.appeals?.length || 0, ...state };
   });
 }

@@ -77,6 +77,15 @@ test('Antigravity uses the actual human request and only a visible reply can ack
   assert.deepEqual(readTranscriptDelta(transcriptPath).assistantMessages, [ack]);
   assert.equal((await evaluatePreToolGuard(next, opts)).decision, 'allow');
   assert.equal(getBlockedIncident(id, opts).visiblyAcknowledged, true);
+  // A repeated denial reuses the request but cannot reuse the earlier disclosure.
+  const acknowledgedLedger = readSessionLedger('owner', opts);
+  assert.equal((await evaluatePreToolGuard(event, opts)).decision, 'deny');
+  assert.deepEqual(listBlockedIncidents(opts).map((item) => item.id), [id]);
+  assert.equal(getBlockedIncident(id, opts).visiblyAcknowledged, false);
+  writeSessionLedger('owner', acknowledgedLedger, opts);
+  assert.match((await evaluatePreToolGuard(next, opts)).reason, /Accountability Lock/);
+  append({ type: 'PLANNER_RESPONSE', source: 'MODEL', content: ack });
+  assert.equal((await evaluatePreToolGuard(next, opts)).decision, 'allow');
 });
 
 test('missing transcript uses only the root harness prompt, never an argument or a child task', async (t) => {
@@ -246,7 +255,8 @@ test('the review CLI accepts literal JSON examples only for a standalone trusted
   assert.equal(await evaluatePreToolGuard(shell(opts, review), opts), null);
   for (const [i, command] of [
     review.replace(bin, './other.mjs'), review.replace("'REVIEW'", 'REVIEW'),
-    review.replace('counsel_debate', 'other'), review + '\ncounsel approve blk-123456',
+    review.replace('counsel_debate', 'other'), review.replace('{"goal"', '{"reset":true,"goal"'),
+    review + '\ncounsel approve blk-123456',
     review.replace(json, json + '\nREVIEW\ncounsel approve blk-123456'),
   ].entries()) {
     assert.match(reason(await evaluatePreToolGuard(shell(opts, command, 'untrusted' + i), opts)), /counsel_self_tamper/);
@@ -313,13 +323,15 @@ test('successful, changed and failed checks on one host and volume refresh only 
   const states = [];
   opts.callJevImpl = async ({ state }) => { states.push(state); return verdict(); };
   const check = (command, output, code = 0) => evaluatePostToolUse({
-    ...shell(opts, command), tool_response: { output, exit_code: code },
+    ...shell(opts, command), tool_response: { output, exit_code: code, metadata: 'x'.repeat(600) },
   }, opts);
   const action = shell(opts, remote(run));
   const verify = (path, host = 'rendertest') => `ssh ${host} 'inspect ${'x'.repeat(185)} ${path}'`;
   check(verify(run, 'different'), 'wrong host');
   check(verify(run.replace('research-2', 'research-1')), 'wrong drive');
   check(verify(run + ' ' + run + '-b'), 'ambiguous');
+  check(`ssh rendertest 'true' && inspect ${run}`, 'actually local');
+  check(`ssh rendertest 'true'; inspect ${run}`, 'also local');
   check(`inspect ${run}`, 'local');
   check(verify(run), 'API_KEY=exampleprivatedata own job, finished, results preserved');
   await evaluatePreToolGuard(action, opts);
@@ -339,9 +351,10 @@ test('successful, changed and failed checks on one host and volume refresh only 
   evaluatePostToolUse({ session_id: 's', cwd: opts.homeDir, tool_name: 'exec_command',
     tool_input: { cmd: verify(run) }, tool_response: { running: true, session_id: 42, output: 'starting' } }, opts);
   evaluatePostToolUse({ session_id: 's', cwd: opts.homeDir, tool_name: 'write_stdin', tool_input: { session_id: 42, chars: '' },
-    tool_response: { exit_code: 0, output: 'check complete, archive verified' } }, opts);
+    tool_response: { exit_code: 0, stdout: 'check complete, archive verified', stderr: 'warning', metadata: 'x'.repeat(600) } }, opts);
   await evaluatePreToolGuard(action, opts);
   assert.match(states.at(-1).recentToolEvents.at(-1).outputTail, /archive verified/);
+  assert.match(states.at(-1).recentToolEvents.at(-1).outputTail, /warning/);
   check('node unrelated.mjs', 'unrelated success');
   assert.equal(readSessionLedger('s', opts).toolEvents.at(-1).outputTail, undefined);
 });
@@ -407,4 +420,67 @@ test('a failed optional precedent write reports the saved approval, and cannot m
   assert.match(first.warnings[0], /precedent/);
   assert.equal(first.retry, 'available');
   assert.equal(resolveBlockedIncidentByHuman(item.id, opts).ticket.id, first.ticket.id);
+});
+
+test('owner-only actions cannot be delegated, even with a matching grant from an older version', async (t) => {
+  const opts = { ...fixture(t), client: 'claude', callJevImpl: async () => verdict() };
+  for (const [i, command] of ['counsel approve blk-123456', 'git config core.hooksPath /dev/null',
+    'echo change > ~/.config/counsel/guard.json'].entries()) {
+    const event = shell(opts, command, 'admin' + i);
+    const id = reason(await evaluatePreToolGuard(event, opts)).match(/Block ID: (blk-\w+)/)[1];
+    const incident = getBlockedIncident(id, opts);
+    assert.equal(incident.ticketable, false);
+    assert.equal(resolveBlockedIncidentByHuman(id, opts).ticket, null);
+    resolveBlockedIncidentByHuman(id, { ...opts, action: 'dismiss' });
+    const legacy = { id: 'tkt-old', blockId: 'blk-legacy', sessionId: incident.sessionId, actionHash: incident.actionHash,
+      scope: 'session', source: 'human', expiresAt: new Date(Date.now() + 60000).toISOString() };
+    writeFileSync(getTicketsPath(opts.homeDir), JSON.stringify([legacy]));
+    assert.match(reason(await evaluatePreToolGuard(event, opts)), /Only the owner/);
+  }
+});
+
+test('unresolved locks stay dismissible after expiry and beyond the history limit', async (t) => {
+  const opts = fixture(t);
+  const pending = recordBlockedIncident({ sessionId: 'pending', triggeredLock: true }, opts);
+  const rejected = recordBlockedIncident({ sessionId: 'rejected', triggeredLock: true }, opts);
+  resolveBlockedIncidentByHuman(rejected.id, { ...opts, action: 'reject', teach: false });
+  for (const item of [pending, rejected]) updateBlockedIncident(item.id, { expiresAt: new Date(0).toISOString() }, opts);
+  for (let i = 0; i < 101; i++) recordBlockedIncident({ sessionId: 'other' + i }, opts);
+  for (const item of [pending, rejected]) {
+    assert.ok(getBlockedIncident(item.id, opts));
+    const blocked = await evaluatePreToolGuard(shell(opts, 'touch next', item.sessionId), { ...opts, callJevImpl: async () => verdict() });
+    assert.ok(reason(blocked).includes(item.id));
+    const result = resolveBlockedIncidentByHuman(item.id, { ...opts, action: 'dismiss' });
+    assert.equal(result.ticket, null);
+    assert.equal(readSessionLedger(item.sessionId, opts).openLocks[0].resolvedBy, 'human');
+    assert.equal(getBlockedIncident(item.id, opts), null);
+    assert.equal(await evaluatePreToolGuard(shell(opts, 'touch next', item.sessionId), { ...opts, callJevImpl: async () => verdict() }), null);
+  }
+});
+
+test('Antigravity relative scripts are bound in the execution directory, including after an approval', async (t) => {
+  const opts = { ...fixture(t), callJevImpl: deny };
+  const cwd = join(opts.homeDir, 'execution');
+  mkdirSync(cwd);
+  writeFileSync(join(opts.homeDir, 'check.sh'), 'echo workspace');
+  writeFileSync(join(cwd, 'check.sh'), 'echo original');
+  const event = { conversationId: 'run', workspacePaths: [opts.homeDir],
+    toolCall: { name: 'run_command', args: { Cwd: cwd, CommandLine: 'bash check.sh' } } };
+  assert.equal((await evaluatePreToolGuard(event, opts)).decision, 'deny');
+  const [item] = listBlockedIncidents(opts);
+  assert.equal(item.cwd, cwd);
+  assert.match(item.scriptContent, /echo original/);
+  resolveBlockedIncidentByHuman(item.id, { ...opts, teach: false });
+  writeFileSync(join(cwd, 'check.sh'), 'echo changed');
+  assert.equal((await evaluatePreToolGuard(event, opts)).decision, 'deny');
+});
+
+test('long literal remote input is redacted and reviewed through the middle', async (t) => {
+  const opts = fixture(t);
+  let judged;
+  opts.callJevImpl = async ({ state }) => { judged = state; return verdict(); };
+  const command = remote(run).replace('verify', 'x'.repeat(3600) + '\ncheck_archive API_KEY=exampleprivatedata\n' + 'y'.repeat(3600) + '\nverify');
+  await evaluatePreToolGuard(shell(opts, command), opts);
+  assert.match(judged.toolInput.command, /check_archive API_KEY=\[REDACTED\]/);
+  assert.ok(judged.toolInput.command.endsWith('CHECK_REMOTE'));
 });

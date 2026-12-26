@@ -42,6 +42,7 @@ import {
   prepareInteractiveStdin,
   splitShellSegments,
   tokenizeSegment,
+  toolWorkingDirectory,
 } from './guard.mjs';
 import { saveGlobalGuardConfig, VALID_MODES, VALID_SCOPES } from './guard-config.mjs';
 
@@ -328,12 +329,7 @@ export function evaluatePreToolUse(
   const rawToolName = isAntigravity ? event?.toolCall?.name : event?.tool_name;
   const toolInput = (isAntigravity ? event?.toolCall?.args : event?.tool_input) || {};
   const toolBase = stripToolPrefix(rawToolName);
-  const fallbackCwd =
-    toolInput.workdir ||
-    toolInput.cwd ||
-    event?.cwd ||
-    (Array.isArray(event?.workspacePaths) ? event.workspacePaths[0] : null) ||
-    process.cwd();
+  const fallbackCwd = toolWorkingDirectory(event, rawToolName, toolInput);
 
   const isExternalMcp = /^mcp__/i.test(String(rawToolName || '').trim());
 

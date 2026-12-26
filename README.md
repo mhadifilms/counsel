@@ -50,6 +50,8 @@ Use `counsel approve --json` or pipe the output for machine-readable results. `c
 
 The decision and retry are saved together. Repeating an approval never renews a consumed or expired retry. Changed commands, scripts, paths or sessions require fresh review. If Counsel cannot bind an action to a real session and static target, use `--dismiss` to close it without a retry. Rejection can still require visible disclosure. If a transcript is missing, the owner can dismiss an abandoned block.
 
+Unacknowledged locks stay reviewable beyond the normal 24-hour history window. Owner-only actions such as changing guard policy or approving another command cannot receive retry grants, even from an older client. Run those actions directly in your own terminal.
+
 On clients with `PostToolUse`, the guard can use up to 500 redacted output characters from checks of the same named scratch run, including successful checks. The host, root and run must match. The path alone grants no permission. Clients with only `PreToolUse` can use evidence in the request or command.
 
 After upgrading, run `counsel install-hooks` in your terminal to refresh the bundled `/approve` skill. Existing custom skills are preserved. If the daemon predates the approval code, the hook runs the current guard in process until the daemon is refreshed.
