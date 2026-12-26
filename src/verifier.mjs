@@ -22,10 +22,10 @@
  */
 
 import { spawn, spawnSync } from 'node:child_process';
-import { readFileSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { mkdirSync, readFileSync, unlinkSync } from 'node:fs';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
+import { getCounselCacheDir } from './guard-config.mjs';
 
 export const VERIFIER_SCHEMA = {
   type: 'object',
@@ -252,26 +252,42 @@ export function buildVerifierPrompt({
   jevReasons = [],
   contextGraph,
   diff,
+  incrementalDiff = '',
+  prevRoundHeadSha = null,
+  round = 1,
   prePr = false,
   rebuttal = '',
   priorRounds = [],
-  maxDiffChars = 85_000,
+  maxDiffChars = 45_000,
 }) {
-  const header = prePr
-    ? '# Pre-PR Fresh-Context Audit: Goal vs. Actual Implementation (Read-Only)'
-    : '# Pre-PR Adversarial Verification (Read-Only Fresh Context)';
+  const isReverifyRound = Boolean(prePr && priorRounds.length > 0);
+  const effectiveRound = Math.max(round || 1, priorRounds.length + 1);
+  const header = isReverifyRound
+    ? `# Pre-PR Re-Verification Audit — Round ${effectiveRound} (Read-Only Convergence Check)`
+    : prePr
+      ? '# Pre-PR Fresh-Context Audit: Goal vs. Actual Implementation (Read-Only)'
+      : '# Pre-PR Adversarial Verification (Read-Only Fresh Context)';
 
-  const intro = prePr
+  const intro = isReverifyRound
     ? [
-        'You have ZERO prior conversation context from the builder who wrote this code.',
-        'Disregard any claims in commit messages, PR descriptions, or comments. Independently understand the **Stated Goal** (and **Agreed Plan**, if provided) and judge the **actual implementation** in this checkout across TWO axes:',
-        '  A. **Was it done the right way?** Does the diff genuinely achieve the stated goal cleanly, at the owning layer, reusing existing repo code, without over-engineering, drift, or hacky workarounds?',
-        '  B. **Does it actually work cleanly?** Are there real logic/state/concurrency bugs, security holes, broken callers, or untouched sibling registries?',
+        `This is **Re-Verification Round ${effectiveRound}**. Earlier round(s) already performed the full-diff audit and raised the specific findings listed under Prior Pre-PR Audit Rounds.`,
+        'Your job on this re-verification pass is STRICTLY focused on convergence:',
+        '  1. **Verify prior findings:** Confirm whether every blocker/major finding from the prior round is now resolved in the live checkout (or disproved by code-verified rebuttal).',
+        '  2. **Check the incremental fix diff for regressions:** Inspect the changes made since the previous round for newly introduced bugs, broken edge cases, or incomplete fixes.',
+        '  3. **Do NOT move goalposts:** Do NOT hunt for brand-new theoretical, exotic multi-step, or low-probability edge cases in already-audited code from earlier rounds just to keep the review going. Only raise a brand-new finding outside the incremental fix diff if it is a concrete, high-impact **production crash, data loss, or trivial real-world exploit**.',
+        '  4. If all prior findings are resolved cleanly and the incremental fix diff introduces no real regression, you MUST return `verdict: "PASS"` with `findings: []`!',
       ]
-    : [
-        'You were invoked ONLY because System One (TypeSafe Jev) flagged concrete risk on this change.',
-        'Your job is to find REAL defects that a user, operator, or on-call engineer would feel — BEFORE a PR is opened.',
-      ];
+    : prePr
+      ? [
+          'You have ZERO prior conversation context from the builder who wrote this code.',
+          'Disregard any claims in commit messages, PR descriptions, or comments. Independently understand the **Stated Goal** (and **Agreed Plan**, if provided) and judge the **actual implementation** in this checkout across TWO axes:',
+          '  A. **Was it done the right way?** Does the diff genuinely achieve the stated goal cleanly, at the owning layer, reusing existing repo code, without over-engineering, drift, or hacky workarounds?',
+          '  B. **Does it actually work cleanly?** Are there real logic/state/concurrency bugs, security holes, broken callers, or untouched sibling registries?',
+        ]
+      : [
+          'You were invoked ONLY because System One (TypeSafe Jev) flagged concrete risk on this change.',
+          'Your job is to find REAL defects that a user, operator, or on-call engineer would feel — BEFORE a PR is opened.',
+        ];
 
   const sections = [
     header,
@@ -375,7 +391,7 @@ export function buildVerifierPrompt({
       })
       .join('\n\n');
     sections.push(
-      '## Prior Pre-PR Audit Rounds\nVerify whether earlier findings are now fixed in the diff or disproved by code evidence. Do NOT repeat resolved findings.\n\n' +
+      '## Prior Pre-PR Audit Rounds\nVerify whether earlier findings are now fixed in the live checkout or disproved by code evidence. Do NOT repeat resolved findings, and do NOT move goalposts by inventing new exotic red-team puzzles in already-audited code.\n\n' +
         history,
     );
   }
@@ -386,12 +402,22 @@ export function buildVerifierPrompt({
     );
   }
 
-  const clippedDiff =
-    diff.length > maxDiffChars
-      ? `${diff.slice(0, maxDiffChars)}\n\n[DIFF CLIPPED AT ${maxDiffChars} CHARS — USE Read/Grep TO INSPECT REMAINING CHANGED FILES: ${(contextGraph?.sourceFiles ?? []).join(', ')}]`
-      : diff;
+  if (isReverifyRound && incrementalDiff?.trim()) {
+    const clippedInc =
+      incrementalDiff.length > maxDiffChars
+        ? `${incrementalDiff.slice(0, maxDiffChars)}\n\n[INCREMENTAL DIFF CLIPPED AT ${maxDiffChars} CHARS — USE Read/Grep FOR REMAINING CHANGES]`
+        : incrementalDiff;
+    sections.push(
+      `## Incremental Fix Diff Since Prior Round (${prevRoundHeadSha ? prevRoundHeadSha.slice(0, 8) : 'prev'}..HEAD)\nFocus verification on these fixes and the prior round findings above. Full branch changed files (for Read/Grep if needed): ${(contextGraph?.sourceFiles ?? []).join(', ')}\n\`\`\`diff\n${clippedInc}\n\`\`\``,
+    );
+  } else {
+    const clippedDiff =
+      diff.length > maxDiffChars
+        ? `${diff.slice(0, maxDiffChars)}\n\n[DIFF CLIPPED AT ${maxDiffChars} CHARS — USE Read/Grep TO INSPECT REMAINING CHANGED FILES: ${(contextGraph?.sourceFiles ?? []).join(', ')}]`
+        : diff;
 
-  sections.push(`## Diff to Verify\n\`\`\`diff\n${clippedDiff}\n\`\`\``);
+    sections.push(`## Diff to Verify\n\`\`\`diff\n${clippedDiff}\n\`\`\``);
+  }
   return sections.join('\n\n');
 }
 
@@ -652,7 +678,9 @@ async function runSingleBackend({
   }
 
   if (chosen === 'codex') {
-    const outFile = join(tmpdir(), `counsel-codex-${randomUUID()}.json`);
+    const tmpDir = join(getCounselCacheDir(), 'verifier-tmp');
+    mkdirSync(tmpDir, { recursive: true, mode: 0o700 });
+    const outFile = join(tmpDir, `counsel-codex-${randomUUID()}.json`);
     const args = [
       'exec',
       '--sandbox',
@@ -691,7 +719,11 @@ async function runSingleBackend({
         ...parsed,
       };
     } finally {
-      rmSync(outFile, { force: true });
+      try {
+        unlinkSync(outFile);
+      } catch {
+        // already removed or never created
+      }
     }
   }
 
@@ -778,6 +810,9 @@ export async function runScopedVerifier({
   jevReasons = [],
   contextGraph,
   diff,
+  incrementalDiff = '',
+  prevRoundHeadSha = null,
+  round = 1,
   prePr = false,
   rebuttal = '',
   priorRounds = [],
@@ -794,6 +829,9 @@ export async function runScopedVerifier({
     jevReasons,
     contextGraph,
     diff,
+    incrementalDiff,
+    prevRoundHeadSha,
+    round,
     prePr,
     rebuttal,
     priorRounds,

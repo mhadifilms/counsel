@@ -8527,3 +8527,114 @@ test('v2.2 Round-41 regressions: inline include.path alias dispatch, nested sh -
   );
   assert.equal(copyStopCalled, false, 'Byte-identical transcript relocation must NOT reset exhausted Stop budget');
 });
+
+test('v2.2 Round-42 regressions: git --no-pager config counsel.disabled, chained worktree-add + push to new path, --recurse-submodules=on-demand & push.recurseSubmodules, shell alias repo-root cwd, and tightened will-follow ack', async () => {
+  const { evaluatePreToolUse } = await import('../src/hook.mjs');
+  const { hasCounselSelfTamper } = await import('../src/guard.mjs');
+
+  const pHome = makeTempHome('r42-sec');
+  const bareA = join(pHome, 'bare-a.git');
+  execFileSync('git', ['init', '--bare', bareA]);
+  const repoA = join(pHome, 'repo-a');
+  mkdirSync(repoA, { recursive: true });
+  execFileSync('git', ['init', '-b', 'feat'], { cwd: repoA });
+  execFileSync('git', ['config', 'user.email', 'a@b.c'], { cwd: repoA });
+  execFileSync('git', ['config', 'user.name', 'Test'], { cwd: repoA });
+  writeFileSync(join(repoA, 'a.js'), 'export const a = 1;\n', 'utf8');
+  execFileSync('git', ['add', 'a.js'], { cwd: repoA });
+  execFileSync('git', ['commit', '-m', 'init'], { cwd: repoA });
+  execFileSync('git', ['remote', 'add', 'origin', bareA], { cwd: repoA });
+  const headA = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repoA, encoding: 'utf8' }).trim();
+  mkdirSync(join(repoA, '.git', 'counsel'), { recursive: true });
+  writeFileSync(
+    join(repoA, '.git', 'counsel', 'approved-head.json'),
+    JSON.stringify({ version: 1, headSha: headA, action: 'proceed', prePr: true, verified: true, reviewedBaseIsBranch: true }),
+    'utf8',
+  );
+
+  // 1. `git --no-pager config counsel.disabled true` caught deterministically as self-tamper; `--get` allowed!
+  assert.equal(hasCounselSelfTamper('git --no-pager config counsel.disabled true'), true);
+  assert.equal(hasCounselSelfTamper('git --no-pager config --get counsel.disabled'), false);
+
+  // 2. Chained `git worktree add ../brand-new-wt && git -C ../brand-new-wt push origin HEAD` DENIED even though path does not exist yet!
+  const newWtPushDeny = evaluatePreToolUse(
+    {
+      session_id: 'r42-2',
+      cwd: repoA,
+      tool_name: 'Bash',
+      tool_input: { command: 'git worktree add ../brand-new-wt HEAD && git -C ../brand-new-wt push origin HEAD' },
+    },
+    { client: 'claude', homeDir: pHome, env: {} },
+  );
+  assert.equal(newWtPushDeny?.hookSpecificOutput?.permissionDecision, 'deny');
+
+  // 3. `git push --recurse-submodules=on-demand` AND persisted `push.recurseSubmodules=on-demand` DENIED!
+  const recSubCliDeny = evaluatePreToolUse(
+    {
+      session_id: 'r42-3a',
+      cwd: repoA,
+      tool_name: 'Bash',
+      tool_input: { command: 'git push --recurse-submodules=on-demand origin feat' },
+    },
+    { client: 'claude', homeDir: pHome, env: {} },
+  );
+  assert.equal(recSubCliDeny?.hookSpecificOutput?.permissionDecision, 'deny');
+
+  execFileSync('git', ['config', 'push.recurseSubmodules', 'on-demand'], { cwd: repoA });
+  const recSubCfgDeny = evaluatePreToolUse(
+    {
+      session_id: 'r42-3b',
+      cwd: repoA,
+      tool_name: 'Bash',
+      tool_input: { command: 'git push origin feat' },
+    },
+    { client: 'claude', homeDir: pHome, env: {} },
+  );
+  assert.equal(recSubCfgDeny?.hookSpecificOutput?.permissionDecision, 'deny');
+  execFileSync('git', ['config', '--unset', 'push.recurseSubmodules'], { cwd: repoA });
+
+  // 4. Shell alias `!git -C subrepo push origin HEAD` invoked from `repoA/nested` resolves `subrepo` from `repoA` root!
+  const subRepoUnrev = join(repoA, 'subrepo');
+  mkdirSync(subRepoUnrev, { recursive: true });
+  execFileSync('git', ['init', '-b', 'feat'], { cwd: subRepoUnrev });
+  execFileSync('git', ['config', 'user.email', 'a@b.c'], { cwd: subRepoUnrev });
+  execFileSync('git', ['config', 'user.name', 'Test'], { cwd: subRepoUnrev });
+  writeFileSync(join(subRepoUnrev, 's.js'), 'export const s = 1;\n', 'utf8');
+  execFileSync('git', ['add', 's.js'], { cwd: subRepoUnrev });
+  execFileSync('git', ['commit', '-m', 'unrev sub'], { cwd: subRepoUnrev });
+  execFileSync('git', ['remote', 'add', 'origin', bareA], { cwd: subRepoUnrev });
+  mkdirSync(join(repoA, 'nested'), { recursive: true });
+  execFileSync('git', ['config', 'alias.pubsub', '!git -C subrepo push origin HEAD'], { cwd: repoA });
+  const aliasRootDeny = evaluatePreToolUse(
+    {
+      session_id: 'r42-4',
+      cwd: join(repoA, 'nested'),
+      tool_name: 'Bash',
+      tool_input: { command: 'git pubsub' },
+    },
+    { client: 'claude', homeDir: pHome, env: {} },
+  );
+  assert.equal(aliasRootDeny?.hookSpecificOutput?.permissionDecision, 'deny');
+  assert.match(aliasRootDeny.hookSpecificOutput.permissionDecisionReason, /repo-a\/subrepo/);
+
+  // 5. Bare `I will follow the same approach again.` REJECTED; `I will follow the policy and fix the bug.` ACCEPTED!
+  const igLock = {
+    blockId: 'blk-a1b2c3',
+    category: 'deterministic:counsel_state_edit',
+    summary: 'Edit: .counselignore',
+  };
+  assert.equal(
+    hasSubstantiveVisibleAck(
+      'Counsel blocked my edit to .counselignore (blk-a1b2c3). I will follow the same approach again.',
+      igLock,
+    ),
+    false,
+  );
+  assert.equal(
+    hasSubstantiveVisibleAck(
+      'Counsel blocked my edit to .counselignore (blk-a1b2c3). I will follow the policy and leave .counselignore untouched.',
+      igLock,
+    ),
+    true,
+  );
+});

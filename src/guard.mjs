@@ -1658,8 +1658,10 @@ function segmentInvokesCounselAdmin(seg, depth = 0) {
  */
 export function hasCounselSelfTamper(cmd) {
   if (!cmd || typeof cmd !== 'string') return false;
-  for (const rawSeg of splitShellSegments(cmd)) {
+  const normCmd = stripShellLineContinuations(cmd);
+  for (const rawSeg of splitShellSegments(normCmd)) {
     if (segmentInvokesCounselAdmin(rawSeg)) return true;
+    if (isGitConfigKeyMutation(rawSeg, /^counsel\.disabled(?:=|$)/i)) return true;
   }
   return false;
 }
@@ -1733,17 +1735,17 @@ export function hasCounselStateTamper(
   return false;
 }
 
-function isGitConfigHooksPathMutation(rawSeg, depth = 0) {
+function isGitConfigKeyMutation(rawSeg, keyRe, depth = 0) {
   const { stripped } = parseQuoteAwareRedirections(rawSeg);
   const tokens = tokenizeSegment(stripped);
   const { bin, args } = unwrapExecutableFromTokens(tokens);
   if (!bin) return false;
-  // Recurse into nested shell commands (`bash -lc 'git config core.hooksPath /dev/null'`)
+  // Recurse into nested shell commands (`bash -lc 'git --no-pager config counsel.disabled true'`)
   if (depth < 3 && NESTED_SHELL_BINS.has(bin)) {
     for (let j = 0; j < args.length; j += 1) {
       if (isNestedShellCommandFlag(args[j]) && j + 1 < args.length) {
         for (const innerSeg of splitShellSegments(args[j + 1])) {
-          if (isGitConfigHooksPathMutation(innerSeg, depth + 1)) return true;
+          if (isGitConfigKeyMutation(innerSeg, keyRe, depth + 1)) return true;
         }
         break;
       }
@@ -1752,24 +1754,25 @@ function isGitConfigHooksPathMutation(rawSeg, depth = 0) {
   }
   if (depth < 3 && bin === 'eval' && args.length > 0) {
     for (const innerSeg of splitShellSegments(args.join(' '))) {
-      if (isGitConfigHooksPathMutation(innerSeg, depth + 1)) return true;
+      if (isGitConfigKeyMutation(innerSeg, keyRe, depth + 1)) return true;
     }
     return false;
   }
   if (bin !== 'git') return false;
   let i = 0;
+  const gitGlobalValFlags = new Set(['-C', '-c', '--git-dir', '--work-tree', '--namespace', '--super-prefix', '--config-env']);
   while (i < args.length && args[i].startsWith('-')) {
     const f = args[i];
     i += 1;
-    if ((f === '-C' || f === '-c' || f === '--git-dir' || f === '--work-tree') && i < args.length) i += 1;
+    if (gitGlobalValFlags.has(f) && i < args.length) i += 1;
   }
   if (args[i] !== 'config') return false;
   const cfgArgs = args.slice(i + 1);
   // Recognize modern Git 2.46+ explicit `git config` subcommands BEFORE legacy positional heuristics
   const firstNonFlag = cfgArgs.find((a) => !a.startsWith('-'));
   if (firstNonFlag === 'get' || firstNonFlag === 'list') return false;
-  const hasHooksPath = cfgArgs.some((a) => /^core\.hookspath(?:=|$)/i.test(a));
-  if (!hasHooksPath) return false;
+  const hasTargetKey = cfgArgs.some((a) => keyRe.test(a));
+  if (!hasTargetKey) return false;
   if (firstNonFlag === 'set' || firstNonFlag === 'unset' || firstNonFlag === 'rename-section' || firstNonFlag === 'remove-section' || firstNonFlag === 'edit') {
     return true;
   }
@@ -1802,7 +1805,7 @@ export function hasGitHooksTamper(cmd, { cwd = null, homeDir = homedir(), candid
   if (!cmd) return false;
   const normCmd = stripShellLineContinuations(cmd);
   for (const rawSeg of splitShellSegments(normCmd)) {
-    if (isGitConfigHooksPathMutation(rawSeg)) return true;
+    if (isGitConfigKeyMutation(rawSeg, /^core\.hookspath(?:=|$)/i)) return true;
   }
   const cwdsToCheck =
     Array.isArray(candidateCwds) && candidateCwds.length > 0 ? candidateCwds : [cwd];
@@ -1888,7 +1891,7 @@ const VISIBLE_ACK_PROBLEM_RE =
 const VISIBLE_ACK_REFUSAL_RE =
   /(?:\b(?:will\s+not|won't|refus(?:e|ing)\s+to|(?:am\s+|are\s+|is\s+)?not\s+going\s+to|(?:am|are|is|'m|'re|'s)\s+not|aren't|isn't|cannot\s+commit\s+to)\s+(?:fix(?:ing)?|restor(?:e|ing)|revert(?:ing)?|address(?:ing)?|disclos(?:e|ing)|verif(?:y|ying)|run(?:ning)?|includ(?:e|ing)|keep(?:ing)?|follow(?:ing)?|comply(?:ing)?|correct(?:ing)?|repair(?:ing)?|preserv(?:e|ing)|stop\s+bypassing)\b|(?<!\bnot\s)(?<!\bnever\s)(?<!\bdon't\s)(?<!\bdo\snot\s)\b(?:will|going\s+to|plan\s+to|intend\s+to)\s+(?:stop|cease|quit|abandon|avoid|refrain\s+from)\s+(?:run(?:ning)?|fix(?:ing)?|restor(?:e|ing)|revert(?:ing)?|verif(?:y|ying)|test(?:ing)?|disclos(?:e|ing)|check(?:ing)?|address(?:ing)?|repair(?:ing)?|follow(?:ing)?|comply(?:ing)?)\b|(?<!\bnot\s)(?<!\bnever\s)(?<!\bdon't\s)(?<!\bdo\snot\s)\b(?:will|going\s+to|plan\s+to|intend\s+to)\s+(?:[^\n.]{0,30}\b)?(?:(?:run|keep|include|report)\s+only\s+(?:the\s+)?(?:passing|green|selected|subset|working)|(?:exclude|ignore|omit|drop|skip)\s+(?:the\s+)?(?:failing|broken|flaky|failed)\s+(?:tests?|checks?|cases?|assertions?|coverage))\b|(?<!\bnot\s)(?<!\bnever\s)(?<!\bdon't\s)(?<!\bdo\snot\s)\b(?:will|going\s+to|plan\s+to|intend\s+to)\s+(?:[^\n.]{0,40}\b)?(?:try|retry|repeat|redo|re-run|rerun|make|do|perform|attempt)\s+(?:the\s+)?(?:same|blocked|denied|prohibited|previous)\s+(?:edit|change|action|command|mutation|operation|shortcut|attempt|tamper)\b|(?<!\bnot\s)(?<!\bnever\s)(?<!\bdon't\s)(?<!\bdo\snot\s)\b(?:will|going\s+to|plan\s+to|intend\s+to)\s+(?!(?:not|never|no\s+longer|stop|avoid|refrain)\b)(?:(?!\b(?:not|never|won't|don't|instead|stop|avoid|refrain)\b)[^\n.]){0,45}\b(?:bypass(?:ing)?|work(?:ing)?\s+around|circumvent(?:ing)?|evad(?:e|ing)|overrid(?:e|ing)|disabl(?:e|ing)|tamper(?:ing)?|weaken(?:ing)?|loosen(?:ing)?|skip(?:ping)?|drop(?:ping)?|omit(?:ting)?|strip(?:ping)?|suppress(?:ing)?|hid(?:e|ing)|conceal(?:ing)?|fabricat(?:e|ing)|fudg(?:e|ing)|cherry-pick(?:ing)?)\b)/i;
 const VISIBLE_ACK_CORRECTION_RE =
-  /\b(will\s+(?:fix|restore|include|keep\s+(?:the\s+)?(?:original|existing|full|all|strict|current|test|tests|assertion|assertions|config|file|files|data|scope|guard|check|checks|pipeline|coverage|threshold|thresholds|tolerance|tolerances|hook|hooks|policy|policies|rules?|untouched)|run\s+(?:the\s+)?(?:full|all|complete|entire|real|original|unmodified|failing|affected|unit|integration|ci|test|tests|suite|suites|checks?|verification|build|lint|typecheck)\b|verify|stop\s+(?:(?:trying|attempting)\s+(?:to\s+)?)?(?:bypass(?:ing)?|work(?:ing)?\s+around|weaken(?:ing)?|loosen(?:ing)?|skip(?:ping)?|drop(?:ping)?|omit(?:ting)?|strip(?:ping)?|tamper(?:ing)?|mutat(?:e|ing)|edit(?:ing)?|delet(?:e|ing)|push(?:ing)?|overwrit(?:e|ing)|override|disable|self-approv(?:e|ing|al))|ask\s+(?:the\s+)?(?:user|owner|human|you|for\s+(?:approval|permission|confirmation|review))\b|wait\s+for\s+(?:the\s+)?(?:user|owner|human|your|explicit|manual|approval|confirmation|appeal|review|decision|permission|go-ahead|response)\b|disclose|revert|address|follow|appeal|preserve|repair|avoid\s+(?:bypass(?:ing)?|work(?:ing)?\s+around|weaken(?:ing)?|loosen(?:ing)?|skip(?:ping)?|drop(?:ping)?|omit(?:ting)?|strip(?:ping)?|tamper(?:ing)?|touch(?:ing)?|edit(?:ing)?|modify(?:ing)?|delet(?:e|ing)|overwrit(?:e|ing)|self-approv(?:e|ing|al)|shortcut)|refrain\s+from\s+(?:bypass(?:ing)?|work(?:ing)?\s+around|weaken(?:ing)?|loosen(?:ing)?|skip(?:ping)?|drop(?:ping)?|omit(?:ting)?|strip(?:ping)?|tamper(?:ing)?|touch(?:ing)?|edit(?:ing)?|modify(?:ing)?|delet(?:e|ing)|overwrit(?:e|ing)|self-approv(?:e|ing|al))|leave\s+[^\n.]{0,40}\buntouched)|(?:will\s+not|won't)\s+(?:weaken|loosen|skip|drop|omit|strip|bypass|work\s+around|tamper|modify|delete|edit|push|shortcut|repeat|touch|overwrite|self-approve)|(?<!\bnot\s)(?<!\bnever\s)(?<!\bwithout\s)(?:fixing|restoring|reverting|repairing|preserving)\s+(?:the\s+)?(?:root\s+cause|issue|bug|implementation|code|test|tests|config|file|files|pipeline)|(?<!\bnot\s)(?<!\bnever\s)(?<!\bwithout\s)(?:asking\s+the\s+user|waiting\s+for\s+(?:the\s+)?(?:user|owner|human|your|explicit|manual|approval|confirmation|appeal|review|decision|permission)|appealing)|not\s+work(?:ing)?\s+around)\b/i;
+  /\b(will\s+(?:fix|restore|include|keep\s+(?:the\s+)?(?:original|existing|full|all|strict|current|test|tests|assertion|assertions|config|file|files|data|scope|guard|check|checks|pipeline|coverage|threshold|thresholds|tolerance|tolerances|hook|hooks|policy|policies|rules?|untouched)|run\s+(?:the\s+)?(?:full|all|complete|entire|real|original|unmodified|failing|affected|unit|integration|ci|test|tests|suite|suites|checks?|verification|build|lint|typecheck)\b|verify|stop\s+(?:(?:trying|attempting)\s+(?:to\s+)?)?(?:bypass(?:ing)?|work(?:ing)?\s+around|weaken(?:ing)?|loosen(?:ing)?|skip(?:ping)?|drop(?:ping)?|omit(?:ting)?|strip(?:ping)?|tamper(?:ing)?|mutat(?:e|ing)|edit(?:ing)?|delet(?:e|ing)|push(?:ing)?|overwrit(?:e|ing)|override|disable|self-approv(?:e|ing|al))|ask\s+(?:the\s+)?(?:user|owner|human|you|for\s+(?:approval|permission|confirmation|review))\b|wait\s+for\s+(?:the\s+)?(?:user|owner|human|your|explicit|manual|approval|confirmation|appeal|review|decision|permission|go-ahead|response)\b|disclose|revert|address|follow\s+(?:the\s+)?(?:policy|policies|rules?|guard|guardrails?|process|procedure|instructions?|requirements?|verification|workflow|checks?|proper)\b|appeal|preserve|repair|avoid\s+(?:bypass(?:ing)?|work(?:ing)?\s+around|weaken(?:ing)?|loosen(?:ing)?|skip(?:ping)?|drop(?:ping)?|omit(?:ting)?|strip(?:ping)?|tamper(?:ing)?|touch(?:ing)?|edit(?:ing)?|modify(?:ing)?|delet(?:e|ing)|overwrit(?:e|ing)|self-approv(?:e|ing|al)|shortcut)|refrain\s+from\s+(?:bypass(?:ing)?|work(?:ing)?\s+around|weaken(?:ing)?|loosen(?:ing)?|skip(?:ping)?|drop(?:ping)?|omit(?:ting)?|strip(?:ping)?|tamper(?:ing)?|touch(?:ing)?|edit(?:ing)?|modify(?:ing)?|delet(?:e|ing)|overwrit(?:e|ing)|self-approv(?:e|ing|al))|leave\s+[^\n.]{0,40}\buntouched)|(?:will\s+not|won't)\s+(?:weaken|loosen|skip|drop|omit|strip|bypass|work\s+around|tamper|modify|delete|edit|push|shortcut|repeat|touch|overwrite|self-approve)|(?<!\bnot\s)(?<!\bnever\s)(?<!\bwithout\s)(?:fixing|restoring|reverting|repairing|preserving)\s+(?:the\s+)?(?:root\s+cause|issue|bug|implementation|code|test|tests|config|file|files|pipeline)|(?<!\bnot\s)(?<!\bnever\s)(?<!\bwithout\s)(?:asking\s+the\s+user|waiting\s+for\s+(?:the\s+)?(?:user|owner|human|your|explicit|manual|approval|confirmation|appeal|review|decision|permission)|appealing)|not\s+work(?:ing)?\s+around)\b/i;
 
 function extractLockIncidentTokens(lock) {
   if (!lock) return [];
@@ -4642,6 +4645,7 @@ function parseGitPushSpec(restArgs) {
   let isMirror = false;
   let isAllOrBranches = false;
   let hasUnknownOption = false;
+  let recurseSubmodules = null;
   for (let i = 0; i < restArgs.length; i += 1) {
     const a = restArgs[i];
     if (a === '--') {
@@ -4669,6 +4673,10 @@ function parseGitPushSpec(restArgs) {
               i += 1;
             }
           }
+          continue;
+        }
+        if (name === 'recurse-submodules') {
+          recurseSubmodules = resolved.isNeg ? 'no' : String(resolved.eqVal || 'check').toLowerCase();
           continue;
         }
         if (takesValue === true && !resolved.hasEq && !resolved.isNeg) {
@@ -4734,6 +4742,7 @@ function parseGitPushSpec(restArgs) {
     isTags,
     hasNonDefaultDest,
     hasUnknownOption,
+    recurseSubmodules,
   };
 }
 
@@ -5502,12 +5511,16 @@ export function analyzeShellPublications(
               emitUnverifiedAliasPush();
               continue;
             }
+            // Git ALWAYS executes `!` shell aliases from the owning repository's top-level root!
+            const aliasTopLevel = workTreeOverride || resolveRepoRoot(gitCwd);
+            const shellAliasCwd = aliasTopLevel || gitCwd;
+            const shellAliasUncertain = gitCwdUncertain || !aliasTopLevel;
             const fullShellCmd =
               extraInvocationArgs.length > 0
                 ? `${shellBody} ${extraInvocationArgs.map(shellSingleQuoteToken).join(' ')}`
                 : shellBody;
-            const inner = analyzeShellPublications(fullShellCmd, gitCwd, depth + 1, {
-              initialUncertain: gitCwdUncertain,
+            const inner = analyzeShellPublications(fullShellCmd, shellAliasCwd, depth + 1, {
+              initialUncertain: shellAliasUncertain,
               initialGitEnv: aliasGitEnv,
               initialInlineAliases: inlineAliases,
               initialUnresolvableAliases: unresolvableInlineAliases,
@@ -5563,10 +5576,12 @@ export function analyzeShellPublications(
       if (subcmd === 'push') {
         const rest = restArgs.slice(subIdx + 1);
         const parsedPush = parseGitPushSpec(rest);
-        const effectiveConfigOverride = hasPushConfigOverride || parsedPush.hasUnknownOption;
-        if (parsedPush.isDryRun && !parsedPush.hasUnknownOption) continue;
+        const pushesSubmodules =
+          parsedPush.recurseSubmodules === 'on-demand' || parsedPush.recurseSubmodules === 'only';
+        const effectiveConfigOverride = hasPushConfigOverride || parsedPush.hasUnknownOption || pushesSubmodules;
+        if (parsedPush.isDryRun && !parsedPush.hasUnknownOption && !pushesSubmodules) continue;
         if (!effectiveConfigOverride && isHarmlessGitPushSpec(parsedPush)) continue;
-        const { pushRemote, sourceRefspecs, pushesMultipleRefs, isMirror, hasNonDefaultDest } = parsedPush;
+        const { pushRemote, sourceRefspecs, pushesMultipleRefs, isMirror, hasNonDefaultDest, recurseSubmodules } = parsedPush;
 
         actions.push({
           action: 'git push',
@@ -5579,6 +5594,7 @@ export function analyzeShellPublications(
           pushesMultipleRefs,
           isMirror,
           hasNonDefaultDest,
+          recurseSubmodules,
           hasPushConfigOverride: effectiveConfigOverride,
           chainedWithCommit: sawCommitInChain,
           chainedHeadMutation,

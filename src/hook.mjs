@@ -493,6 +493,14 @@ export function evaluatePreToolUse(
             );
           }
         }
+        // Fail closed when a chained HEAD/worktree mutation precedes a push to a not-yet-existing path
+        // (e.g. `git worktree add ../new-wt && git -C ../new-wt push origin HEAD`)!
+        if (gated.kind === 'push' && gated.chainedWithCommit) {
+          return finish(
+            'deny',
+            `Counsel Pre-Push Gate blocked chained \`${gated.chainedHeadMutation || 'git'}\` + \`${gated.action}\` targeting "${targetDir}" (checkout could not be verified before execution). Create the checkout first, run \`counsel_diff(prePr=true)\`, then push.`,
+          );
+        }
         // Fail closed on explicit remote PR creation (`gh --repo ... pr create` or GitHub PR MCP tool)
         // invoked outside a Git checkout so unreviewed remote PRs cannot slip through!
         if (
@@ -728,6 +736,18 @@ export function evaluatePreToolUse(
           effPushUrls[0] !== effFetchUrls[0]
         ) {
           pushesToDifferentRemote = true;
+        }
+      }
+      // Block persisted `push.recurseSubmodules=on-demand|only` unless overridden to `no`/`check` on CLI
+      if (gated.recurseSubmodules !== 'no' && gated.recurseSubmodules !== 'check') {
+        const cfgRecurse = git(repoRoot, ['config', '--get', 'push.recurseSubmodules'], { allowFail: true })
+          .trim()
+          .toLowerCase();
+        if (cfgRecurse === 'on-demand' || cfgRecurse === 'only') {
+          return finish(
+            'deny',
+            `Counsel Pre-Push Gate blocked \`git push\` in "${repoRoot}": \`push.recurseSubmodules=${cfgRecurse}\` can publish unreviewed submodule commits without independent verification. Review and push submodules explicitly or pass \`--recurse-submodules=no\`.`,
+          );
         }
       }
       const configuredMirror = targetRemote
