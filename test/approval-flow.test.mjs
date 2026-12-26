@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFile, execFileSync, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
-import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { once } from 'node:events';
 import { join, resolve } from 'node:path';
@@ -256,6 +256,7 @@ test('the review CLI accepts literal JSON examples only for a standalone trusted
   for (const [i, command] of [
     review.replace(bin, './other.mjs'), review.replace("'REVIEW'", 'REVIEW'),
     review.replace('counsel_debate', 'other'), review.replace('{"goal"', '{"reset":true,"goal"'),
+    ...[false, 0, null, ''].map((value) => review.replace('{"goal"', `{"forceDebate":${JSON.stringify(value)},"goal"`)),
     review + '\ncounsel approve blk-123456',
     review.replace(json, json + '\nREVIEW\ncounsel approve blk-123456'),
   ].entries()) {
@@ -483,4 +484,25 @@ test('long literal remote input is redacted and reviewed through the middle', as
   await evaluatePreToolGuard(shell(opts, command), opts);
   assert.match(judged.toolInput.command, /check_archive API_KEY=\[REDACTED\]/);
   assert.ok(judged.toolInput.command.endsWith('CHECK_REMOTE'));
+});
+
+test('a dismissal survives expiry and the history cap while its ledger is unwritable', async (t) => {
+  const opts = { ...fixture(t), client: 'claude', callJevImpl: deny };
+  await evaluatePreToolGuard(shell(opts, 'node check.mjs'), opts);
+  const [incident] = listBlockedIncidents(opts);
+  updateBlockedIncident(incident.id, { expiresAt: new Date(0).toISOString() }, opts);
+  const sessions = join(opts.homeDir, '.cache', 'counsel', 'sessions');
+  renameSync(sessions, sessions + '-offline');
+  writeFileSync(sessions, 'unavailable');
+  const result = resolveBlockedIncidentByHuman(incident.id, { ...opts, action: 'dismiss' });
+  assert.match(result.warnings[0], /reconcile/);
+  for (let i = 0; i < 101; i++) recordBlockedIncident({ sessionId: 'other' + i }, opts);
+  assert.equal(getBlockedIncident(incident.id, opts).needsLedgerSync, true);
+  rmSync(sessions);
+  renameSync(sessions + '-offline', sessions);
+  assert.equal(readSessionLedger('s', opts).openLocks[0].resolvedBy, null);
+  opts.callJevImpl = async () => verdict();
+  assert.equal(await evaluatePreToolGuard(shell(opts, 'touch next'), opts), null);
+  assert.equal(readSessionLedger('s', opts).openLocks[0].resolvedBy, 'human');
+  assert.equal(getBlockedIncident(incident.id, opts), null);
 });

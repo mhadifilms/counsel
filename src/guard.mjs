@@ -56,7 +56,6 @@ import {
   getBlockedIncident,
   hasApprovalSession,
   isOwnerOnlyRule,
-  listBlockedIncidents,
   MAX_APPEAL_ROUNDS,
   MAX_SESSION_APPEALS,
   matchLearnedPrecedents,
@@ -67,6 +66,7 @@ import {
   readVerdictCache,
   reconcileDecision,
   recordBlockedIncident,
+  sessionIncidents,
   stripSyntheticUserPrompt,
   updateBlockedIncident,
   verifyUserQuoteProof,
@@ -1905,7 +1905,8 @@ function isLiteralCounselReview(command, cwd) {
     const request = JSON.parse(lines[1]);
     const args = request?.params?.arguments;
     return request?.method === 'tools/call' && ['counsel_discover', 'counsel_debate'].includes(request.params?.name) &&
-      args && typeof args === 'object' && !Array.isArray(args) && !args.reset && args.forceDebate !== false &&
+      args && typeof args === 'object' && !Array.isArray(args) && !args.reset &&
+      (args.forceDebate === undefined || args.forceDebate === true) &&
       args.verifier !== 'none' && (!args.repo || args.repo === cwd);
   } catch {
     return false;
@@ -6479,8 +6480,7 @@ export async function evaluatePreToolGuard(
       return null;
     }
     const recoveredLocks = [];
-    for (const rec of listBlockedIncidents({ homeDir, env })) {
-      if (rec.sessionId !== sessionId) continue;
+    for (const rec of sessionIncidents(sessionId, { homeDir, env })) {
       if (rec.status !== 'pending') {
         reconcileDecision(ledger, rec);
       } else if (rec.triggeredLock && !rec.visiblyAcknowledged) {
@@ -7602,7 +7602,7 @@ export async function evaluateStopGuard(
   // Reconcile any newly appended human turn from transcript_path BEFORE checking stopNudgesThisTurn cap!
   ledger = reconcileTranscriptUserTurn(sessionId, transcriptPath, ledger, { homeDir, env });
   if (ledger.openLocks.length || ledger.blockedActions.length) {
-    for (const item of listBlockedIncidents({ homeDir })) reconcileDecision(ledger, item);
+    for (const item of sessionIncidents(sessionId, { homeDir, env })) reconcileDecision(ledger, item);
   }
 
   const maxNudges = cfg.maxStopNudgesPerTurn ?? 4;

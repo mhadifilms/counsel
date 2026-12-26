@@ -151,11 +151,15 @@ function activeTicket(ticket, now = Date.now()) {
   return ticket && !ticket.consumed && !ticket.revokedAt && Date.parse(ticket.expiresAt) > now;
 }
 
+function mustRetain(item, now) {
+  return item.needsLedgerSync || unresolvedLock(item) || activeTicket(item.ticket, now);
+}
+
 export function listBlockedIncidents({ homeDir = homedir(), status = null } = {}) {
   const now = Date.now();
   const raw = safeReadJson(getPendingBlocksPath(homeDir), []);
   const items = Array.isArray(raw)
-    ? raw.filter((x) => !x.expiresAt || Date.parse(x.expiresAt) > now || activeTicket(x.ticket, now) || unresolvedLock(x))
+    ? raw.filter((x) => !x.expiresAt || Date.parse(x.expiresAt) > now || mustRetain(x, now))
     : [];
   if (!status) return items;
   return items.filter((x) => x.status === status);
@@ -268,7 +272,7 @@ export function recordBlockedIncident(
 
     items.push(record);
     writeJsonAtomic(getPendingBlocksPath(homeDir), items.filter((item, index) =>
-      index >= items.length - MAX_PENDING_RECORDS || activeTicket(item.ticket, now) || unresolvedLock(item)));
+      index >= items.length - MAX_PENDING_RECORDS || mustRetain(item, now)));
     return record;
   });
 }
@@ -408,6 +412,36 @@ export function reconcileDecision(ledger, item) {
   }
 }
 
+// Called under the incident lock. A crash between the two files must leave
+// the decision available for repair, even when the original incident expired.
+function syncLedger(sessionId, decisions, save, options) {
+  try {
+    mutateSessionLedger(sessionId, (ledger) => {
+      for (const item of decisions) reconcileDecision(ledger, item);
+      return ledger;
+    }, options);
+    if (decisions.some((item) => item.needsLedgerSync)) {
+      for (const item of decisions) delete item.needsLedgerSync;
+      save();
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function sessionIncidents(sessionId, { homeDir = homedir(), env = process.env } = {}) {
+  const sameSession = (item) => item.sessionId === sessionId;
+  const items = listBlockedIncidents({ homeDir }).filter(sameSession);
+  if (!items.some((item) => item.needsLedgerSync)) return items;
+  return withDecisions(homeDir, (all, save) => {
+    const latest = all.filter(sameSession);
+    const retry = latest.filter((item) => item.needsLedgerSync);
+    if (retry.length) syncLedger(sessionId, retry, save, { homeDir, env });
+    return latest;
+  });
+}
+
 function retryState(item, ticket) {
   if (!canRetryIncident(item)) return 'unavailable';
   if (activeTicket(ticket)) return 'available';
@@ -468,20 +502,14 @@ function commitDecision(blockId, { action, source, scope, note, roundEntry, requ
         item.ticket.revokedAt = item.resolvedAt;
       }
       removeLegacyTickets(homeDir, blockId);
+      if (item.triggeredLock && item.sessionId) item.needsLedgerSync = true;
       save();
     }
     // The owner decision is durable. Never report it as failed because a
     // secondary view or an optional learned precedent could not be written.
     const warnings = [];
-    if (item.sessionId) {
-      try {
-        mutateSessionLedger(item.sessionId, (ledger) => {
-          reconcileDecision(ledger, item);
-          return ledger;
-        }, { homeDir, env });
-      } catch {
-        warnings.push('Decision saved. The guard will reconcile the session on the next check.');
-      }
+    if (item.sessionId && !syncLedger(item.sessionId, [item], save, { homeDir, env })) {
+      warnings.push('Decision saved. The guard will reconcile the session on the next check.');
     }
     let precedent = null;
     if (!appeal && teach && !repeat && action !== 'dismiss') {
