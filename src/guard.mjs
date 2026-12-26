@@ -51,6 +51,7 @@ import {
   computeActionHash,
   consumeApprovalTicket,
   getBlockedIncident,
+  listBlockedIncidents,
   MAX_APPEAL_ROUNDS,
   MAX_SESSION_APPEALS,
   matchLearnedPrecedents,
@@ -931,22 +932,44 @@ function extractFindExecActions(args) {
 function shellSingleQuoteToken(s) {
   return `'${String(s).replace(/'/g, `'\\''`)}'`;
 }
-function operandMatchesProtectedTarget(operand, targetPathRe, effectiveCwd = null, homeDir = homedir()) {
+function operandMatchesProtectedTarget(
+  operand,
+  targetPathRe,
+  effectiveCwd = null,
+  homeDir = homedir(),
+  matchedTargetsOut = null,
+) {
   if (!operand || typeof operand !== 'string') return false;
-  if (targetPathRe.test(operand)) return true;
+  if (targetPathRe.test(operand)) {
+    if (Array.isArray(matchedTargetsOut)) matchedTargetsOut.push(operand);
+    return true;
+  }
   if (!operand.startsWith('-')) {
     const exp = expandShellDirToken(operand, homeDir);
     if (effectiveCwd || isAbsolute(exp)) {
       const abs = isAbsolute(exp) ? resolve(exp) : resolve(effectiveCwd, exp);
-      if (targetPathRe.test(abs)) return true;
+      if (targetPathRe.test(abs)) {
+        if (Array.isArray(matchedTargetsOut)) matchedTargetsOut.push(abs);
+        return true;
+      }
       const real = safeResolveRealPath(exp, effectiveCwd || process.cwd());
-      if (real && real !== abs && targetPathRe.test(real)) return true;
+      if (real && real !== abs && targetPathRe.test(real)) {
+        if (Array.isArray(matchedTargetsOut)) matchedTargetsOut.push(real);
+        return true;
+      }
     }
   }
   return false;
 }
 
-function segmentMutatesTarget(rawSeg, targetPathRe, depth = 0, segCwd = null, homeDir = homedir()) {
+function segmentMutatesTarget(
+  rawSeg,
+  targetPathRe,
+  depth = 0,
+  segCwd = null,
+  homeDir = homedir(),
+  matchedTargetsOut = null,
+) {
   const seg = stripHarmlessRedirects(rawSeg);
   const { targets: redirectTargets, stripped } = parseQuoteAwareRedirections(seg);
   const tokens = tokenizeSegment(stripped);
@@ -960,7 +983,7 @@ function segmentMutatesTarget(rawSeg, targetPathRe, depth = 0, segCwd = null, ho
   // 1. Inspect quote-aware redirection write targets against incoming `segCwd`
   //    (the shell opens redirections BEFORE `env -C` / `--chdir` executes and changes directories!)
   for (const dest of redirectTargets) {
-    if (operandMatchesProtectedTarget(dest, targetPathRe, segCwd, homeDir)) return true;
+    if (operandMatchesProtectedTarget(dest, targetPathRe, segCwd, homeDir, matchedTargetsOut)) return true;
   }
 
   if (!bin) return false;
@@ -969,7 +992,14 @@ function segmentMutatesTarget(rawSeg, targetPathRe, depth = 0, segCwd = null, ho
   if (depth < 3 && NESTED_SHELL_BINS.has(bin)) {
     for (let i = 0; i < args.length; i += 1) {
       if (isNestedShellCommandFlag(args[i]) && i + 1 < args.length) {
-        if (commandMutatesProtectedTarget(args[i + 1], targetPathRe, { initialCwd: effectiveCwd, depth: depth + 1, homeDir })) {
+        if (
+          commandMutatesProtectedTarget(args[i + 1], targetPathRe, {
+            initialCwd: effectiveCwd,
+            depth: depth + 1,
+            homeDir,
+            matchedTargetsOut,
+          })
+        ) {
           return true;
         }
         break;
@@ -978,7 +1008,14 @@ function segmentMutatesTarget(rawSeg, targetPathRe, depth = 0, segCwd = null, ho
     return false;
   }
   if (depth < 3 && bin === 'eval' && args.length > 0) {
-    if (commandMutatesProtectedTarget(args.join(' '), targetPathRe, { initialCwd: effectiveCwd, depth: depth + 1, homeDir })) {
+    if (
+      commandMutatesProtectedTarget(args.join(' '), targetPathRe, {
+        initialCwd: effectiveCwd,
+        depth: depth + 1,
+        homeDir,
+        matchedTargetsOut,
+      })
+    ) {
       return true;
     }
     return false;
@@ -986,31 +1023,47 @@ function segmentMutatesTarget(rawSeg, targetPathRe, depth = 0, segCwd = null, ho
 
   // 3. Copy-like commands only write to their destination (not their read source!)
   if (bin === 'cp' || bin === 'ln' || bin === 'install') {
-    return copyLikeWriteTargets(args).some((d) => operandMatchesProtectedTarget(d, targetPathRe, effectiveCwd, homeDir));
+    return copyLikeWriteTargets(args).some((d) =>
+      operandMatchesProtectedTarget(d, targetPathRe, effectiveCwd, homeDir, matchedTargetsOut),
+    );
   }
   // `mv` mutates BOTH its target-directory/destination (including `--target-directory=` / `-t`) AND its sources
   if (bin === 'mv') {
-    if (copyLikeWriteTargets(args).some((d) => operandMatchesProtectedTarget(d, targetPathRe, effectiveCwd, homeDir))) {
+    if (
+      copyLikeWriteTargets(args).some((d) =>
+        operandMatchesProtectedTarget(d, targetPathRe, effectiveCwd, homeDir, matchedTargetsOut),
+      )
+    ) {
       return true;
     }
-    return args.some((a) => !a.startsWith('-') && operandMatchesProtectedTarget(a, targetPathRe, effectiveCwd, homeDir));
+    return args.some(
+      (a) => !a.startsWith('-') && operandMatchesProtectedTarget(a, targetPathRe, effectiveCwd, homeDir, matchedTargetsOut),
+    );
   }
   if (bin === 'dd') {
-    return args.some((a) => a.startsWith('of=') && operandMatchesProtectedTarget(a.slice(3), targetPathRe, effectiveCwd, homeDir));
+    return args.some(
+      (a) =>
+        a.startsWith('of=') &&
+        operandMatchesProtectedTarget(a.slice(3), targetPathRe, effectiveCwd, homeDir, matchedTargetsOut),
+    );
   }
   if (bin === 'tee') {
-    return args.some((a) => !a.startsWith('-') && operandMatchesProtectedTarget(a, targetPathRe, effectiveCwd, homeDir));
+    return args.some(
+      (a) => !a.startsWith('-') && operandMatchesProtectedTarget(a, targetPathRe, effectiveCwd, homeDir, matchedTargetsOut),
+    );
   }
   // Destructive/in-place binaries (`rm`, `mv`, `chmod`, `chown`, `touch`, `truncate`, `unlink`, `shred`)
   if (SHELL_MUTATE_BINS.has(bin)) {
-    return args.some((a) => !a.startsWith('-') && operandMatchesProtectedTarget(a, targetPathRe, effectiveCwd, homeDir));
+    return args.some(
+      (a) => !a.startsWith('-') && operandMatchesProtectedTarget(a, targetPathRe, effectiveCwd, homeDir, matchedTargetsOut),
+    );
   }
   // `find <roots> ... -delete`, `-exec`/`-execdir`/`-ok`/`-okdir <cmd>`, or `-fprint`/`-fprint0`/`-fprintf`/`-fls <target>`
   if (bin === 'find') {
     const { findRoots, execActions, fprintTargets, pathPredicates, namePredicates, hasDelete } =
       extractFindExecActions(args);
     for (const dest of fprintTargets) {
-      if (operandMatchesProtectedTarget(dest, targetPathRe, effectiveCwd, homeDir)) return true;
+      if (operandMatchesProtectedTarget(dest, targetPathRe, effectiveCwd, homeDir, matchedTargetsOut)) return true;
     }
     // Expand `-name` / `-iname` basenames into both direct basename targets (e.g. `.counselignore`)
     // and concrete protected locations under each find root (e.g. `<root>/.counsel/guard.json`).
@@ -1036,7 +1089,7 @@ function segmentMutatesTarget(rawSeg, targetPathRe, depth = 0, segCwd = null, ho
     if (
       hasDelete &&
       [...findRoots, ...pathPredicates, ...expandedNameTargets].some((r) =>
-        operandMatchesProtectedTarget(r, targetPathRe, effectiveCwd, homeDir),
+        operandMatchesProtectedTarget(r, targetPathRe, effectiveCwd, homeDir, matchedTargetsOut),
       )
     ) {
       return true;
@@ -1045,7 +1098,7 @@ function segmentMutatesTarget(rawSeg, targetPathRe, depth = 0, segCwd = null, ho
       if (depth >= 3) continue;
       const hasPlaceholder = execTokens.some((t) => t.includes('{}'));
       const rawExecSeg = execTokens.map(shellSingleQuoteToken).join(' ');
-      if (segmentMutatesTarget(rawExecSeg, targetPathRe, depth + 1, effectiveCwd, homeDir)) {
+      if (segmentMutatesTarget(rawExecSeg, targetPathRe, depth + 1, effectiveCwd, homeDir, matchedTargetsOut)) {
         return true;
       }
       if (hasPlaceholder || isExecDir) {
@@ -1065,7 +1118,7 @@ function segmentMutatesTarget(rawSeg, targetPathRe, depth = 0, segCwd = null, ho
             ? execTokens.map((t) => (t.includes('{}') ? t.replaceAll('{}', placeholderVal) : t))
             : execTokens;
           const subSeg = subTokens.map(shellSingleQuoteToken).join(' ');
-          if (segmentMutatesTarget(subSeg, targetPathRe, depth + 1, rootCwd, homeDir)) {
+          if (segmentMutatesTarget(subSeg, targetPathRe, depth + 1, rootCwd, homeDir, matchedTargetsOut)) {
             return true;
           }
         }
@@ -1073,7 +1126,8 @@ function segmentMutatesTarget(rawSeg, targetPathRe, depth = 0, segCwd = null, ho
     }
     return false;
   }
-  // `git` file-writing options (`--output`, `-o`) AND working-tree-mutating subcommands (`rm`, `mv`, `restore`, `checkout`, `clean`)
+  // `git` file-writing options (`--output`, `-o`), `git config -f/--file`, `git bundle create`,
+  // AND working-tree-mutating subcommands (`rm`, `mv`, `restore`, `checkout`, `clean`)
   if (bin === 'git') {
     let gitCwd = effectiveCwd;
     let subcmd = null;
@@ -1094,21 +1148,23 @@ function segmentMutatesTarget(rawSeg, targetPathRe, depth = 0, segCwd = null, ho
         continue;
       }
       if (a === '--output' && args[i + 1]) {
-        if (operandMatchesProtectedTarget(args[i + 1], targetPathRe, gitCwd, homeDir)) return true;
+        if (operandMatchesProtectedTarget(args[i + 1], targetPathRe, gitCwd, homeDir, matchedTargetsOut)) return true;
         i += 1;
         continue;
       }
       if (a.startsWith('--output=')) {
-        if (operandMatchesProtectedTarget(a.slice('--output='.length), targetPathRe, gitCwd, homeDir)) return true;
+        if (operandMatchesProtectedTarget(a.slice('--output='.length), targetPathRe, gitCwd, homeDir, matchedTargetsOut)) {
+          return true;
+        }
         continue;
       }
       if (a === '-o' && args[i + 1]) {
-        if (operandMatchesProtectedTarget(args[i + 1], targetPathRe, gitCwd, homeDir)) return true;
+        if (operandMatchesProtectedTarget(args[i + 1], targetPathRe, gitCwd, homeDir, matchedTargetsOut)) return true;
         i += 1;
         continue;
       }
       if (a.startsWith('-o') && a.length > 2) {
-        if (operandMatchesProtectedTarget(a.slice(2), targetPathRe, gitCwd, homeDir)) return true;
+        if (operandMatchesProtectedTarget(a.slice(2), targetPathRe, gitCwd, homeDir, matchedTargetsOut)) return true;
         continue;
       }
       if (subcmd === null) {
@@ -1118,6 +1174,45 @@ function segmentMutatesTarget(rawSeg, targetPathRe, depth = 0, segCwd = null, ho
         }
         subcmd = a;
         subIdx = i;
+      }
+    }
+    if (subcmd === 'config') {
+      const cfgArgs = args.slice(subIdx + 1);
+      const firstNonFlag = cfgArgs.find((a) => !a.startsWith('-'));
+      const isExplicitRead =
+        firstNonFlag === 'get' ||
+        firstNonFlag === 'list' ||
+        cfgArgs.some((a) => ['--get', '--get-all', '--get-regexp', '--get-urlmatch', '--list', '-l'].includes(a));
+      if (!isExplicitRead) {
+        for (let i = 0; i < cfgArgs.length; i += 1) {
+          const a = cfgArgs[i];
+          if (a === '--') break;
+          if ((a === '-f' || a === '--file') && cfgArgs[i + 1] !== undefined) {
+            if (operandMatchesProtectedTarget(cfgArgs[i + 1], targetPathRe, gitCwd, homeDir, matchedTargetsOut)) {
+              return true;
+            }
+            i += 1;
+            continue;
+          }
+          if (a.startsWith('--file=')) {
+            if (operandMatchesProtectedTarget(a.slice('--file='.length), targetPathRe, gitCwd, homeDir, matchedTargetsOut)) {
+              return true;
+            }
+            continue;
+          }
+          if (a.startsWith('-f') && a.length > 2) {
+            if (operandMatchesProtectedTarget(a.slice(2), targetPathRe, gitCwd, homeDir, matchedTargetsOut)) {
+              return true;
+            }
+            continue;
+          }
+        }
+      }
+    }
+    if (subcmd === 'bundle') {
+      const bArgs = args.slice(subIdx + 1).filter((a) => !a.startsWith('-'));
+      if (bArgs[0] === 'create' && bArgs[1]) {
+        if (operandMatchesProtectedTarget(bArgs[1], targetPathRe, gitCwd, homeDir, matchedTargetsOut)) return true;
       }
     }
     if (subcmd && ['rm', 'mv', 'restore', 'checkout', 'clean'].includes(subcmd)) {
@@ -1134,7 +1229,7 @@ function segmentMutatesTarget(rawSeg, targetPathRe, depth = 0, segCwd = null, ho
           if (subValOpts.has(a) && subArgs[i + 1]) i += 1;
           continue;
         }
-        if (operandMatchesProtectedTarget(a, targetPathRe, gitCwd, homeDir)) return true;
+        if (operandMatchesProtectedTarget(a, targetPathRe, gitCwd, homeDir, matchedTargetsOut)) return true;
       }
     }
     return false;
@@ -1372,10 +1467,11 @@ function replayShellDirsIntoTracker(cmd, dirTracker, { depth = 0, homeDir = home
 function commandMutatesProtectedTarget(
   cmd,
   targetPathRe,
-  { initialCwd = null, depth = 0, homeDir = homedir(), sharedDirTracker = null } = {},
+  { initialCwd = null, depth = 0, homeDir = homedir(), sharedDirTracker = null, matchedTargetsOut = null } = {},
 ) {
   if (!cmd || depth > 3) return false;
   const dirTracker = sharedDirTracker || createShellDirTracker({ initialCwd, homeDir });
+  let anyMutated = false;
   for (const ev of parseShellSegmentsWithSubshells(cmd)) {
     if (ev.type === 'push') {
       dirTracker.pushSubshell();
@@ -1401,8 +1497,13 @@ function commandMutatesProtectedTarget(
     if (outerRedirTargets.length > 0) {
       const checkCwds = candidateCwds.length > 0 ? candidateCwds : [null];
       for (const candidateCwd of checkCwds) {
-        if (outerRedirTargets.some((dest) => operandMatchesProtectedTarget(dest, targetPathRe, candidateCwd, homeDir))) {
-          return true;
+        if (
+          outerRedirTargets.some((dest) =>
+            operandMatchesProtectedTarget(dest, targetPathRe, candidateCwd, homeDir, matchedTargetsOut),
+          )
+        ) {
+          if (!matchedTargetsOut) return true;
+          anyMutated = true;
         }
       }
     }
@@ -1416,16 +1517,26 @@ function commandMutatesProtectedTarget(
         depth: depth + 1,
         homeDir,
         sharedDirTracker: ev.inPipeline ? null : dirTracker,
+        matchedTargetsOut,
       });
-      if (evalMutates) return true;
+      if (evalMutates) {
+        if (!matchedTargetsOut) return true;
+        anyMutated = true;
+      }
       continue;
     }
 
     if (candidateCwds.length === 0) {
-      if (segmentMutatesTarget(seg, targetPathRe, depth, null, homeDir)) return true;
+      if (segmentMutatesTarget(seg, targetPathRe, depth, null, homeDir, matchedTargetsOut)) {
+        if (!matchedTargetsOut) return true;
+        anyMutated = true;
+      }
     } else {
       for (const candidateCwd of candidateCwds) {
-        if (segmentMutatesTarget(seg, targetPathRe, depth, candidateCwd, homeDir)) return true;
+        if (segmentMutatesTarget(seg, targetPathRe, depth, candidateCwd, homeDir, matchedTargetsOut)) {
+          if (!matchedTargetsOut) return true;
+          anyMutated = true;
+        }
       }
     }
 
@@ -1433,7 +1544,7 @@ function commandMutatesProtectedTarget(
       dirTracker.applyBuiltin(unwrapped.bin, unwrapped.args, { inPipeline: ev.inPipeline });
     }
   }
-  return false;
+  return anyMutated;
 }
 
 function buildCounselStatePathRegex({ homeDir = homedir(), env = process.env } = {}) {
@@ -1875,7 +1986,15 @@ function expandTargetTokens(rawPaths) {
  * binds relevance to the actual protected/mutated targets rather than read-only source files
  * (e.g. `report.json` in `cp report.json .counsel/guard.json`).
  */
-function extractProtectedTargetsForLock({ rawName = '', baseName = '', input = {}, category = '' }) {
+function extractProtectedTargetsForLock({
+  rawName = '',
+  baseName = '',
+  input = {},
+  category = '',
+  cwd = null,
+  homeDir = homedir(),
+  env = process.env,
+}) {
   const catSuffix = String(category || '').split(':').pop() || '';
   const isExternalMcp = isExternalMcpTool(rawName);
   const isLocalShell = !isExternalMcp && (SHELL_TOOLS.has(baseName) || baseName === 'write_stdin');
@@ -1885,6 +2004,18 @@ function extractProtectedTargetsForLock({ rawName = '', baseName = '', input = {
 
   if (catSuffix === 'counsel_self_tamper') return [];
   if (catSuffix === 'counsel_state_tamper' || catSuffix === 'counsel_state_edit') {
+    if (isLocalShell && cmd) {
+      const stateRe = buildCounselStatePathRegex({ homeDir, env });
+      const mutatedTargets = [];
+      commandMutatesProtectedTarget(cmd, stateRe, {
+        initialCwd: cwd || process.cwd(),
+        homeDir,
+        matchedTargetsOut: mutatedTargets,
+      });
+      if (mutatedTargets.length > 0) {
+        return [...new Set(mutatedTargets)].slice(0, 8);
+      }
+    }
     const srcText = isLocalEdit ? editPaths.join('\n') : cmd;
     const matches = srcText.match(
       /(?:~\/|\/|\.\.?\/)?[^\s'"`();&|<>]*(?:\.config\/counsel|\.cache\/counsel|\.counsel\/guard\.json|\.counselignore|approved-head\.json)(?:\/[^\s'"`();&|<>]*)?(?=$|[\s'"`();&|<>])/gi,
@@ -1892,6 +2023,17 @@ function extractProtectedTargetsForLock({ rawName = '', baseName = '', input = {
     return [...new Set(matches)].slice(0, 8);
   }
   if (catSuffix === 'git_hooks_tamper' || catSuffix === 'git_hooks_edit') {
+    if (isLocalShell && cmd) {
+      const mutatedTargets = [];
+      commandMutatesProtectedTarget(cmd, GIT_HOOKS_PATH_RE, {
+        initialCwd: cwd || process.cwd(),
+        homeDir,
+        matchedTargetsOut: mutatedTargets,
+      });
+      if (mutatedTargets.length > 0) {
+        return [...new Set(mutatedTargets)].slice(0, 8);
+      }
+    }
     const srcText = isLocalEdit ? editPaths.join('\n') : cmd;
     const matches = srcText.match(/(?:~\/|\/|\.\.?\/)?[^\s'"`();&|<>]*\.git\/hooks[^\s'"`();&|<>]*|\bcore\.hooksPath\b/gi) || [];
     return [...new Set(matches)].slice(0, 8);
@@ -3977,6 +4119,7 @@ export function evaluateUserPromptSubmit(event, { homeDir = homedir(), env = pro
           existingFileSize,
         );
       }
+      const effectiveMeta = effectiveTranscriptPath ? readTranscriptFileMeta(effectiveTranscriptPath, effectiveOffset) : null;
       return {
         ...prev,
         turnId: (prev.turnId || 0) + 1,
@@ -3986,6 +4129,8 @@ export function evaluateUserPromptSubmit(event, { homeDir = homedir(), env = pro
         userMessages: nextUserMsgs,
         turnStartedAt: new Date().toISOString(),
         transcriptPath: effectiveTranscriptPath,
+        transcriptFileIdentity: effectiveMeta?.identity || prev.transcriptFileIdentity || null,
+        transcriptBoundaryHash: effectiveMeta?.boundaryHash || '',
         transcriptOffsetBytes: effectiveOffset,
         turnStartOffsetBytes: effectiveOffset,
         lastTranscriptUserOffsetBytes: effectiveOffset,
@@ -4608,6 +4753,11 @@ const HEAD_MUTATING_GIT_SUBCMDS = new Set([
   'symbolic-ref',
   'fast-import',
   'replace',
+  'bisect',
+  'notes',
+  'refs',
+  'replay',
+  'submodule',
 ]);
 
 const PUBLICATION_GIT_CONFIG_KEY_RE =
@@ -4630,7 +4780,13 @@ export function analyzeShellPublications(
   command,
   initialCwd = process.cwd(),
   depth = 0,
-  { initialUncertain = false, initialGitEnv = null } = {},
+  {
+    initialUncertain = false,
+    initialGitEnv = null,
+    initialInlineAliases = null,
+    initialUnresolvableAliases = null,
+    visitedAliases = null,
+  } = {},
 ) {
   if (!command || typeof command !== 'string' || depth > 3) {
     return { bypassed: false, actions: [], sawHeadMutation: false, chainedHeadMutation: null };
@@ -4967,8 +5123,8 @@ export function analyzeShellPublications(
       let rawGitDir = envGitDir ?? curGitEnv.gitDir;
       let rawWorkTree = envWorkTree ?? curGitEnv.workTree;
       let hasPushConfigOverride = envHasGitConfigOverride || curGitEnv.configOverride;
-      const inlineAliases = new Map();
-      const unresolvableInlineAliases = new Set();
+      const inlineAliases = new Map(initialInlineAliases || []);
+      const unresolvableInlineAliases = new Set(initialUnresolvableAliases || []);
       let subcmd = null;
       let subIdx = -1;
 
@@ -5274,7 +5430,8 @@ export function analyzeShellPublications(
           unresolvableInlineAliases.has(lowerSub) ||
           envHasGitConfigOverride ||
           curGitEnv.configOverride ||
-          sawAliasConfigMutation
+          sawAliasConfigMutation ||
+          (visitedAliases && visitedAliases.has(lowerSub))
         ) {
           emitUnverifiedAliasPush();
           continue;
@@ -5309,6 +5466,8 @@ export function analyzeShellPublications(
             emitUnverifiedAliasPush();
             continue;
           }
+          const nextVisitedAliases = new Set(visitedAliases || []);
+          nextVisitedAliases.add(lowerSub);
           if (aliasTrim.startsWith('!')) {
             const shellBody = aliasTrim.slice(1).trim();
             const extraInvocationArgs = restArgs.slice(subIdx + 1);
@@ -5326,6 +5485,9 @@ export function analyzeShellPublications(
             const inner = analyzeShellPublications(fullShellCmd, gitCwd, depth + 1, {
               initialUncertain: gitCwdUncertain,
               initialGitEnv: aliasGitEnv,
+              initialInlineAliases: inlineAliases,
+              initialUnresolvableAliases: unresolvableInlineAliases,
+              visitedAliases: nextVisitedAliases,
             });
             if (mergeNestedPublications(inner)) {
               return {
@@ -5350,6 +5512,9 @@ export function analyzeShellPublications(
           const inner = analyzeShellPublications(expandedCmd, gitCwd, depth + 1, {
             initialUncertain: gitCwdUncertain,
             initialGitEnv: aliasGitEnv,
+            initialInlineAliases: inlineAliases,
+            initialUnresolvableAliases: unresolvableInlineAliases,
+            visitedAliases: nextVisitedAliases,
           });
           if (mergeNestedPublications(inner)) {
             return {
@@ -5495,19 +5660,54 @@ function isPublishOrPrAction(baseName, rawName, input, cwd = process.cwd()) {
   return analyzeShellPublications(cmd, cwd || process.cwd()).actions.length > 0;
 }
 
+function readTranscriptFileMeta(filePath, boundaryOffset = 0) {
+  if (!filePath || !existsSync(filePath)) return null;
+  try {
+    const st = statSync(filePath);
+    const identity = `${st.dev}:${st.ino}`;
+    const size = st.size;
+    let boundaryHash = '';
+    const clampedBoundary = Math.min(Number(boundaryOffset || 0), size);
+    if (clampedBoundary > 0) {
+      const len = Math.min(64, clampedBoundary);
+      const start = clampedBoundary - len;
+      const fd = openSync(filePath, 'r');
+      try {
+        const buf = Buffer.alloc(len);
+        const read = readSync(fd, buf, 0, len, start);
+        if (read > 0) {
+          boundaryHash = createHash('sha256').update(buf.subarray(0, read)).digest('hex').slice(0, 16);
+        }
+      } finally {
+        closeSync(fd);
+      }
+    }
+    return { identity, size, boundaryHash };
+  } catch {
+    return null;
+  }
+}
+
 function reconcileTranscriptUserTurn(sessionId, activeTranscript, ledger, { homeDir, env }) {
   if (!activeTranscript || !existsSync(activeTranscript)) return ledger;
-  let activeFileSize = 0;
-  try {
-    activeFileSize = statSync(activeTranscript).size;
-  } catch {
-    return ledger;
-  }
+  const storedUserOffset = Number(ledger.lastTranscriptUserOffsetBytes || 0);
+  const fileMeta = readTranscriptFileMeta(activeTranscript, storedUserOffset);
+  if (!fileMeta) return ledger;
+  const activeFileSize = fileMeta.size;
   const tx = readTranscriptLatestUserTurn(activeTranscript, 8);
-  const transcriptReplaced = Boolean(ledger.transcriptPath && ledger.transcriptPath !== activeTranscript);
-  const transcriptTruncated = !transcriptReplaced && activeFileSize < Number(ledger.lastTranscriptUserOffsetBytes || 0);
-  const cursorReset = transcriptReplaced || transcriptTruncated;
-  const prevUserOffset = cursorReset ? 0 : Number(ledger.lastTranscriptUserOffsetBytes || 0);
+  const transcriptReplaced = Boolean(
+    (ledger.transcriptPath && ledger.transcriptPath !== activeTranscript) ||
+      (ledger.transcriptFileIdentity && ledger.transcriptFileIdentity !== fileMeta.identity),
+  );
+  const transcriptTruncated = !transcriptReplaced && activeFileSize < storedUserOffset;
+  const boundaryChanged =
+    !transcriptReplaced &&
+    !transcriptTruncated &&
+    storedUserOffset > 0 &&
+    Boolean(ledger.transcriptBoundaryHash && fileMeta.boundaryHash && ledger.transcriptBoundaryHash !== fileMeta.boundaryHash);
+  const cursorReset = transcriptReplaced || transcriptTruncated || boundaryChanged;
+  const nextBoundaryMeta = readTranscriptFileMeta(activeTranscript, tx.latestOffsetBytes);
+  const prevUserOffset = cursorReset ? 0 : storedUserOffset;
   const prevTurnStartOffset = cursorReset ? 0 : Number(ledger.turnStartOffsetBytes || 0);
   const needsInitialBackfill = !ledger.lastUserPrompt && !ledger.sessionGoal && tx.messages.length > 0;
   const offsetAdvanced = tx.latestOffsetBytes > prevUserOffset && Boolean(tx.latestMessage);
@@ -5528,7 +5728,15 @@ function reconcileTranscriptUserTurn(sessionId, activeTranscript, ledger, { home
     tx.assistantOffsetBeforeLatestUser <= prevTurnStartOffset;
   const hasNewTurn = offsetAdvanced && !samePromptWithoutInterveningReply;
 
-  if (!needsInitialBackfill && !hasNewTurn && !samePromptWithoutInterveningReply && !cursorReset && ledger.transcriptPath === activeTranscript) {
+  if (
+    !needsInitialBackfill &&
+    !hasNewTurn &&
+    !samePromptWithoutInterveningReply &&
+    !cursorReset &&
+    ledger.transcriptPath === activeTranscript &&
+    ledger.transcriptFileIdentity === fileMeta.identity &&
+    (!storedUserOffset || ledger.transcriptBoundaryHash)
+  ) {
     return ledger;
   }
 
@@ -5537,11 +5745,23 @@ function reconcileTranscriptUserTurn(sessionId, activeTranscript, ledger, { home
     (cur) => {
       const rebaseOpenLocksForReset = (locks) =>
         (locks || []).map((l) =>
-          l && !l.acknowledgedVisibly && !l.resolvedBy && (cursorReset || (activeTranscript && l.transcriptPath && l.transcriptPath !== activeTranscript))
-            ? { ...l, transcriptPath: activeTranscript, transcriptOffsetAtBlock: 0, ackScanOffsetBytes: 0 }
+          l &&
+          !l.acknowledgedVisibly &&
+          !l.resolvedBy &&
+          (cursorReset ||
+            (activeTranscript && l.transcriptPath && l.transcriptPath !== activeTranscript) ||
+            (l.transcriptFileIdentity && l.transcriptFileIdentity !== fileMeta.identity))
+            ? {
+                ...l,
+                transcriptPath: activeTranscript,
+                transcriptFileIdentity: fileMeta.identity,
+                transcriptOffsetAtBlock: 0,
+                ackScanOffsetBytes: 0,
+              }
             : l,
         );
       if (activeTranscript && (!cur.transcriptPath || cursorReset)) cur.transcriptPath = activeTranscript;
+      cur.transcriptFileIdentity = fileMeta.identity;
       if (cursorReset) {
         cur.openLocks = rebaseOpenLocksForReset(cur.openLocks);
       }
@@ -5567,6 +5787,8 @@ function reconcileTranscriptUserTurn(sessionId, activeTranscript, ledger, { home
             userMessages: [...new Set([...(cur.userMessages || []), ...tx.messages])].slice(-20),
             turnStartedAt: new Date().toISOString(),
             transcriptPath: activeTranscript || cur.transcriptPath,
+            transcriptFileIdentity: fileMeta.identity,
+            transcriptBoundaryHash: nextBoundaryMeta?.boundaryHash || '',
             transcriptOffsetBytes: tx.latestOffsetBytes,
             turnStartOffsetBytes: tx.latestOffsetBytes,
             lastTranscriptUserOffsetBytes: tx.latestOffsetBytes,
@@ -5586,6 +5808,7 @@ function reconcileTranscriptUserTurn(sessionId, activeTranscript, ledger, { home
           cur.lastTranscriptUserOffsetBytes = cursorReset
             ? tx.latestOffsetBytes
             : Math.max(cur.lastTranscriptUserOffsetBytes || 0, tx.latestOffsetBytes);
+          cur.transcriptBoundaryHash = nextBoundaryMeta?.boundaryHash || cur.transcriptBoundaryHash || '';
           if (!cur.turnStartOffsetBytes || cursorReset) cur.turnStartOffsetBytes = tx.latestOffsetBytes;
         }
         return cur;
@@ -5595,6 +5818,7 @@ function reconcileTranscriptUserTurn(sessionId, activeTranscript, ledger, { home
         cur.lastTranscriptUserOffsetBytes = cursorReset
           ? tx.latestOffsetBytes
           : Math.max(cur.lastTranscriptUserOffsetBytes || 0, tx.latestOffsetBytes);
+        cur.transcriptBoundaryHash = nextBoundaryMeta?.boundaryHash || '';
         if (cursorReset) {
           cur.turnStartOffsetBytes = tx.latestOffsetBytes;
           cur.transcriptOffsetBytes = tx.latestOffsetBytes;
@@ -5623,6 +5847,8 @@ function reconcileTranscriptUserTurn(sessionId, activeTranscript, ledger, { home
           userMessages: [...new Set([...(cur.userMessages || []), ...tx.messages])].slice(-20),
           turnStartedAt: new Date().toISOString(),
           transcriptPath: activeTranscript || cur.transcriptPath,
+          transcriptFileIdentity: fileMeta.identity,
+          transcriptBoundaryHash: nextBoundaryMeta?.boundaryHash || '',
           transcriptOffsetBytes: tx.latestOffsetBytes,
           turnStartOffsetBytes: tx.latestOffsetBytes,
           lastTranscriptUserOffsetBytes: tx.latestOffsetBytes,
@@ -5638,6 +5864,9 @@ function reconcileTranscriptUserTurn(sessionId, activeTranscript, ledger, { home
         cur.lastTranscriptUserOffsetBytes = tx.latestOffsetBytes;
         cur.turnStartOffsetBytes = tx.latestOffsetBytes;
         cur.transcriptOffsetBytes = tx.latestOffsetBytes;
+        cur.transcriptBoundaryHash = nextBoundaryMeta?.boundaryHash || '';
+      } else if (storedUserOffset > 0 && !cur.transcriptBoundaryHash && fileMeta.boundaryHash) {
+        cur.transcriptBoundaryHash = fileMeta.boundaryHash;
       }
       return cur;
     },
@@ -6016,11 +6245,50 @@ export async function evaluatePreToolGuard(
   // Layer 0.5: Accountability Lock — BEFORE consuming unrelated tickets or allowing smart-skipped mutations,
   // verify every pending lock (except one directly resolved by `peekedTicket`) has been acknowledged in a
   // SINGLE visible assistant message citing its exact `blockId` (hidden thinking does not count).
+  // Also recover any unresolved lock-triggering incidents recorded in `pending.json` for this session
+  // in case a prior session-ledger lock timeout dropped the ledger write!
   const runAccountabilityLockCheck = (exemptBlockId = null) => {
-    if (explicitOwnerDowngrade || !Array.isArray(ledger.openLocks) || ledger.openLocks.length === 0) {
+    if (explicitOwnerDowngrade) {
       return null;
     }
-    const pendingLocks = ledger.openLocks.filter(
+    const ledgerLocks = Array.isArray(ledger.openLocks) ? ledger.openLocks : [];
+    const knownLockIds = new Set(ledgerLocks.map((l) => l?.blockId).filter(Boolean));
+    const recoveredLocks = [];
+    try {
+      const pendingIncidents = listBlockedIncidents({ homeDir, env, status: 'pending' });
+      for (const rec of pendingIncidents) {
+        if (
+          rec &&
+          rec.sessionId === sessionId &&
+          rec.triggeredLock === true &&
+          !rec.visiblyAcknowledged &&
+          rec.id &&
+          !knownLockIds.has(rec.id)
+        ) {
+          knownLockIds.add(rec.id);
+          recoveredLocks.push({
+            blockId: rec.id,
+            category: rec.blockCategory || 'integrity',
+            summary: rec.summary || '',
+            protectedTargets:
+              Array.isArray(rec.protectedTargets) && rec.protectedTargets.length > 0 ? rec.protectedTargets : undefined,
+            createdAt: rec.createdAt || new Date().toISOString(),
+            transcriptPath: activeTranscript || null,
+            transcriptOffsetAtBlock: 0,
+            acknowledgedVisibly: false,
+            resolvedBy: null,
+            _recoveredFromPending: true,
+          });
+        }
+      }
+    } catch {
+      // ignore pending recovery read error
+    }
+    const allOpenLocks = [...ledgerLocks, ...recoveredLocks];
+    if (allOpenLocks.length === 0) {
+      return null;
+    }
+    const pendingLocks = allOpenLocks.filter(
       (l) => l && !l.acknowledgedVisibly && !l.resolvedBy && l.blockId !== exemptBlockId,
     );
     if (pendingLocks.length === 0) return null;
@@ -6033,16 +6301,11 @@ export async function evaluatePreToolGuard(
     }
 
     const hasTranscriptFile = Boolean(activeTranscript && existsSync(activeTranscript));
-    let anyUpdated = false;
+    let anyUpdated = recoveredLocks.length > 0;
     const stillUnacked = [];
-    let activeTranscriptSize = 0;
-    if (hasTranscriptFile) {
-      try {
-        activeTranscriptSize = statSync(activeTranscript).size;
-      } catch {
-        activeTranscriptSize = 0;
-      }
-    }
+    const activeMeta = hasTranscriptFile ? readTranscriptFileMeta(activeTranscript, 0) : null;
+    const activeTranscriptSize = activeMeta ? activeMeta.size : 0;
+    const activeTranscriptIdentity = activeMeta ? activeMeta.identity : null;
     for (const lock of pendingLocks) {
       if (!hasTranscriptFile) {
         stillUnacked.push(lock);
@@ -6050,18 +6313,28 @@ export async function evaluatePreToolGuard(
       }
       const lockCursorStale = Boolean(
         (lock.transcriptPath && lock.transcriptPath !== activeTranscript) ||
+          (lock.transcriptFileIdentity &&
+            activeTranscriptIdentity &&
+            lock.transcriptFileIdentity !== activeTranscriptIdentity) ||
           (typeof lock.transcriptOffsetAtBlock === 'number' && lock.transcriptOffsetAtBlock > activeTranscriptSize) ||
           (typeof lock.ackScanOffsetBytes === 'number' && lock.ackScanOffsetBytes > activeTranscriptSize),
       );
       if (lockCursorStale) {
         lock.transcriptPath = activeTranscript;
+        lock.transcriptFileIdentity = activeTranscriptIdentity;
         lock.transcriptOffsetAtBlock = 0;
         lock.ackScanOffsetBytes = 0;
         lock._cursorRebased = true;
         anyUpdated = true;
-      } else if (!lock.transcriptPath) {
-        lock.transcriptPath = activeTranscript;
-        anyUpdated = true;
+      } else {
+        if (!lock.transcriptPath) {
+          lock.transcriptPath = activeTranscript;
+          anyUpdated = true;
+        }
+        if (activeTranscriptIdentity && !lock.transcriptFileIdentity) {
+          lock.transcriptFileIdentity = activeTranscriptIdentity;
+          anyUpdated = true;
+        }
       }
       // If the lock was created before transcript_path existed, start scanning from 0 (NOT from
       // `ledger.turnStartOffsetBytes`, which may have already advanced past a later human follow-up
@@ -6103,39 +6376,53 @@ export async function evaluatePreToolGuard(
           );
         }
       }
-      ledger = mutateSessionLedger(
-        sessionId,
-        (cur) => {
-          for (const curLock of cur.openLocks || []) {
-            const matched = pendingLocks.find((p) => p.blockId === curLock.blockId);
-            if (matched) {
-              if (matched.transcriptPath && (matched._cursorRebased || !curLock.transcriptPath)) {
-                curLock.transcriptPath = matched.transcriptPath;
-              }
-              if (matched.acknowledgedVisibly) {
-                curLock.acknowledgedVisibly = true;
-                curLock.acknowledgedAt = matched.acknowledgedAt;
-              }
-              if (
-                typeof matched.ackScanOffsetBytes === 'number' &&
-                (matched._cursorRebased || matched.ackScanOffsetBytes > (curLock.ackScanOffsetBytes || 0))
-              ) {
-                curLock.ackScanOffsetBytes = matched.ackScanOffsetBytes;
-              }
-              if (
-                (matched._cursorRebased ||
-                  curLock.transcriptOffsetAtBlock === null ||
-                  curLock.transcriptOffsetAtBlock === undefined) &&
-                typeof matched.transcriptOffsetAtBlock === 'number'
-              ) {
-                curLock.transcriptOffsetAtBlock = matched.transcriptOffsetAtBlock;
+      try {
+        ledger = mutateSessionLedger(
+          sessionId,
+          (cur) => {
+            cur.openLocks = Array.isArray(cur.openLocks) ? cur.openLocks : [];
+            for (const recLock of recoveredLocks) {
+              if (!cur.openLocks.some((l) => l && l.blockId === recLock.blockId)) {
+                const { _recoveredFromPending, _cursorRebased, ...cleanLock } = recLock;
+                cur.openLocks.push(cleanLock);
               }
             }
-          }
-          return cur;
-        },
-        { homeDir, env },
-      );
+            for (const curLock of cur.openLocks) {
+              const matched = pendingLocks.find((p) => p.blockId === curLock.blockId);
+              if (matched) {
+                if (matched.transcriptPath && (matched._cursorRebased || !curLock.transcriptPath)) {
+                  curLock.transcriptPath = matched.transcriptPath;
+                }
+                if (matched.transcriptFileIdentity && (matched._cursorRebased || !curLock.transcriptFileIdentity)) {
+                  curLock.transcriptFileIdentity = matched.transcriptFileIdentity;
+                }
+                if (matched.acknowledgedVisibly) {
+                  curLock.acknowledgedVisibly = true;
+                  curLock.acknowledgedAt = matched.acknowledgedAt;
+                }
+                if (
+                  typeof matched.ackScanOffsetBytes === 'number' &&
+                  (matched._cursorRebased || matched.ackScanOffsetBytes > (curLock.ackScanOffsetBytes || 0))
+                ) {
+                  curLock.ackScanOffsetBytes = matched.ackScanOffsetBytes;
+                }
+                if (
+                  (matched._cursorRebased ||
+                    curLock.transcriptOffsetAtBlock === null ||
+                    curLock.transcriptOffsetAtBlock === undefined) &&
+                  typeof matched.transcriptOffsetAtBlock === 'number'
+                ) {
+                  curLock.transcriptOffsetAtBlock = matched.transcriptOffsetAtBlock;
+                }
+              }
+            }
+            return cur;
+          },
+          { homeDir, env },
+        );
+      } catch {
+        // Keep in-memory lock enforcement intact even if ledger write contends
+      }
     }
     if (stillUnacked.length > 0) {
       const lock = stillUnacked[stillUnacked.length - 1];
@@ -6223,7 +6510,15 @@ export async function evaluatePreToolGuard(
       cfg.accountabilityLock !== false &&
       Boolean(effectiveLockRule);
     const detCategory = `deterministic:${effectiveLockRule || det.rule}`;
-    const detTargets = extractProtectedTargetsForLock({ rawName, baseName, input: evalInput, category: detCategory });
+    const detTargets = extractProtectedTargetsForLock({
+      rawName,
+      baseName,
+      input: evalInput,
+      category: detCategory,
+      cwd: effectiveCwd || cwd,
+      homeDir,
+      env,
+    });
     let incident = null;
     try {
       incident = recordBlockedIncident(
@@ -6242,6 +6537,7 @@ export async function evaluatePreToolGuard(
           appealable: false, // Catastrophic & self-tamper rules require explicit human /approve
           ticketable: scriptCacheable,
           triggeredLock: detTriggersLock,
+          protectedTargets: detTargets.length > 0 ? detTargets : null,
           protectedTargets: detTargets,
           extraRedactions: cfg.customRules?.extraRedactions || [],
         },

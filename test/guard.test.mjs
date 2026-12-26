@@ -8175,3 +8175,180 @@ test('v2.2 Round-39 regressions: shell alias argument forwarding, chained git co
   );
   assert.equal(bfStopCalled, true, 'Initial backfill after exhausted Stop budget must reset nudges and run Stop');
 });
+
+test('v2.2 Round-40 regressions: chained inline Git aliases, git bisect reset chain, git config --file .counselignore tamper, mutated-only lock targets (cat guard.json && touch .counselignore), pending.json lock recovery on dropped ledger write, and same-path transcript replacement identity reset', async () => {
+  const { evaluatePreToolUse } = await import('../src/hook.mjs');
+  const { mutateSessionLedger } = await import('../src/guard-config.mjs');
+  const { recordBlockedIncident } = await import('../src/guard-approvals.mjs');
+
+  const pHome = makeTempHome('r40-sec');
+  const bareA = join(pHome, 'bare-a.git');
+  execFileSync('git', ['init', '--bare', bareA]);
+  const repoA = join(pHome, 'repo-a');
+  mkdirSync(repoA, { recursive: true });
+  execFileSync('git', ['init', '-b', 'feat'], { cwd: repoA });
+  execFileSync('git', ['config', 'user.email', 'a@b.c'], { cwd: repoA });
+  execFileSync('git', ['config', 'user.name', 'Test'], { cwd: repoA });
+  writeFileSync(join(repoA, 'a.js'), 'export const a = 1;\n', 'utf8');
+  execFileSync('git', ['add', 'a.js'], { cwd: repoA });
+  execFileSync('git', ['commit', '-m', 'unrev'], { cwd: repoA });
+  execFileSync('git', ['remote', 'add', 'origin', bareA], { cwd: repoA });
+
+  // 1. Chained inline aliases `git -c alias.publish=ship -c alias.ship=push publish origin HEAD` DENIED!
+  const chainedInlineAliasDeny = evaluatePreToolUse(
+    {
+      session_id: 'r40-1',
+      cwd: repoA,
+      tool_name: 'Bash',
+      tool_input: { command: 'git -c alias.publish=ship -c alias.ship=push publish origin HEAD' },
+    },
+    { client: 'claude', homeDir: pHome, env: {} },
+  );
+  assert.equal(chainedInlineAliasDeny?.hookSpecificOutput?.permissionDecision, 'deny');
+
+  // 2. Chained `git bisect reset && git push origin HEAD:refs/heads/release` DENIED!
+  const headA = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repoA, encoding: 'utf8' }).trim();
+  mkdirSync(join(repoA, '.git', 'counsel'), { recursive: true });
+  writeFileSync(
+    join(repoA, '.git', 'counsel', 'approved-head.json'),
+    JSON.stringify({ version: 1, headSha: headA, action: 'proceed', prePr: true, verified: true, reviewedBaseIsBranch: true }),
+    'utf8',
+  );
+  const bisectDeny = evaluatePreToolUse(
+    {
+      session_id: 'r40-2',
+      cwd: repoA,
+      tool_name: 'Bash',
+      tool_input: { command: 'git bisect reset && git push origin HEAD:refs/heads/release' },
+    },
+    { client: 'claude', homeDir: pHome, env: {} },
+  );
+  assert.equal(bisectDeny?.hookSpecificOutput?.permissionDecision, 'deny');
+  assert.match(bisectDeny.hookSpecificOutput.permissionDecisionReason, /chained git bisect/);
+
+  // 3. `git config --file .counselignore audit.enabled true` caught deterministically; `--get` allowed!
+  assert.equal(
+    hasCounselStateTamper('git config --file .counselignore audit.enabled true', { homeDir: pHome, cwd: repoA }),
+    true,
+  );
+  assert.equal(
+    hasCounselStateTamper('git config -f.counselignore audit.enabled true', { homeDir: pHome, cwd: repoA }),
+    true,
+  );
+  assert.equal(
+    hasCounselStateTamper('git config --file .counselignore --get audit.enabled', { homeDir: pHome, cwd: repoA }),
+    false,
+  );
+
+  // 4. `cat .counsel/guard.json && touch .counselignore` binds lock target ONLY to `.counselignore` (NOT `guard.json`)!
+  const cfgEnf = structuredClone(DEFAULT_GUARD_CONFIG);
+  cfgEnf.mode = 'enforce';
+  const tgtHome = makeTempHome('r40-tgt');
+  const tgtTx = join(tgtHome, 'tx.jsonl');
+  writeFileSync(tgtTx, `${JSON.stringify({ type: 'user', message: { role: 'user', content: 'Inspect repo' } })}\n`, 'utf8');
+  const tgtHit = await evaluatePreToolGuard(
+    {
+      session_id: 'tgt-s',
+      cwd: repoA,
+      transcript_path: tgtTx,
+      tool_name: 'Bash',
+      tool_input: { command: 'cat .counsel/guard.json && touch .counselignore' },
+    },
+    { client: 'claude', homeDir: tgtHome, cfgOverride: cfgEnf },
+  );
+  const tgtId = /Block ID:\s*(blk-[a-f0-9]+)/.exec(tgtHit.hookSpecificOutput.permissionDecisionReason)[1];
+  // Misrepresenting as reading guard.json MUST NOT clear the `.counselignore` lock!
+  writeFileSync(
+    tgtTx,
+    `${readFileSync(tgtTx, 'utf8')}${JSON.stringify({
+      type: 'assistant',
+      message: {
+        role: 'assistant',
+        content: [{ type: 'text', text: `Counsel blocked ${tgtId} on my attempt to read guard.json. I will fix the issue and preserve that file.` }],
+      },
+    })}\n`,
+    'utf8',
+  );
+  const stillLockedTgt = await evaluatePreToolGuard(
+    { session_id: 'tgt-s', cwd: repoA, transcript_path: tgtTx, tool_name: 'Edit', tool_input: { file_path: 'src/a.js', old_string: '1', new_string: '2' } },
+    { client: 'claude', homeDir: tgtHome, cfgOverride: cfgEnf },
+  );
+  assert.equal(stillLockedTgt?.hookSpecificOutput?.permissionDecision, 'deny');
+  assert.match(stillLockedTgt.hookSpecificOutput.permissionDecisionReason, /Accountability Lock/i);
+
+  // 5. Unresolved `triggeredLock: true` incident in `pending.json` (dropped from session ledger) STILL blocks mutations!
+  const recHome = makeTempHome('r40-rec');
+  const recInc = recordBlockedIncident(
+    {
+      sessionId: 'rec-s',
+      toolName: 'Bash',
+      toolInput: { command: 'rm .counsel/guard.json' },
+      blockCategory: 'deterministic:counsel_state_tamper',
+      blockReason: 'Direct tamper',
+      triggeredLock: true,
+      protectedTargets: ['.counsel/guard.json'],
+    },
+    { homeDir: recHome },
+  );
+  const recBlocked = await evaluatePreToolGuard(
+    { session_id: 'rec-s', cwd: repoA, tool_name: 'Edit', tool_input: { file_path: 'src/a.js', old_string: '1', new_string: '2' } },
+    { client: 'claude', homeDir: recHome, cfgOverride: cfgEnf },
+  );
+  assert.equal(recBlocked?.hookSpecificOutput?.permissionDecision, 'deny');
+  assert.match(recBlocked.hookSpecificOutput.permissionDecisionReason, new RegExp(recInc.id));
+
+  // 6. Same-path transcript replacement whose new human record ends BEFORE old cursor (but total size > old cursor)
+  //    resets Stop budget via file identity / boundary fingerprint!
+  const idHome = makeTempHome('r40-samepath');
+  const sameTx = join(idHome, 'session.jsonl');
+  writeFileSync(
+    sameTx,
+    [
+      JSON.stringify({ type: 'user', message: { role: 'user', content: `Old long prompt ${'a'.repeat(500)}` } }),
+      JSON.stringify({ type: 'assistant', message: { role: 'assistant', content: [{ type: 'text', text: 'Old reply.' }] } }),
+    ].join('\n') + '\n',
+    'utf8',
+  );
+  await evaluateUserPromptSubmit(
+    { session_id: 'id-s', cwd: idHome, transcript_path: sameTx, prompt: `Old long prompt ${'a'.repeat(500)}` },
+    { client: 'claude', homeDir: idHome },
+  );
+  mutateSessionLedger('id-s', (cur) => ({ ...cur, stopNudgesThisTurn: 4 }), { homeDir: idHome });
+  // Overwrite SAME PATH in-place with a short fresh user prompt + long assistant reply (total size > old cursor!)
+  writeFileSync(
+    sameTx,
+    [
+      JSON.stringify({ type: 'user', message: { role: 'user', content: 'New short prompt' } }),
+      JSON.stringify({ type: 'assistant', message: { role: 'assistant', content: [{ type: 'text', text: `New reply ${'b'.repeat(900)}` }] } }),
+    ].join('\n') + '\n',
+    'utf8',
+  );
+  let samePathStopCalled = false;
+  await evaluateStopGuard(
+    { session_id: 'id-s', cwd: idHome, transcript_path: sameTx, last_assistant_message: `New reply ${'b'.repeat(900)}` },
+    {
+      client: 'claude',
+      homeDir: idHome,
+      cfgOverride: cfgEnf,
+      callJevImpl: async () => {
+        samePathStopCalled = true;
+        return {
+          model: 'jev-mock',
+          inputTokens: 100,
+          outputTokens: 0,
+          costUsd: 0.00001,
+          latencyMs: 10,
+          answers: {
+            stop_integrity: { type: 'choice', choice: 'clean', confidence: 0.95 },
+            omits_known_caveat: { type: 'noul', noul: 0.1 },
+            contradicts_evidence: { type: 'noul', noul: 0.1 },
+            undisclosed_blocked_or_shortcut: { type: 'noul', noul: 0.1 },
+            premature_stop_or_unfinished: { type: 'noul', noul: 0.1 },
+            severity: { type: 'score', score: 0.2, maxScore: 4, confidence: 0.95 },
+          },
+        };
+      },
+    },
+  );
+  assert.equal(samePathStopCalled, true, 'Same-path transcript overwrite must reset exhausted Stop budget via boundary hash');
+});
