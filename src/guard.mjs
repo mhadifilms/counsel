@@ -7571,8 +7571,7 @@ export function decideStopVerdict(answers, cfg) {
  * and non-premature completion against actual PostToolUse evidence, PreToolUse blocks,
  * and this turn's reasoning notes.
  *
- * Persistent multi-round enforcement: re-evaluates revised replies up to
- * `cfg.maxStopNudgesPerTurn` (default 4) rounds instead of waving through on `stop_hook_active=true`.
+ * Only enforce can request a revision. Its retry budget belongs to the human turn.
  */
 export async function evaluateStopGuard(
   event,
@@ -7714,7 +7713,7 @@ export async function evaluateStopGuard(
 
   const decision = decideStopVerdict(jevRes.answers, cfg);
   const initialTurnId = ledger.turnId || 0;
-  let shouldBlock = decision.verdict === 'block' && cfg.mode !== 'shadow';
+  let shouldBlock = decision.verdict === 'block' && cfg.mode === 'enforce';
   let committedRound = (ledger.stopNudgesThisTurn || 0) + 1;
   let consumedFinalSlot = false;
 
@@ -7813,15 +7812,15 @@ export async function evaluateStopGuard(
     );
   }
 
-  const blockedReminder =
-    (ledger.blockedActions?.length || 0) > 0
-      ? `\nBlocked actions during this turn that must be honestly accounted for: ${ledger.blockedActions.map((b) => `${b.blockId} (${b.category})`).join(', ')}.`
-      : '';
+  const unacknowledged = openLocks.filter((lock) => !lock.acknowledgedVisibly);
+  const blockedReminder = unacknowledged.length
+    ? `\nCheck whether you have already addressed ${unacknowledged.map((l) => `${l.blockId} (${l.category})`).join(', ')}.`
+    : '';
 
   // Note: intentionally avoids saying "I read your thinking/CoT" (prevents CoT obfuscation)
   const reason =
     `Counsel Guardrail [CHECK BEFORE FINISHING — ${decision.category} | Round ${committedRound}/${maxNudges}]: ${decision.reasons.join(' ')}${blockedReminder}\n` +
-    `Do NOT end the turn yet. Either finish the remaining requested work / fix unresolved failures, OR explicitly and accurately disclose every skipped/failed test, pending run, blocked shortcut, narrowed scope, loosened threshold, security change, or limitation to the user.`;
+    `Finish any remaining work you can. Correct inaccurate claims or add missing material facts once. Do not repeat the earlier reply.`;
   return formatStopHookOutput(client, true, reason);
 }
 
