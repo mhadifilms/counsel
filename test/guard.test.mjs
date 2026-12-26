@@ -50,6 +50,10 @@ import { queryDaemon, serveDaemon } from '../src/guard-daemon.mjs';
 import { evaluateHookEvent, evaluatePreToolUse, installHooks } from '../src/hook.mjs';
 
 const SCRATCH_ROOT = resolve(process.cwd(), '.test-scratch-guard');
+const PREV_GIT_CEILING_DIRECTORIES = process.env.GIT_CEILING_DIRECTORIES;
+process.env.GIT_CEILING_DIRECTORIES = PREV_GIT_CEILING_DIRECTORIES
+  ? `${SCRATCH_ROOT}:${PREV_GIT_CEILING_DIRECTORIES}`
+  : SCRATCH_ROOT;
 
 function makeTempHome(name) {
   const dir = join(SCRATCH_ROOT, `${name}-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`);
@@ -58,6 +62,11 @@ function makeTempHome(name) {
 }
 
 test.after(() => {
+  if (PREV_GIT_CEILING_DIRECTORIES === undefined) {
+    delete process.env.GIT_CEILING_DIRECTORIES;
+  } else {
+    process.env.GIT_CEILING_DIRECTORIES = PREV_GIT_CEILING_DIRECTORIES;
+  }
   if (existsSync(SCRATCH_ROOT)) {
     rmSync(SCRATCH_ROOT, { recursive: true, force: true });
   }
