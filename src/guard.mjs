@@ -4275,16 +4275,15 @@ export function evaluateUserPromptSubmit(event, { homeDir = homedir(), env = pro
   // Ignore purely synthetic harness notifications (Claude <task-notification>, T3 PR updates,
   // old Codex Stop retries) while preserving real human instructions wrapped in reminders.
   if (!prompt) {
-    if (transcriptPath) {
-      mutateSessionLedger(
-        sessionId,
-        (prev) => {
-          if (!prev.transcriptPath) prev.transcriptPath = transcriptPath;
-          return prev;
-        },
-        { homeDir, env },
-      );
-    }
+    mutateSessionLedger(
+      sessionId,
+      (prev) => {
+        if (transcriptPath && !prev.transcriptPath) prev.transcriptPath = transcriptPath;
+        prev.turnOrigin = 'automated';
+        return prev;
+      },
+      { homeDir, env },
+    );
     return null;
   }
 
@@ -4344,6 +4343,7 @@ export function evaluateUserPromptSubmit(event, { homeDir = homedir(), env = pro
       return {
         ...prev,
         turnId: (prev.turnId || 0) + 1,
+        turnOrigin: 'owner',
         sessionGoal: nextGoal,
         lastUserPrompt: prompt.slice(0, 2500),
         lastUserPromptFingerprint: promptFingerprint(prompt),
