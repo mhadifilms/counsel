@@ -9,6 +9,7 @@ import { appendAuditRecord, getAuditLogPath, getRecordPath, mutateSessionLedger,
 import { hasCounselStateTamper, summarizeGuardStats } from '../src/guard.mjs';
 import { evaluateHookEvent } from '../src/hook.mjs';
 import { callLive, JevError, outageNotice } from '../src/jev.mjs';
+import { collectMisses } from '../src/misses.mjs';
 import { recordAnswer } from '../src/next-step.mjs';
 import { liveFlags, openFindings, whereIs } from '../src/record.mjs';
 import { buildVerifierPrompt } from '../src/verifier.mjs';
@@ -221,4 +222,84 @@ test('an ending from an older turn leaves the newer reminder alone', async () =>
   recordAnswer('s1', { reminder: old }, HOME, opts);
   assert.equal(readSessionLedger('s1', opts).reminder.at, '2026-01-02T00:00:00.000Z');
   assert.equal(existsSync(getRecordPath(HOME, {})), false);
+});
+
+test('bugs other reviewers found on passed commits are recorded once and shown to the next review', async () => {
+  reset();
+  const { dir, git } = makeRepo('misses');
+  let asked = 0;
+  const comment = (over = {}) => ({
+    user: { type: 'Bot' }, in_reply_to_id: null, original_commit_id: git('rev-parse', 'HEAD').toString().trim(),
+    path: 'a.js', original_line: 1, body: '<img alt="P1"> **Old rows stop opening**\n\nRows saved before this change…', html_url: 'https://example.com/1', created_at: '2026-01-01', ...over,
+  });
+  const page = async () => {
+    asked += 1;
+    return [
+      comment(),
+      comment({ html_url: 'https://example.com/2', user: { type: 'User' } }),
+      comment({ html_url: 'https://example.com/3', in_reply_to_id: 7 }),
+      comment({ html_url: 'https://example.com/4', original_commit_id: 'f'.repeat(40) }),
+    ];
+  };
+  const collect = (extra) => collectMisses(dir, { ...opts, fetchPage: page, ...extra });
+  assert.deepEqual(await collect(), { misses: [], passed: 0 });
+  assert.equal(asked, 0, 'nothing passed yet, so nothing to ask GitHub');
+
+  await review(dir, 'PASS', []);
+  assert.deepEqual((await collect()).misses.map((m) => m.title), ['Old rows stop opening']);
+  assert.equal((await collect()).misses.length, 1);
+  assert.equal(readAuditRecords(opts).filter((r) => r.hook === 'Miss').length, 1);
+  assert.equal(summarizeGuardStats(opts).missed, 1);
+  const offline = await collect({ fetchPage: async () => { throw new Error('no network'); } });
+  assert.deepEqual([offline.misses.length, offline.error], [1, 'GitHub could not be read: no network'], 'what is known stays known');
+
+  const seen = {};
+  await review(dir, 'PASS', [], seen);
+  assert.match(buildVerifierPrompt({ ...seen.args, priorRounds: [] }), /Missed Here Before[\s\S]*- a\.js: Old rows stop opening/);
+});
+
+test('the first fixes get a second full audit, and later small ones only a re-check', async () => {
+  reset();
+  const { dir, git } = makeRepo('second');
+  const kinds = [];
+  for (const verdict of ['CHANGES_NEEDED', 'CHANGES_NEEDED', 'CHANGES_NEEDED', 'PASS']) {
+    const seen = {};
+    // The second review argues about the same commit, so nothing new needs reading.
+    if (kinds.length !== 1) {
+      writeFileSync(join(dir, 'a.js'), `export const a = ${10 + kinds.length};\n`);
+      git('commit', '-qam', 'edit');
+    }
+    await review(dir, verdict, verdict === 'PASS' ? [] : [FINDING], seen);
+    kinds.push(seen.args.fullAudit);
+  }
+  assert.deepEqual(kinds, [true, false, true, false]);
+});
+
+test('a re-check becomes a full audit again once the branch has changed a lot', async () => {
+  reset();
+  const { dir, git } = makeRepo('grown');
+  const seen = {};
+  const next = async (lines) => {
+    if (lines) {
+      writeFileSync(join(dir, 'a.js'), Array.from({ length: lines }, (_, i) => `export const v${i} = ${i};`).join('\n'));
+      git('commit', '-qam', `${lines} lines`);
+    }
+    await review(dir, 'PASS', [], seen);
+    return buildVerifierPrompt(seen.args).startsWith('# Pre-PR Fresh-Context Audit');
+  };
+  assert.equal(await next(0), true);
+  assert.equal(await next(150), false);
+  assert.equal(await next(210), true, 'small steps add up');
+  assert.match(buildVerifierPrompt(seen.args), /audit the whole diff again with fresh eyes/);
+  assert.equal(await next(0), false, 'same commit again');
+  assert.equal(await next(215), false, 'counted from the last full audit');
+
+  git('switch', '-q', 'main');
+  writeFileSync(join(dir, 'other.js'), 'export const other = 1;\n'.repeat(500));
+  git('add', '.');
+  git('commit', '-qm', 'work by others');
+  git('switch', '-q', 'feature');
+  git('merge', '-q', '--no-edit', 'main');
+  assert.equal(await next(0), false, 'merged work by others is not this branch');
+  assert.doesNotMatch(seen.args.incrementalDiff, /other/);
 });

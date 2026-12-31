@@ -41,6 +41,7 @@ import {
   git,
   resolveDefaultBaseRef,
 } from './discover.mjs';
+import { collectMisses } from './misses.mjs';
 import { liveFlags, recordOutcome, workState } from './record.mjs';
 import { buildDiffQuestions, buildPlanQuestions, QUESTION_VERSION } from './questions.mjs';
 import { runPlanDebateReviewer, runScopedVerifier } from './verifier.mjs';
@@ -48,6 +49,8 @@ import { runPlanDebateReviewer, runScopedVerifier } from './verifier.mjs';
 export const DEFAULT_MAX_CALLS_PER_TASK = 12;
 export const DEFAULT_MAX_DEBATE_ROUNDS = 3;
 const MAX_DIFF_STATE_CHARS = 180_000;
+/** More edits than this since the last full audit, and a re-check of only the edits is no longer enough. */
+const FULL_AUDIT_AFTER_LINES = 200;
 
 function hasJevApiKey() {
   return Boolean((process.env.TYPESAFE_AI_API_KEY || process.env.TYPESAFE_API_KEY || '').trim());
@@ -215,6 +218,16 @@ function baseCoversExpected(repoRoot, reviewedBaseSha, { base = null } = {}) {
     allowFail: true,
   }).trim();
   return { covered: ahead === '0', reviewedBaseIsBranch };
+}
+
+/** Lines changed in these files since a commit. A commit that no longer exists counts as everything changed. */
+function changedLines(repoRoot, sha, files) {
+  try {
+    const out = git(repoRoot, ['diff', '--numstat', sha, 'HEAD', '--', ...files]);
+    return out.split('\n').reduce((sum, line) => sum + (Number.parseInt(line, 10) || 0) + (Number(line.split('\t')[1]) || 0), 0);
+  } catch {
+    return Infinity;
+  }
 }
 
 function stampApprovedHead(repoRoot, info) {
@@ -1224,14 +1237,20 @@ export async function diff({
     }).trim();
     if (prevExists) {
       prevRoundHeadSha = lastPrePrRound.headSha;
-      incrementalDiff = git(root, ['diff', `${prevRoundHeadSha}..HEAD`], { allowFail: true });
+      // Only this branch's own files: a merge from the base would bury the fixes.
+      incrementalDiff = git(root, ['diff', `${prevRoundHeadSha}..HEAD`, '--', ...contextGraph.sourceFiles], { allowFail: true });
     }
   }
+  const lastFullAudit = lastPrePrRound?.fullAuditSha;
+  // One full audit misses about half of what a second fresh look finds, so the first round of fixes gets one too.
+  const secondLook = lastPrePrRound?.fullAudits === 1 && lastPrePrRound.verdict !== 'PASS' && lastPrePrRound.headSha !== currentHeadSha;
+  const fullAudit = !lastFullAudit || secondLook || changedLines(root, lastFullAudit, contextGraph.sourceFiles) > FULL_AUDIT_AFTER_LINES;
 
   let verification = null;
   let finalAction = routing.action;
 
   if (wantVerify && verifier !== 'none') {
+    const { misses } = prePr ? await collectMisses(root) : { misses: [] };
     verification = await runVerifier({
       repoRoot: verifierWorkdir || root,
       goal: effectiveGoal,
@@ -1247,7 +1266,9 @@ export async function diff({
       prePr: Boolean(prePr),
       rebuttal: rebuttal.trim(),
       priorRounds: priorPrePrRounds,
+      fullAudit,
       liveFlags: liveFlags(root),
+      pastMisses: misses.slice(-10),
       backend: verifier,
       model: verifierModel,
       effort: verifierEffort,
@@ -1265,6 +1286,8 @@ export async function diff({
           {
             round: nextPrePrRound,
             headSha: currentHeadSha,
+            fullAuditSha: fullAudit ? currentHeadSha : lastFullAudit,
+            fullAudits: (lastPrePrRound?.fullAudits || 0) + (fullAudit ? 1 : 0),
             verdict: verification.verdict,
             summary: verification.summary || '',
             findings: allFindings,
