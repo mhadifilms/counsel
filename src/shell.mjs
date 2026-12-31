@@ -65,6 +65,7 @@ export function readCommands(text, cwd, { homeDir = homedir(), depth = 0, vars =
   let writes = [];
   let heredocs = [];
   let piped = null;
+  let otherRepo = false; // GIT_DIR was exported
   const inner = (source, from = here) => {
     if (depth < 5) found.push(...readCommands(source, from, { homeDir, depth: depth + 1, vars: new Map(vars) }));
   };
@@ -108,6 +109,8 @@ export function readCommands(text, cwd, { homeDir = homedir(), depth = 0, vars =
         const takesValue = Object.hasOwn(WRAPPERS, name || '') && WRAPPERS[name];
         if (!takesValue) break;
         for (i += 1; raw[i]?.value.startsWith('-'); i += 1) {
+          const chdir = name === 'env' && /^--chdir=([\s\S]*)$/.exec(raw[i].value);
+          if (chdir) at = raw[i].sure ? inFolder(at, chdir[1]) : null;
           if (takesValue.test(raw[i].value)) {
             i += 1;
             if (name === 'env' && /^(?:-C|--chdir)$/.test(raw[i - 1].value)) at = raw[i]?.sure ? inFolder(at, raw[i].value) : null;
@@ -126,7 +129,7 @@ export function readCommands(text, cwd, { homeDir = homedir(), depth = 0, vars =
     }
     const values = list.map((w) => w.value);
     // This Git setting names another repository than the folder does.
-    if (set.has('GIT_DIR') && /(?:^|\/)git$/.test(values[0])) at = null;
+    if ((otherRepo || set.has('GIT_DIR')) && /(?:^|\/)git$/.test(values[0])) at = null;
     const command = { words: values, unsure: list.filter((w) => !w.sure).map((w) => w.value), cwd: at, writes: targets, pipedFrom: wasPiped };
     found.push(command);
     for (const h of heredocs) h.command ||= command;
@@ -144,7 +147,9 @@ export function readCommands(text, cwd, { homeDir = homedir(), depth = 0, vars =
         const m = /^(\w+)=([\s\S]*)$/.exec(w.value);
         if (m) w.sure ? vars.set(m[1], m[2]) : vars.delete(m[1]);
       }
-    } else if (name === 'eval') inner(values.slice(1).join(' '));
+      if (values.some((v) => /^GIT_DIR(?:=|$)/.test(v))) otherRepo = true;
+    } else if (name === 'unset' && values.includes('GIT_DIR')) otherRepo = false;
+    else if (name === 'eval') inner(values.slice(1).join(' '));
     else if (name === 'tmux' && values.length > 2) inner(values.at(-1), at);
     else if (SHELLS.has(name)) {
       const flag = values.findIndex((v, n) => n > 0 && /^-[a-z]*c[a-z]*$/.test(v));
@@ -261,7 +266,7 @@ const READS = new Set(
     'basename dirname realpath readlink diff cmp comm md5sum sha256sum shasum which type uptime hostname id whoami seq column nl paste od strings fold tree').split(' '),
 );
 const GIT_READS = new Set('status log diff show grep ls-files ls-tree ls-remote rev-parse rev-list merge-base cat-file blame shortlog describe for-each-ref check-ignore diff-tree fetch'.split(' '));
-const SECRET_FILE = /(?:^|\/)(?:\.env(?:\.\w+)*|\.netrc|\.npmrc|id_\w+|tokens?(?:\.\w+)?|environ)$|(?:auth\.json|credentials?(?:\.\w+)?|\.pem|\.key|\.p12)$/i;
+export const SECRET_FILE = /(?:^|\/)(?:\.env(?:\.\w+)*|\.netrc|\.npmrc|id_\w+|tokens?(?:\.\w+)?|environ)$|(?:auth\.json|credentials?(?:\.\w+)?|\.pem|\.key|\.p12)$/i;
 
 /** A variable that holds a secret. Its length, or whether it is set, may be shown. */
 const SECRET_VALUE = /\$\{?\w*(?:TOKEN(?!S)|SECRET|PASSW|API_?KEY|PRIVATE_KEY)\w*(?!\w|:?\+)/i;

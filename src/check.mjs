@@ -13,7 +13,7 @@ import { hasRisk } from './quick-filter.mjs';
 import { recordOutcome } from './record.mjs';
 import { redactText, redactValue } from './redact.mjs';
 import { sessionFor, sessionIdOf } from './session.mjs';
-import { inFolder, onlyReads, readCommands, remoteCommands } from './shell.mjs';
+import { inFolder, onlyReads, readCommands, remoteCommands, SECRET_FILE } from './shell.mjs';
 import { configDir, gitDirOf, readJson, repoRootOf } from './store.mjs';
 import { readCall } from './tools.mjs';
 
@@ -96,15 +96,16 @@ function filesRun({ words, unsure, cwd }) {
     for (const [i, word] of words.entries()) {
       if (i <= start) continue;
       if (word === '-m') {
-        const module = locate(`${(words[i + 1] || '').replaceAll('.', '/')}.py`);
-        if (module && existsSync(module)) found.push(module); // else it is an installed one
+        const module = (words[i + 1] || '').replaceAll('.', '/');
+        found.push(...[`${module}.py`, `${module}/__main__.py`].map(locate).filter((path) => path && existsSync(path))); // else it is an installed one
         break;
       }
       if (word === '-' || /^-(?:[a-z]*c|e|p|-eval|-print)$/.test(word)) break; // the code is in the command itself
-      if (/^(?:-r|--require|--import)$/.test(word)) {
-        const first = locate(words[i + 1] || '');
-        if (first === null || existsSync(first)) found.push(first); // runs before the script
-        skip = i + 1;
+      const [, before, attached] = /^(-r|--require|--import|--env-file)(?:=([\s\S]+))?$/.exec(word) || [];
+      if (before) {
+        if (!attached) skip = i + 1;
+        const first = locate(attached || words[i + 1] || '');
+        if (before !== '--env-file' && (first === null || existsSync(first))) found.push(first); // runs before the script
       }
       if (word.startsWith('-') || i === skip) continue;
       const path = locate(word);
@@ -134,6 +135,7 @@ function readScripts(commands) {
   let risky = false;
   for (const path of commands.flatMap(filesRun)) {
     try {
+      if (path && SECRET_FILE.test(path)) continue; // never leaves this computer
       const file = path && statSync(path, { throwIfNoEntry: false });
       if (path && !file?.isFile()) continue; // running it will fail
       if (isProgram(path)) continue;

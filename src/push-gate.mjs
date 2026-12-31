@@ -18,6 +18,7 @@ const PROTECTED = /^(?:main|master|dev|prod|production)$/;
 /** Options that change nothing about what is sent. One that is not known here is not guessed at: see `unclear`. */
 const PUSH_PLAIN = /^(?:-[uqv46]+|--(?:set-upstream|quiet|verbose|(?:no-)?(?:progress|verify|thin|follow-tags|atomic|force-if-includes)|porcelain|ipv[46]|(?:push-option|signed)=.*))$/;
 const PR_VALUE = /^(?:(-[aBbFHlmprRTt])=?([\s\S]+)?|(--(?:assignee|base|body|body-file|head|label|milestone|project|repo|reviewer|template|title|recover))(?:=([\s\S]*))?)$/;
+const HELP = /^(?:-h|--help)$/;
 const PR_PLAIN = /^(?:-[defw]+|--(?:draft|editor|fill|fill-first|fill-verbose|no-maintainer-edit|web|dry-run)(?:=.*)?)$/;
 
 const ask = (dir, ...args) => git(dir, args, { allowFail: true, timeoutMs: 5000 }).trim();
@@ -31,6 +32,7 @@ function readPush({ args, dir, settings }, unsure) {
   let onlyTags = false;
   for (let i = 0; i < args.length; i += 1) {
     const a = args[i];
+    if (HELP.test(a)) return null;
     if (!a.startsWith('-')) rest.push(a);
     else if (/^(?:-o|--push-option)$/.test(a)) i += 1;
     else if (/^--repo(?:=|$)/.test(a)) push.remote = a.split('=')[1] ?? args[(i += 1)];
@@ -52,6 +54,7 @@ function readPullRequest({ words, unsure, cwd }) {
   if (!/(?:^|\/)gh$/.test(words[0] || '') || !/^(?:create|new)$/.test(words[at + 1] || '') || (at > 1 && !/^(?:-R|--repo)/.test(words[1]))) return null;
   const pr = { what: 'gh pr create', dir: cwd, pr: true, byHand: true };
   for (let i = 1; i < words.length; i += 1) {
+    if (HELP.test(words[i])) return null;
     const [, short, attached, long, joined] = PR_VALUE.exec(words[i]) || [];
     if (short || long) {
       const value = attached ?? joined ?? words[(i += 1)];
@@ -66,6 +69,7 @@ function readPullRequest({ words, unsure, cwd }) {
 /** Whether a Git command can change what a push after it sends. */
 const changesWhatIsSent = ({ name, args }) =>
   MOVES_BRANCH.has(name) ||
+  (name === 'remote' && /^(?:set-url|rename|remove|rm)$/.test(args[0])) ||
   (name === 'branch' && args.some((a) => /^-(?:[fmMcC]|-(?:force|move|copy)$)/.test(a))) ||
   (name === 'config' && args.some((a) => SENDS.test(a)) && !args.some((a) => /^(?:get|list|--get.*|--list|-l)$/.test(a))) ||
   // "git fetch origin main" only updates what is known of the remote. "a:b" writes the local branch b.
@@ -93,14 +97,16 @@ export function publications(commands) {
   const found = [];
   let after = null;
   let fetched = false;
-  let pushed = false;
+  const pushes = [];
   for (const command of commands.flatMap((c) => withoutAlias(c))) {
     const call = gitCall(command);
     if (call && changesWhatIsSent(call)) after = call.name;
     const publication = call?.name === 'push' ? readPush(call, command.unsure) : readPullRequest(command);
+    // Whether a push before it on this line sends the branch it names.
+    const pushed = pushes.some((refs) => refs.length === 0 || refs.some((ref) => ['HEAD', publication?.head].includes(ref.replace(/^\+/, '').split(':').pop().replace(/^refs\/heads\//, ''))));
     if (publication) found.push({ ...publication, after, fetched, pushed });
+    if (publication?.refs) pushes.push(publication.refs);
     fetched ||= call?.name === 'fetch';
-    pushed ||= call?.name === 'push';
   }
   return found;
 }
@@ -218,7 +224,7 @@ export function holdBack(pub) {
     sends = pushedRefs(root, { ...pub, refs }, branch).map((s) => ({ ...s, sha: commitOf(root, s.ref) }));
     const forced = sends.find((s) => s.force && PROTECTED.test(s.to));
     if (forced) return stop(`it force-pushes to ${forced.to}, which rewrites history others rely on. Ask the owner.`);
-    const moving = pub.fetched && sends.find((s) => commitOf(root, `refs/remotes/${s.ref.replace(/^(?:refs\/)?remotes\//, '')}`));
+    const moving = pub.fetched && sends.find((s) => s.ref.startsWith('FETCH_HEAD') || commitOf(root, `refs/remotes/${s.ref.replace(/^(?:refs\/)?remotes\//, '')}`));
     if (moving) return stop(`\`git fetch\` on the same line can change ${moving.ref}. Finish that, have it reviewed, then publish it with its own command.`);
   }
 
@@ -234,7 +240,10 @@ export function holdBack(pub) {
     if (approved?.headSha === sha && approved.action === 'proceed' && approved.prePr === true) {
       const start = base && ask(root, 'merge-base', base, sha);
       if (!start || start === approved.reviewedBaseSha || sawAll(root, approved.reviewedBaseSha, start, sha, base !== defaultBase)) continue;
-      return stop(`the review started somewhere else, and against ${base} there is more to see. Call counsel_diff(repo="${root}", task="${branch}", base="${base}") first.`);
+      // Where both have commits of their own, only a review from the commit they share covers the two.
+      const shared = ask(root, 'merge-base', approved.reviewedBaseSha, start);
+      const from = !shared || [start, approved.reviewedBaseSha].includes(shared) ? base : shared;
+      return stop(`the review started somewhere else, and against ${base} there is more to see. Call counsel_diff(repo="${root}", task="${branch}", base="${from}") first.`);
     }
     return stop(
       `commit ${sha.slice(0, 8)} (${ref === 'HEAD' ? branch : ref}) has not passed a review yet. Call this first:\n` +

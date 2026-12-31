@@ -60,7 +60,7 @@ test('what only looks like a push is not held back', async () => {
   const { dir } = makeBranch();
   for (const command of [
     'git commit -m "mentions git push"', 'git push --dry-run origin feature', 'git push origin --delete old', 'git push -d origin old', 'git push origin :old', 'git push --tags', 'git push origin main',
-    "cat > plan.md <<'EOF'\nThen run:\ngit push origin feature\ngh pr create --fill\nEOF", "python3 - <<'E'\ntext = 'gh pr create'\nE", 'grep -rn "git push" src', 'gh pr view 3', 'gh issue create --title pr', 'git stash push',
+    "cat > plan.md <<'EOF'\nThen run:\ngit push origin feature\ngh pr create --fill\nEOF", "python3 - <<'E'\ntext = 'gh pr create'\nE", 'grep -rn "git push" src', 'gh pr view 3', 'gh issue create --title pr', 'git stash push', 'git push --help', 'gh pr create --help', 'gh pr create -h',
   ]) assert.equal(await bash(dir, command), null, command);
   assert.equal(await tool(dir, 'mcp__t3-code__pull_request_read'), null);
 });
@@ -119,7 +119,12 @@ test('a commit made on the same line, or a target nobody can know, is held back 
   assert.equal(await bash(dir, 'gh pr create --base main --title "Merge `x` into main" --body "$B"'), null, 'only the branch names matter');
   assert.match(await bash(dir, 'cd "$X" && git push'), /git -C \/full\/path/);
   assert.match(await bash(dir, 'cd /nowhere && git push'), /no Git checkout/);
-  assert.match(await bash(dir, 'GIT_DIR=/other/.git git push origin feature'), /git -C \/full\/path/);
+  for (const first of ['GIT_DIR=/other/.git', 'export GIT_DIR=/other/.git;']) assert.match(await bash(dir, `${first} git push origin feature`), /git -C \/full\/path/);
+  assert.equal(await bash(dir, 'export GIT_DIR=/other/.git; unset GIT_DIR; git push origin feature'), null);
+  assert.match(await bash(dir, 'env --chdir=/nowhere git push origin feature'), /no Git checkout/);
+  assert.match(await bash(dir, 'git remote set-url --push origin /x && git push origin feature'), /`git remote` on the same line/);
+  git('fetch', '-q', 'origin', 'main');
+  assert.match(await bash(dir, 'git fetch vendor release && git push origin FETCH_HEAD:refs/heads/release'), /`git fetch` on the same line/);
   git('update-ref', 'refs/remotes/vendor/release', 'main');
   git('update-ref', 'refs/remotes/origin/release', 'main');
   assert.equal(await bash(dir, 'git push origin refs/remotes/vendor/release:refs/heads/release'), null);
@@ -238,6 +243,26 @@ test('a stacked pull request needs no second review, also when both branches cha
     git('update-ref', '-d', 'refs/remotes/origin/second');
   }
   assert.equal(await tool(dir, 'mcp__t3-code__pull_request_create', { head: 'second' }), null, 'it pushes the branch itself');
+});
+
+test('a branch that brings main into dev can be approved by following the advice', async () => {
+  const { dir, git, commit } = makeRepo({ remote: true });
+  git('switch', '-qc', 'dev');
+  commit({ 'dev.js': '1' });
+  git('push', '-q', 'origin', 'dev');
+  git('switch', '-q', 'main');
+  commit({ 'fix.js': '1' });
+  git('push', '-q', 'origin', 'main');
+  git('switch', '-qc', 'sync', 'dev');
+  git('merge', '-q', '--no-edit', 'main');
+  await approve(dir);
+  git('push', '-q', '-u', 'origin', 'sync');
+  const why = await bash(dir, 'gh pr create --base dev --fill');
+  await approve(dir, { base: /base="([^"]+)"/.exec(why)[1] });
+  assert.equal(await bash(dir, 'gh pr create --base dev --fill'), null);
+  assert.equal(await bash(dir, 'gh pr create --base main --fill'), null);
+  git('update-ref', '-d', 'refs/remotes/origin/sync');
+  assert.match(await bash(dir, 'git push origin main && gh pr create --head sync --fill'), /git fetch origin sync:/, 'another branch was pushed');
 });
 
 test('generated files need no review, but only against the published main', async () => {
