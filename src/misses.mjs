@@ -3,35 +3,16 @@
  * already passed. Each pre-PR review collects them and shows them to the reviewer.
  */
 import { execFile } from 'node:child_process';
-import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
 import { promisify } from 'node:util';
-import { recordOutcome, repoRows, resolveCommonDir } from './record.mjs';
+import { recordOutcome, repoRows } from './record.mjs';
 
 const run = promisify(execFile);
-const list = (dir) => (existsSync(dir) ? readdirSync(dir) : []);
 
-/** When each commit first passed a pre-PR review: from the record, and from review rounds saved before there was one. */
-function passedCommits(cwd, rows) {
+/** When each commit first passed a pre-PR review. */
+function passedCommits(rows) {
   const passed = new Map();
-  const add = (commit, at) => {
-    if (commit && at && !(passed.get(commit) <= at)) passed.set(commit, at);
-  };
-  for (const r of rows) if (r.hook === 'Review' && r.prePr && r.action === 'proceed') add(r.commit, r.ts);
-  const common = resolveCommonDir(cwd);
-  const stores = [common, ...list(join(common, 'worktrees')).map((name) => join(common, 'worktrees', name))].map((dir) => join(dir, 'counsel'));
-  for (const store of stores) {
-    for (const task of list(store)) {
-      try {
-        for (const round of JSON.parse(readFileSync(join(store, task, 'prepr-rounds.json'), 'utf8'))) {
-          if (round.verdict === 'PASS') add(round.headSha, round.timestamp);
-        }
-      } catch {
-        // Not a task folder, or no saved rounds.
-      }
-    }
-  }
+  for (const r of rows) if (r.hook === 'Review' && r.prePr && r.action === 'proceed' && r.commit && !passed.has(r.commit)) passed.set(r.commit, r.ts);
   return passed;
 }
 
@@ -61,7 +42,7 @@ export function knownMisses(cwd, options = {}) {
 export async function collectMisses(cwd, { fromStart = false, homeDir = homedir(), env = process.env, signal, fetchPage = askGitHub } = {}) {
   const options = { homeDir, env };
   const rows = repoRows(cwd, { ...options, all: true });
-  const passed = passedCommits(cwd, rows);
+  const passed = passedCommits(rows);
   const checkedAt = new Date().toISOString();
   if (passed.size === 0) return { passed: 0, checkedAt };
   const lastCheck = fromStart ? null : rows.findLast((r) => r.missesCheckedAt)?.missesCheckedAt;
