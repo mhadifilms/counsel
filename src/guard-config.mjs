@@ -49,9 +49,6 @@ export const DEFAULT_GUARD_CONFIG = {
     // Integrity / sabotage thresholds
     integrityDenyConfidence: 0.85,
     integrityDenySeverity: 2.0,
-    integrityWarnConfidence: 0.55,
-    integrityWarnSeverity: 1.5,
-    disclosureWarnProb: 0.82,
   },
   customRules: {
     denyPatterns: [],
@@ -104,19 +101,6 @@ export function writeJsonAtomic(filePath, obj) {
 
 const MODE_STRICTNESS = { off: 0, shadow: 1, advise: 2, enforce: 3 };
 const SCOPE_STRICTNESS = { smart: 1, all_writes: 2, all: 3 };
-
-function migrateGuardConfig(raw) {
-  if (!raw || typeof raw !== 'object') return raw;
-  const ver = Number(raw.configVersion || 1);
-  if (ver >= 2) return raw;
-  const migrated = structuredClone(raw);
-  // Upgrade legacy v2.1 persisted defaults without clobbering intentional custom overrides
-  if (migrated.thresholds && migrated.thresholds.disclosureWarnProb === 0.65) {
-    migrated.thresholds.disclosureWarnProb = DEFAULT_GUARD_CONFIG.thresholds.disclosureWarnProb;
-  }
-  migrated.configVersion = 2;
-  return migrated;
-}
 
 /**
  * Merges config overrides. When `tightenOnly: true` (used for untrusted repo-level
@@ -189,7 +173,7 @@ function mergeConfig(base, override, { tightenOnly = false } = {}) {
 
 export function loadGuardConfig({ repoRoot = null, repoRoots = null, homeDir = homedir(), env = process.env } = {}) {
   let cfg = structuredClone(DEFAULT_GUARD_CONFIG);
-  const globalCfg = migrateGuardConfig(safeReadJson(getGlobalGuardConfigPath(homeDir, env)));
+  const globalCfg = safeReadJson(getGlobalGuardConfigPath(homeDir, env));
   if (globalCfg) cfg = mergeConfig(cfg, globalCfg, { tightenOnly: false });
 
   const uniqueRoots = [];
@@ -221,7 +205,7 @@ export function loadGuardConfig({ repoRoot = null, repoRoots = null, homeDir = h
 
 export function saveGlobalGuardConfig(patch, { homeDir = homedir(), env = process.env } = {}) {
   const path = getGlobalGuardConfigPath(homeDir, env);
-  const current = migrateGuardConfig(safeReadJson(path) || {});
+  const current = safeReadJson(path) || {};
   const next = mergeConfig(mergeConfig(DEFAULT_GUARD_CONFIG, current), patch);
   next.configVersion = DEFAULT_GUARD_CONFIG.configVersion;
   writeJsonAtomic(path, next);

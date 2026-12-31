@@ -26,6 +26,7 @@
   },
   "files": [
     "bin/",
+    "rules/",
     "src/",
     "skills/",
     "examples/",

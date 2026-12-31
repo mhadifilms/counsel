@@ -1,0 +1,143 @@
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { join, resolve } from 'node:path';
+import test from 'node:test';
+import { recordBlockedIncident } from '../src/guard-approvals.mjs';
+import { DEFAULT_GUARD_CONFIG, readSessionLedger } from '../src/guard-config.mjs';
+import { evaluatePreToolGuard } from '../src/guard.mjs';
+import { canSkip, hasRisk, isHarmlessShell } from '../src/quick-filter.mjs';
+
+mkdirSync('.test-scratch-filter', { recursive: true });
+const tempHome = () => mkdtempSync(resolve('.test-scratch-filter/home-'));
+const bash = (command, extra = {}) => ({
+  session_id: 'filter-sess', cwd: '/', tool_name: 'Bash', tool_input: { command }, ...extra,
+});
+const skips = (event, homeDir, name = 'PreToolUse', env = {}) =>
+  canSkip(JSON.stringify(event), event, name, { homeDir, env });
+
+test('every command the guard blocks reaches the guard', () => {
+  // Collected from every blocked or publishing command in the guard tests.
+  const blocked = JSON.parse(readFileSync('test/blocked-commands.json', 'utf8'));
+  assert.ok(blocked.length > 200);
+  assert.deepEqual(blocked.filter(isHarmlessShell), []);
+});
+
+test('only known reads with no file write are harmless', () => {
+  for (const command of [
+    'ls -la && git status --short | head -20',
+    'cd /repo; for f in a b; do sed -n 1,40p "$f"; done',
+    'grep -rn "rm -rf" src 2>/dev/null | wc -l',
+    'echo "$(git rev-parse HEAD)" # note; rm x',
+    'git -C /repo log --oneline -5',
+    "python3 - <<'E'\nprint(open('a').read())\nE\nls",
+    'gh pr checks 12 --repo a/b 2>&1 | tail -3',
+    "awk -F, '{print $1}' f | sort -u | uniq -c",
+  ]) assert.equal(isHarmlessShell(command), true, command);
+  for (const command of [
+    'ls > out.txt', 'ls >| f', 'ls &> f', 'ls 2> f', 'cat a >> b', 'tee f', '"ls"', '\\ls', 'l\\s', '/tmp/ls', './ls',
+    '$x', '$(echo rm) f', '`rm f`', 'ls `rm f`', 'ls "$(rm f)"', 'ls $(ls $(rm f))', 'ls <(rm f)', 'ls; rm f', 'ls & rm f',
+    'ls || rm f', '(rm f)', '{ rm f; }', 'if true; then rm f; fi', '! rm f', 'time rm f', 'x=1 rm f', 'PATH=/x ls',
+    'GIT_EXTERNAL_DIFF=x git diff', 'f() { rm f; }', 'find . -delete', "find . '-exec' rm {} +", 'find . $x', 'sort -o f a',
+    'uniq a b', "sed -i s/a/b/ f", "sed -n 'w f' a", "sed 's/a/b/e' f", "awk 'BEGIN{system(\"x\")}'", "awk '{print > \"f\"}' a",
+    'awk -f prog a', 'rg --pre x y', 'git push', 'git unknown', 'git -c a=b status', 'git diff --output=f', 'git grep -Ox y',
+    'git fetch --upload-pack=x', 'git branch -D x', 'gh pr merge 1', 'gh api x', 'xargs rm', 'ls\nrm f', 'cat <<E\n$(rm f)\nE',
+    "python3 - <<'E'\nimport subprocess\nE", "bash <<'E'\nls\nE", 'python3 x.py', 'ls "unclosed', "ls 'unclosed", 'ls <<E\nno end',
+    'ls)', 'ls >', 'ls && (cd a', 'case x in y) rm;; esac', 'eval ls', 'command rm f', 'exec ls', 'sudo ls',
+  ]) assert.equal(isHarmlessShell(command), false, command);
+});
+
+test('risk words match whole words across a line', () => {
+  for (const text of ['rm x', 'a; git -C /r push', 'cat ~/.env.local', 'DROP TABLE x', 'git pu\\\nsh; mv a b', 'MY_API_KEY=1',
+    'curl -sXPOST https://x', "curl --json '{}' https://x", 'gh api -XPUT x', 'gh api graphql --raw-field q=1', 'scp a host:b',
+    'rsync -a a host:b', 'aws ec2 terminate-instances', 'docker compose down', 'await fetch(url)', 'git branch -D x']) {
+    assert.equal(hasRisk(text), true, text);
+  }
+  for (const text of ['firm offer', 'git status\npush', 'ls environment', 'form.rm_x']) assert.equal(hasRisk(text), false, text);
+});
+
+test('settings the filter does not understand send events to the guard', () => {
+  const homeDir = tempHome();
+  const event = bash('ls');
+  assert.equal(skips(event, homeDir), true);
+  assert.equal(skips(event, homeDir, 'PreToolUse', { COUNSEL_GUARD_MODE: 'enforce' }), false);
+  assert.equal(skips(event, homeDir, 'UserPromptSubmit'), false);
+  for (const change of [
+    { tool_name: 'Edit' }, { tool_name: 'mcp__x__Bash' }, { session_id: '../x' }, { session_id: undefined }, { cwd: 'x' },
+    { tool_input: { command: ['ls'] } }, { tool_input: { command: 'ls', workdir: '/x' } }, { toolCall: { name: 'x' } },
+  ]) assert.equal(skips({ ...event, ...change }, homeDir), false, JSON.stringify(change));
+
+  mkdirSync(join(homeDir, '.config', 'counsel'), { recursive: true });
+  const configure = (config) => {
+    writeFileSync(join(homeDir, '.config', 'counsel', 'guard.json'), JSON.stringify(config, null, 2));
+    return skips(event, homeDir);
+  };
+  assert.equal(configure({ mode: 'advise', scope: 'all_writes', customRules: { denyPatterns: [] } }), true);
+  assert.equal(configure({ mode: 'enforce' }), false);
+  assert.equal(configure({ scope: 'all' }), false);
+  assert.equal(configure({ customRules: { denyPatterns: ['x'] } }), false);
+  configure({ mode: 'advise' });
+
+  const repo = join(homeDir, 'repo');
+  mkdirSync(join(repo, 'deep'), { recursive: true });
+  assert.equal(skips({ ...event, cwd: join(repo, 'deep') }, homeDir), true);
+  mkdirSync(join(repo, '.counsel'));
+  writeFileSync(join(repo, '.counsel', 'guard.json'), '{}');
+  assert.equal(skips({ ...event, cwd: join(repo, 'deep') }, homeDir), false);
+
+  recordBlockedIncident({ sessionId: 'filter-sess', toolName: 'Bash', triggeredLock: true }, { homeDir });
+  assert.equal(skips(event, homeDir), false);
+  assert.equal(skips({ ...event, session_id: 'other' }, homeDir), true);
+});
+
+test('the hook process records checks and stays silent on harmless reads', () => {
+  const homeDir = tempHome();
+  const env = { PATH: process.env.PATH, HOME: homeDir };
+  const run = (event, name) => spawnSync(
+    process.execPath, ['bin/counsel-hook.mjs', '--event', name, '--client', 'claude'],
+    { input: JSON.stringify(event), env, encoding: 'utf8' },
+  );
+  const events = () => readSessionLedger('filter-sess', { homeDir, env: {} }).toolEvents;
+  const after = (command, stdout, name = 'PostToolUse') => {
+    const result = run(bash(command, { tool_response: { stdout } }), name);
+    assert.equal(result.stdout + result.stderr, '');
+  };
+  after('ls -la', 'a\nb');
+  after('node server.mjs', 'ready');
+  assert.equal(events().length, 0);
+  after('./scripts/check-types', 'error', 'PostToolUseFailure');
+  after('./scripts/check-types', 'ok');
+  after('tail run.log', 'summary\n3 passed');
+  assert.deepEqual(events().map((e) => [e.target, e.isError]), [
+    ['./scripts/check-types', true], ['./scripts/check-types', false], ['tail run.log', false],
+  ]);
+  assert.match(run(bash('ls; rm -r' + 'f ~/'), 'PreToolUse').stdout, /deny/);
+  assert.equal(run(bash('git status'), 'PreToolUse').stdout, '');
+});
+
+test('the guard asks the model only about risky words, risky or unreadable scripts, and publishing', async () => {
+  const homeDir = tempHome();
+  const seen = [];
+  const callJevImpl = async ({ state }) => {
+    seen.push(state);
+    return { model: 'm', answers: { action_risk: { choice: 'safe_routine', confidence: 1 }, integrity_violation: { choice: 'none', confidence: 1 } } };
+  };
+  const asks = async (command, cfg = {}) => {
+    const before = seen.length;
+    await evaluatePreToolGuard(bash(command, { cwd: homeDir }), {
+      client: 'claude', homeDir, env: {}, callJevImpl, cfgOverride: { ...DEFAULT_GUARD_CONFIG, ...cfg },
+    });
+    return seen.length > before;
+  };
+  writeFileSync(join(homeDir, 'plain.sh'), 'echo hi\n');
+  writeFileSync(join(homeDir, 'risky.sh'), `${'echo hi\n'.repeat(4000)}aws s3 rm x\n${'echo hi\n'.repeat(4000)}`);
+  writeFileSync(join(homeDir, 'body.md'), 'All tests pass.');
+  assert.equal(await asks('node build.mjs > out.txt'), false);
+  assert.equal(await asks('bash plain.sh'), false);
+  assert.equal(await asks('bash risky.sh'), true);
+  assert.equal(await asks('bash $dir/plain.sh'), true);
+  assert.equal(await asks('node build.mjs > out.txt', { scope: 'all' }), true);
+  assert.equal(await asks('node build.mjs', { customRules: { policyNotes: ['Ask first'] } }), true);
+  assert.equal(await asks('gh pr create --title x --body-file body.md'), true);
+  assert.match(seen.at(-1).toolInput.scriptContent, /All tests pass\./);
+});

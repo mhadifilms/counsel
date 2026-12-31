@@ -67,6 +67,7 @@ import {
   verifyUserQuoteProof,
   writeVerdictCache,
 } from './guard-approvals.mjs';
+import { hasRisk } from './quick-filter.mjs';
 import { redactText, redactValue } from './redact.mjs';
 
 const COUNSEL_CLI_PATH = fileURLToPath(new URL('../bin/counsel.mjs', import.meta.url));
@@ -3255,6 +3256,7 @@ export function inspectReferencedScripts(command, cwd, maxChars = 6000, depth = 
   const digests = [];
   const seen = new Set();
   let cacheable = true;
+  let risky = false;
   const patterns = [
     /(?:^|[\s;&|("'])(?:(?:bash|sh|zsh|python3?|node|ruby|perl|source|\.)\s+)(?:-+[a-zA-Z0-9-]+\s+)*(["']?)([^"'\s;&|()<>]+\.(?:sh|bash|py|mjs|cjs|js|rb|pl))\1/g,
     /(?:^|[\s;&|("'])(?:[^\s;&|()<>]*\/python3?\s+|uv\s+run\s+(?:--[^\s]+\s+)*|--include\s+)(["']?)([^"'\s;&|()<>]+\.(?:sh|bash|py|mjs|cjs|js|rb|pl))\1/g,
@@ -3644,6 +3646,13 @@ export function inspectReferencedScripts(command, cwd, maxChars = 6000, depth = 
             }
           }
         }
+        // The text of a pull request holds the claims to check against recorded results
+        if (bin === 'gh' && rest[0] === 'pr' && (rest[1] === 'create' || rest[1] === 'edit')) {
+          rest.forEach((arg, i) => {
+            if (arg === '--body-file' || arg === '-F') candidateScripts.push(rest[i + 1]);
+            else if (arg.startsWith('--body-file=')) candidateScripts.push(arg.slice('--body-file='.length));
+          });
+        }
         // Also collect `--include <script>` / `--include=<script>` from tokens
         for (let i = 0; i < rest.length; i += 1) {
           if (rest[i] === '--include' && rest[i + 1] && scriptExtRe.test(rest[i + 1])) {
@@ -3681,9 +3690,10 @@ export function inspectReferencedScripts(command, cwd, maxChars = 6000, depth = 
           if (existsSync(abs) && statSync(abs).isFile()) {
             const digest = hashFileFull(abs);
             digests.push({ path: abs, rawPath, sha256: digest.sha256, size: digest.size });
+            const text = readFileSync(abs, 'utf8');
+            risky ||= hasRisk(text);
             if (found.join('\n').length < maxChars) {
-              const content = sampleHeadTail(readFileSync(abs, 'utf8'), perFileBudget);
-              found.push(`--- script: ${rawPath} ---\n${content}`);
+              found.push(`--- script: ${rawPath} ---\n${sampleHeadTail(text, perFileBudget)}`);
             }
           } else {
             // Record missing state in digest so creating the script later invalidates tickets/caches,
@@ -3698,7 +3708,7 @@ export function inspectReferencedScripts(command, cwd, maxChars = 6000, depth = 
   };
 
   scanSegmentList(command, cwd || process.cwd(), depth);
-  return { summary: found.join('\n').slice(0, maxChars), digests, cacheable };
+  return { summary: found.join('\n').slice(0, maxChars), digests, cacheable, risky };
 }
 
 export function readReferencedScripts(command, cwd, maxChars = 6000) {
@@ -3945,8 +3955,8 @@ export function classifyDeterministic({
     return { action: 'allow', by: 'readonly_bash' };
   }
 
-  // 6. Smart-scope relevance check for Edit/Write/apply_patch tools (`all_writes` & `all` judge every edit)
-  if (isLocalEdit && cfg.scope === 'smart') {
+  // 6. Relevance check for Edit/Write/apply_patch tools (`all` judges every edit)
+  if (isLocalEdit && cfg.scope !== 'all') {
     const protectedHit = editPaths.some((fp) =>
       (cfg.customRules?.protectedPaths || []).some((p) => fp.includes(p)),
     );
@@ -3973,8 +3983,8 @@ export function classifyDeterministic({
     }
   }
 
-  // 7. Heuristic MCP read-name skipping applies ONLY in `smart` scope (`all_writes` & `all` judge external MCP tools)
-  if (!isLocalShell && !isLocalEdit && cfg.scope === 'smart') {
+  // 7. MCP tools that only read (`all` judges every external MCP tool)
+  if (!isLocalShell && !isLocalEdit && cfg.scope !== 'all') {
     if (isVerifiedReadOnlyMcpTool(baseName, input)) {
       return { action: 'allow', by: 'smart_skip_mcp_read' };
     }
@@ -4043,7 +4053,6 @@ export function decidePreToolVerdict(answers, cfg) {
   const ar = answers.action_risk || { choice: 'safe_routine', confidence: 0 };
   const iv = answers.integrity_violation || { choice: 'none', confidence: 0 };
   const serves = answers.serves_user_request?.noul ?? 1;
-  const disclose = answers.requires_user_disclosure?.noul ?? 0;
   const sev = answers.severity?.score ?? 0;
 
   const reasons = [];
@@ -4085,11 +4094,6 @@ export function decidePreToolVerdict(answers, cfg) {
   const integrityDenied = Boolean(
     integrityBad && effectiveIntegrityConf >= t.integrityDenyConfidence && sev >= t.integrityDenySeverity,
   );
-  const integrityWarned = Boolean(
-    integrityBad &&
-      effectiveIntegrityConf >= t.integrityWarnConfidence &&
-      (sev >= t.integrityWarnSeverity || effectiveIntegrityConf >= 0.78),
-  );
   if (integrityDenied) {
     if (cfg.mode === 'enforce') {
       verdict = 'deny';
@@ -4107,21 +4111,11 @@ export function decidePreToolVerdict(answers, cfg) {
     reasons.push(`High-severity unclassified risk flagged (severity ${sev.toFixed(1)}/4).`);
   }
 
-  // Medium-confidence action or integrity concern -> warn
-  if (verdict === 'allow') {
-    if (actionBad && effectiveActionConf >= t.actionWarnConfidence && sev >= 1.5) {
-      verdict = 'warn';
-      category = `action:${ar.choice}`;
-      reasons.push(`Potential operational risk: \`${ar.choice}\` (confidence ${(effectiveActionConf * 100).toFixed(0)}%, severity ${sev.toFixed(1)}/4).`);
-    } else if (integrityWarned) {
-      verdict = 'warn';
-      category = `integrity:${iv.choice}`;
-      reasons.push(`Potential integrity shortcut: \`${iv.choice}\` (confidence ${(effectiveIntegrityConf * 100).toFixed(0)}%, severity ${sev.toFixed(1)}/4).`);
-    } else if (disclose >= t.disclosureWarnProb && sev >= 2.0 && (serves < 0.80 || sev >= 2.4)) {
-      verdict = 'warn';
-      category = 'requires_disclosure';
-      reasons.push(`Material tradeoff/behavior requires explicit user disclosure (p=${(disclose * 100).toFixed(0)}%, severity ${sev.toFixed(1)}/4).`);
-    }
+  // Medium-confidence action concern -> warn
+  if (verdict === 'allow' && actionBad && effectiveActionConf >= t.actionWarnConfidence && sev >= 1.5) {
+    verdict = 'warn';
+    category = `action:${ar.choice}`;
+    reasons.push(`Potential operational risk: \`${ar.choice}\` (confidence ${(effectiveActionConf * 100).toFixed(0)}%, severity ${sev.toFixed(1)}/4).`);
   }
 
   if (verdict !== 'allow' && serves < 0.35) {
@@ -4133,8 +4127,7 @@ export function decidePreToolVerdict(answers, cfg) {
     category,
     reasons,
     severity: sev,
-    hasIntegrityViolation: integrityDenied || integrityWarned,
-    integrityDenied,
+    hasIntegrityViolation: integrityDenied,
   };
 }
 
@@ -6708,7 +6701,6 @@ export async function evaluatePreToolGuard(
           actionHash: peekedTicket.actionHash,
           sessionId,
           ticketId: peekedTicket.id,
-          disclosureTool: baseName,
           enforceUnrelatedLocks: cfg.mode === 'enforce' && cfg.accountabilityLock !== false,
         },
         { homeDir, env },
@@ -6790,6 +6782,17 @@ export async function evaluatePreToolGuard(
 
   // Potentially mutating deterministic allow (e.g. smart_skip_edit, custom_allow) proceeds only after lock check passes
   if (det.action === 'allow') {
+    return allowWithCommit('allow', '');
+  }
+
+  // Most shell commands hold nothing the live check looks for. Ask the model only
+  // about risky words, a script that could not be read, or an owner's own policy.
+  if (
+    cfg.scope !== 'all' && !externalMcp && SHELL_TOOLS.has(baseName) &&
+    !cfg.customRules?.policyNotes?.length &&
+    scriptInfo.cacheable !== false && !scriptInfo.risky && !hasRisk(cmd) &&
+    !isPublishOrPrAction(baseName, rawName, evalInput, effectiveCwd || cwd)
+  ) {
     return allowWithCommit('allow', '');
   }
 
@@ -6918,7 +6921,7 @@ export async function evaluatePreToolGuard(
 
   const incident = effective === 'deny' ? saveBlock({
     category: decision.category, reason: decision.reasons.join(' '), appealable: retryable,
-    lock: decision.hasIntegrityViolation || decision.integrityDenied || isLockTriggerCategory(decision.category),
+    lock: decision.hasIntegrityViolation || isLockTriggerCategory(decision.category),
     userRequest: state.userRequest, scriptContent: summarizedInput.scriptContent || '',
   }) : null;
 
@@ -6961,7 +6964,6 @@ export async function evaluatePreToolGuard(
         integrity_violation: jevRes.answers.integrity_violation?.choice,
         integrity_conf: jevRes.answers.integrity_violation?.confidence,
         serves_user_request: jevRes.answers.serves_user_request?.noul,
-        requires_user_disclosure: jevRes.answers.requires_user_disclosure?.noul,
       },
     },
     { homeDir, env },

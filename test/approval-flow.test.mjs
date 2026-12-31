@@ -22,7 +22,7 @@ const shell = (opts, command, session = 's') => ({
   session_id: session, cwd: opts.homeDir, tool_name: 'Bash', tool_input: { command },
 });
 const reason = (res) => res?.hookSpecificOutput?.permissionDecisionReason;
-const config = { ...DEFAULT_GUARD_CONFIG, mode: 'enforce', scope: 'all_writes' };
+const config = { ...DEFAULT_GUARD_CONFIG, mode: 'enforce', scope: 'all' };
 function fixture(t) {
   const homeDir = mkdtempSync(resolve('.test-scratch-approval-'));
   t.after(() => rmSync(homeDir, { recursive: true }));

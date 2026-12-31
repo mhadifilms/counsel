@@ -1,0 +1,18 @@
+# Output that reports a check or a command still running. Same format as risk.txt.
+passed
+failed
+failures
+failing
+passing
+*# pass
+*# fail
+*error ts*
+traceback
+elifecycle
+err_pnpm*
+assertionerror
+running with session id
+*"running":true*
+*"running": true*
+*"status":"running"*
+*"status": "running"*
