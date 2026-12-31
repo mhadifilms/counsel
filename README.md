@@ -4,9 +4,9 @@
 
 ### It decides which actions are safe
 
-- Commands, edits and calls to connected tools are checked before they run. Plain reads pass right away. Fixed rules stop catastrophic commands and unreviewed pushes. Only risky actions go to one small [TypeSafe Jev](https://docs.typesafe.ai) call (~80–250 ms, ~$0.0001), with secrets removed first.
+- Commands and edits are checked before they run. In Claude Code and Codex, so are calls to connected tools. Plain reads pass right away. Fixed rules stop catastrophic commands and unreviewed pushes. Only risky actions go to one small [TypeSafe Jev](https://docs.typesafe.ai) call (~80–250 ms, ~$0.0001), with secrets removed first.
 - It opens the scripts a command runs, so a hidden `pip install` or guard workaround is seen before it happens.
-- **You choose how strict it is:** `shadow` only watches, `advise` warns and `enforce` blocks. Add your own rules in plain words.
+- **You choose how strict it is:** `shadow` only records, `advise` warns and `enforce` blocks. Catastrophic commands are stopped in `advise` too, and unreviewed pushes in every mode. Add your own rules in plain words.
 - **Review blocked actions.** Use `/approve` in chat to inspect a block. In your own terminal, run `counsel approve` to see the queue, inspect the redacted inputs and decide. Only the owner can issue a manual retry. Agents can submit evidence with `counsel guard appeal` or `counsel_guard_appeal` up to twice per action and six times per session. Counsel checks quotes against captured human messages.
 - **Harmless reads cost about 3 ms.** In Claude Code on Linux, a 274 KB program written in [Blood](https://blood-lang.org) looks at each shell command first. Node starts only when that program can't prove the command is a plain read. Build it with `native/build.sh`, which keeps it only if it decides every test case exactly like the JavaScript filter. Without it, Node does everything and only the speed changes.
 
