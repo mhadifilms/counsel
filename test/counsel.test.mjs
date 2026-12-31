@@ -4,7 +4,8 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { validateJevResponse } from '../src/jev.mjs';
+import { gunzipSync } from 'node:zlib';
+import { callJev, validateJevResponse } from '../src/jev.mjs';
 import { buildDiffContextGraph, findReuseCandidates } from '../src/discover.mjs';
 import { budget, debate, diff, discover, getContract, plan, readApprovedHead, routeDiffAnswers, routePlanAnswers } from '../src/counsel.mjs';
 import { readAuditRecords } from '../src/guard-config.mjs';
@@ -1078,4 +1079,24 @@ test('Pre-PR re-verification passes incremental fix diff, keeps monotonic round 
     }),
   });
   assert.equal(errorVerdict.action, 'verify_failed', 'Unknown/error verdict must fail closed to verify_failed');
+});
+
+test('requests to TypeSafe are compressed, and sent plain when that is refused or the server is another one', async () => {
+  const questions = { ok: { type: 'noul', criteria: 'Is it fine?' } };
+  const answer = JSON.stringify({ model: 'm', answers: { ok: { type: 'noul', noul: 0.9 } }, usage: { input_tokens: 5 } });
+  const ask = async (env, status = () => 200) => {
+    const sent = [];
+    const fetchImpl = async (_url, { headers, body }) => {
+      const zipped = headers['Content-Encoding'] === 'gzip';
+      sent.push(zipped ? 'gzip' : 'plain');
+      assert.deepEqual(JSON.parse(zipped ? gunzipSync(body) : body).state, { text: 'é' });
+      return new Response(answer, { status: status(zipped) });
+    };
+    const result = await callJev({ state: { text: 'é' }, questions, fetchImpl, env: { TYPESAFE_AI_API_KEY: 'k', ...env } });
+    assert.equal(result.answers.ok.noul, 0.9);
+    return sent;
+  };
+  assert.deepEqual(await ask({}), ['gzip']);
+  assert.deepEqual(await ask({}, (zipped) => (zipped ? 415 : 200)), ['gzip', 'plain']);
+  assert.deepEqual(await ask({ JEV_API_URL: 'http://localhost:1/v1' }), ['plain']);
 });
