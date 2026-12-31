@@ -30,7 +30,6 @@ test('only known reads with no file write are harmless', () => {
     'grep -rn "rm -rf" src 2>/dev/null | wc -l',
     'echo "$(git rev-parse HEAD)" # note; rm x',
     'git -C /repo log --oneline -5',
-    "python3 - <<'E'\nprint(open('a').read())\nE\nls",
     'gh pr checks 12 --repo a/b 2>&1 | tail -3',
     "awk -F, '{print $1}' f | sort -u | uniq -c",
   ]) assert.equal(isHarmlessShell(command), true, command);
@@ -43,6 +42,8 @@ test('only known reads with no file write are harmless', () => {
     'awk -f prog a', 'rg --pre x y', 'git push', 'git unknown', 'git -c a=b status', 'git diff --output=f', 'git grep -Ox y',
     'git fetch --upload-pack=x', 'git branch -D x', 'gh pr merge 1', 'gh api x', 'xargs rm', 'ls\nrm f', 'cat <<E\n$(rm f)\nE',
     "python3 - <<'E'\nimport subprocess\nE", "bash <<'E'\nls\nE", 'python3 x.py', 'ls "unclosed', "ls 'unclosed", 'ls <<E\nno end',
+    "python3 - <<'E'\nopen('a','w').write('x')\nE", 'cat <<E\nx\nE', 'date -s 2020-01-01', "sort '-o' f a", 'o=-o; sort $o f a',
+    'git diff $o', 'x=--pre=./e; rg $x', 'printf -v PATH /x', "sed '-i' s/a/b/ f", 'ffprobe -report a', 'shopt -s expand_aliases',
     'ls)', 'ls >', 'ls && (cd a', 'case x in y) rm;; esac', 'eval ls', 'command rm f', 'exec ls', 'sudo ls',
   ]) assert.equal(isHarmlessShell(command), false, command);
 });
@@ -75,6 +76,7 @@ test('settings the filter does not understand send events to the guard', () => {
   assert.equal(configure({ mode: 'advise', scope: 'all_writes', customRules: { denyPatterns: [] } }), true);
   assert.equal(configure({ mode: 'enforce' }), false);
   assert.equal(configure({ scope: 'all' }), false);
+  assert.equal(configure({ failClosed: true }), false);
   assert.equal(configure({ customRules: { denyPatterns: ['x'] } }), false);
   configure({ mode: 'advise' });
 
@@ -103,13 +105,13 @@ test('the hook process records checks and stays silent on harmless reads', () =>
     assert.equal(result.stdout + result.stderr, '');
   };
   after('ls -la', 'a\nb');
-  after('node server.mjs', 'ready');
   assert.equal(events().length, 0);
+  after('tail run.log', '9 skipped');
   after('./scripts/check-types', 'error', 'PostToolUseFailure');
   after('./scripts/check-types', 'ok');
   after('tail run.log', 'summary\n3 passed');
   assert.deepEqual(events().map((e) => [e.target, e.isError]), [
-    ['./scripts/check-types', true], ['./scripts/check-types', false], ['tail run.log', false],
+    ['tail run.log', false], ['./scripts/check-types', true], ['./scripts/check-types', false], ['tail run.log', false],
   ]);
   assert.match(run(bash('ls; rm -r' + 'f ~/'), 'PreToolUse').stdout, /deny/);
   assert.equal(run(bash('git status'), 'PreToolUse').stdout, '');
@@ -138,6 +140,9 @@ test('the guard asks the model only about risky words, risky or unreadable scrip
   assert.equal(await asks('bash $dir/plain.sh'), true);
   assert.equal(await asks('node build.mjs > out.txt', { scope: 'all' }), true);
   assert.equal(await asks('node build.mjs', { customRules: { policyNotes: ['Ask first'] } }), true);
+  // Where a verdict can block, every action that is not a plain read is still judged.
+  assert.equal(await asks('node build.mjs --strict', { mode: 'enforce' }), true);
+  assert.equal(await asks('node build.mjs --closed', { failClosed: true }), true);
   assert.equal(await asks('gh pr create --title x --body-file body.md'), true);
   assert.match(seen.at(-1).toolInput.scriptContent, /All tests pass\./);
 });

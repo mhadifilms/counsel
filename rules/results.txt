@@ -3,6 +3,7 @@ passed
 failed
 failures
 failing
+skipped
 passing
 *# pass
 *# fail

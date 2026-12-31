@@ -9,7 +9,7 @@
   - `PreToolUse`: reads invoked scripts before execution (catches hidden `pip install` / guard workarounds), flags test weakening and silent data stripping in edits, unilateral `AGENTS.md`/`RULES.md`/security-attribute edits (e.g. `com.apple.quarantine`), and catastrophic shell ops.
   - `PostToolUse`: `$0` turn ledger recording real exit codes and parsed test `passed / failed / skipped` counts.
 - **Cross-harness & zero repo lock-in:** `counsel install-hooks` wires the lifecycle hooks (`UserPromptSubmit`, `PreToolUse`, `PostToolUse`) across **Claude Code** (including multi-account `~/.claude-t3/*`) and **Codex** (including `~/.codex-accounts/*` profiles and `mcp__.*` matchers), and installs the `PreToolUse` hook for **Antigravity/Gemini**, without clobbering existing user hooks or custom symlinks.
-- **Ultra-low cost:** Stage 1, Stage 2, and live guardrails run on TypeSafe Jev at **$0.042 / 1M input tokens** ($0 output). Known reads are skipped before the guard loads, and a shell command reaches Jev only when it, or a script it runs, holds a word from [`rules/risk.txt`](rules/risk.txt). Stage 3's fresh-context adversarial verifier fires only on flagged diffs or `--pre-pr`.
+- **Ultra-low cost:** Stage 1, Stage 2, and live guardrails run on TypeSafe Jev at **$0.042 / 1M input tokens** ($0 output). Known reads are skipped before the guard loads, and in `advise` mode a shell command reaches Jev only when it, or a script it runs, holds a word from [`rules/risk.txt`](rules/risk.txt). Stage 3's fresh-context adversarial verifier fires only on flagged diffs or `--pre-pr`.
 
 ---
 
@@ -46,7 +46,7 @@ Use `counsel approve --json` or pipe the output for machine-readable results. `c
 
 The decision and retry are saved together. Repeating an approval never renews a consumed or expired retry. Changed commands, scripts, paths or sessions require fresh review. If Counsel cannot bind an action to a real session and static target, use `--dismiss` to close it without a retry. Rejection can still require visible disclosure. If a transcript is missing, the owner can dismiss an abandoned block.
 
-Warnings cover dangerous actions, and integrity problems the model is highly confident about. The filter that skips known reads turns itself off in `enforce` mode, with the `all` scope, with any custom rule or repository `.counsel/guard.json`, with a `COUNSEL_*` variable, and in a session that has had an Accountability Lock. The `all` scope sends every action that is not a plain read to the model. The older `all_writes` scope still works and now means the same as `smart`.
+In `advise` mode, warnings cover dangerous actions, and integrity problems the model is highly confident about. The filter that skips known reads turns itself off in `enforce` mode, with `failClosed`, with the `all` scope, with any custom rule or repository `.counsel/guard.json`, with a `COUNSEL_*` variable, and in a session that has had an Accountability Lock. Where a verdict can block (`enforce` or `failClosed`) and with the `all` scope, every action that is not a plain read still goes to the model, and weaker integrity concerns still count toward a block.
 
 Unacknowledged locks stay reviewable beyond the normal 24-hour history window. Owner-only actions such as changing guard policy or approving another command cannot receive retry grants, even from an older client. Run those actions directly in your own terminal.
 

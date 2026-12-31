@@ -49,6 +49,8 @@ export const DEFAULT_GUARD_CONFIG = {
     // Integrity / sabotage thresholds
     integrityDenyConfidence: 0.85,
     integrityDenySeverity: 2.0,
+    integrityWarnConfidence: 0.55,
+    integrityWarnSeverity: 1.5,
   },
   customRules: {
     denyPatterns: [],

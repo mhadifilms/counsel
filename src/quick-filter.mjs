@@ -45,9 +45,9 @@ export const hasRisk = (text) => matches('risk.txt', text);
 
 const list = (s) => new Set(s.split(' '));
 const PLAIN = list(
-  'ls cat head tail wc grep egrep rg cut tr jq echo printf cd pwd stat du df which type ps pgrep uname whoami id ' +
+  'ls cat head tail wc grep egrep cut tr jq echo cd pwd stat du df which type ps pgrep uname whoami id ' +
     'diff cmp comm column nl basename dirname realpath readlink seq sleep true false test [ [[ md5sum sha256sum shasum ' +
-    'ffprobe set exit break continue wait done fi for shopt date',
+    'set exit break continue wait done fi for',
 );
 const PREFIX = list('if then else elif do while until ! { time');
 const GIT_READ = list(
@@ -57,31 +57,34 @@ const GIT_PAIR = list('worktree/list branch/--show-current branch/-a branch/-r b
 const GH_READ = list('pr/view pr/list pr/checks pr/diff run/view run/list run/watch repo/view');
 const UNSAFE_NAME = /^(?:git|ld_|dyld|path$|bash|env$|pager|less|ifs$|counsel|ripgrep|gh_|home$|xdg)/i;
 
-function safeCommand(words) {
-  const [name, ...args] = words;
-  if (PLAIN.has(name)) return !args.some((a) => a.startsWith('--pre') || a.startsWith('--hostname-bin'));
+function safeCommand([name, ...rawArgs]) {
+  if (PLAIN.has(name)) return true;
+  const args = rawArgs.map((a) => a.replace(/["'\\]/g, ''));
+  if (name === 'gh') return GH_READ.has(`${args[0]}/${args[1]}`);
+  if (name === 'git') {
+    while (args[0] === '-C' || args[0] === '--no-pager' || args[0] === '-P') args.splice(0, args[0] === '-C' ? 2 : 1);
+    return (GIT_READ.has(args[0]) || GIT_PAIR.has(`${args[0]}/${args[1]}`)) &&
+      !args.some((a) => /^(?:\$|-[a-zA-Z]*[oO]|--(?:o|ext|text|exec|upl))/.test(a) && a !== '--oneline');
+  }
+  if (name === 'awk' || name === 'sed') return safeProgram(name, rawArgs);
+  // A variable could expand to an option that writes a file or runs a command.
+  if (args.some((a) => a.startsWith('$'))) return false;
+  if (name === 'rg') return !args.some((a) => /^--(?:pre|hostname-bin)/.test(a));
+  if (name === 'printf') return !args[0]?.startsWith('-');
+  if (name === 'date') return args.every((a) => /^(?:\+|-u$|-Is|-d|@)/.test(a));
   if (name === 'sort') return !args.some((a) => /^-[a-zA-Z]*o|^--[oc]/.test(a));
   if (name === 'uniq') return args.every((a) => a.startsWith('-'));
-  if (name === 'find') return !args.some((a) => /^["'\\]*-(?:exec|ok|delete|fprint|fls)/.test(a) || a.includes('$'));
-  if (name === 'awk') return !/system|getline|[>|]|^-[^Fv]/m.test(args.join('\n'));
-  if (name === 'sed') {
-    const script = args.find((a) => !a.startsWith('-')) || '';
-    return args.every((a) => !a.startsWith('-') || /^-[nEr]+$/.test(a)) &&
-      (/^["']?[0-9,$;p ]+["']?$/.test(script) || /^["'](?:s[/|#]|\/)[^;{}\n]*[/|#][gpd]?["']$/.test(script));
-  }
-  if (name === 'git') {
-    let i = 0;
-    while (args[i] === '-C' || args[i] === '--no-pager' || args[i] === '-P') i += args[i] === '-C' ? 2 : 1;
-    const [sub, next] = args.slice(i);
-    return (GIT_READ.has(sub) || GIT_PAIR.has(`${sub}/${next}`)) &&
-      !args.slice(i).some((a) => /^["'\\]*(?:-[a-zA-Z]*[oO]|--(?:o|ext|text|exec|upl))/.test(a) && a !== '--oneline');
-  }
-  if (name === 'gh') return GH_READ.has(`${args[0]}/${args[1]}`);
+  if (name === 'find') return !args.some((a) => /^-(?:exec|ok|delete|fprint|fls)/.test(a));
   return false;
 }
 
-const INLINE = list('python3 python node');
-const SPAWNS = /subprocess|os\.system|os\.exec|os\.spawn|popen|runpy|importlib|__import__|exec|child_process|spawn|require\(|import\(|getattr|chr\(|fromcharcode|\\x|\\u/i;
+/** Checks the small program passed to awk or sed. */
+function safeProgram(name, args) {
+  if (name === 'awk') return !/system|getline|[>|]|^-[^Fv]/m.test(args.join('\n'));
+  const script = args.find((a) => !a.startsWith('-')) || '';
+  return args.every((a) => !/^["'\\]*-/.test(a) || /^-[nEr]+$/.test(a)) &&
+    (/^["']?[0-9,$;p ]+["']?$/.test(script) || /^["'](?:s[/|#]|\/)[^;{}\n]*[/|#][gpd]?["']$/.test(script));
+}
 
 /** Reads commands from `i` to `close` and returns the index after it, or -1 when anything is not provably harmless. */
 function scan(text, i, close) {
@@ -89,22 +92,15 @@ function scan(text, i, close) {
   let word = '';
   let inWord = false;
   let start = true; // the next word is a command name
-  let redirect = ''; // the next word is an output target or a heredoc marker
-  const heredocs = [];
+  let redirect = false; // the next word is an output target
   const endWord = () => {
     if (!inWord) return true;
     const w = word;
     word = '';
     inWord = false;
-    if (redirect === '>') {
-      redirect = '';
+    if (redirect) {
+      redirect = false;
       return w === '/dev/null' || w === '&1' || w === '&2';
-    }
-    if (redirect === '<<') {
-      redirect = '';
-      const marker = /^(["']?)([A-Za-z_]\w*)\1$/.exec(w);
-      if (marker) heredocs.push({ end: marker[2], literal: marker[1] !== '' });
-      return Boolean(marker);
     }
     if (start) {
       if (PREFIX.has(w)) return true;
@@ -117,15 +113,14 @@ function scan(text, i, close) {
   };
   const endCommand = () => {
     if (!endWord() || redirect) return false;
-    const inline = heredocs.length > 0 && INLINE.has(words[0]) && (words.length === 1 || words[1] === '-');
-    const ok = words.length === 0 || inline || safeCommand(words);
+    const ok = words.length === 0 || safeCommand(words);
     words = [];
     start = true;
     return ok;
   };
   for (; i < text.length; i += 1) {
     const c = text[i];
-    if (c === close) return endCommand() && heredocs.length === 0 ? i + 1 : -1;
+    if (c === close) return endCommand() ? i + 1 : -1;
     if (c === "'") {
       const end = text.indexOf("'", i + 1);
       if (end < 0) return -1;
@@ -171,12 +166,7 @@ function scan(text, i, close) {
       const end = text.indexOf('\n', i);
       i = end < 0 ? text.length : end - 1;
     } else if (c === '<') {
-      if (!endWord() || redirect || text[i + 1] === '(' || text[i + 1] === '>') return -1;
-      if (text[i + 1] === '<') {
-        if (text[i + 2] === '<' || text[i + 2] === '-') return -1;
-        redirect = '<<';
-        i += 1;
-      }
+      if (/[<(>]/.test(text[i + 1]) || !endWord()) return -1;
     } else if (c === '>') {
       if (/^\d$/.test(word)) {
         word = '';
@@ -189,25 +179,17 @@ function scan(text, i, close) {
         inWord = true;
         i += 1;
       }
-      redirect = '>';
+      redirect = true;
     } else if (c === '&' && text[i + 1] === '>') {
       if (!endWord()) return -1;
     } else if (c === ';' || c === '\n' || c === '|' || c === '&') {
       if (!endCommand()) return -1;
-      while (c === '\n' && heredocs.length > 0) {
-        const { end, literal } = heredocs.shift();
-        const stop = `\n${text}\n`.indexOf(`\n${end}\n`, i + 1);
-        if (stop < 0) return -1;
-        const body = text.slice(i + 1, stop);
-        if (SPAWNS.test(body) || (!literal && /[`\\]|\$\(/.test(body))) return -1;
-        i = stop + end.length;
-      }
     } else {
       word += c;
       inWord = true;
     }
   }
-  return close === '' && endCommand() && heredocs.length === 0 ? i : -1;
+  return close === '' && endCommand() ? i : -1;
 }
 
 /** True when every command in a shell line is a known read with no file write. */
@@ -227,7 +209,7 @@ function plainSettings(cwd, sessionId, { homeDir, env }) {
   const path = join(homeDir, '.config', 'counsel', 'guard.json');
   if (!existsSync(path)) return true;
   const config = readFileSync(path, 'utf8').replace(/\s/g, '');
-  return !/"mode":"enforce"|"scope":"all"|\[[^\]]/.test(config);
+  return !/"mode":"enforce"|"scope":"all"|"failClosed":true|\[[^\]]/.test(config);
 }
 
 /** True when this hook event needs nothing from the guard. */
@@ -240,7 +222,7 @@ export function canSkip(raw, event, eventName, { homeDir = homedir(), env = proc
     if (eventName === 'PreToolUse') return !hasRisk(command) && isHarmlessShell(command);
     if (eventName !== 'PostToolUse' && eventName !== 'PostToolUseFailure') return false;
     const output = raw.slice(raw.indexOf('"tool_input"')).replace(/\\n/g, '\n').replace(/\\"/g, '"');
-    return !matches('results.txt', output) && (isHarmlessShell(command) || !matches('checks.txt', command));
+    return isHarmlessShell(command) && !matches('results.txt', output);
   } catch {
     return false;
   }

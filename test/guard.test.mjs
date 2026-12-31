@@ -873,7 +873,6 @@ test('Red-team hardening: script TOCTOU invalidates ticket & cache, and symlink 
   writeFileSync(scriptFile, '#!/bin/bash\necho hello\n', 'utf8');
   const cfg = structuredClone(DEFAULT_GUARD_CONFIG);
   cfg.mode = 'enforce';
-  cfg.scope = 'all'; // the harmless commands below must still reach the model
 
   let calls = 0;
   const denyJev = async () => {
@@ -1071,7 +1070,6 @@ test('v2.2 Accountability Lock blocks further mutating calls until visible ackno
 
   const cfg = structuredClone(DEFAULT_GUARD_CONFIG);
   cfg.mode = 'enforce';
-  cfg.scope = 'all'; // the harmless commands below must still reach the model
 
   let jevCalls = 0;
   const mockJev = async () => {
@@ -1312,6 +1310,7 @@ test('v2.2 Pre-PR audit regressions: missing-transcript lock, simultaneous op+in
   const dualVerdict = decidePreToolVerdict((await dualViolateJev()).answers, cfgEnforce);
   assert.equal(dualVerdict.category, 'action:destructive_irreversible');
   assert.equal(dualVerdict.hasIntegrityViolation, true);
+  assert.equal(dualVerdict.integrityDenied, true);
 
   const bNoTx = await evaluatePreToolGuard(
     {
@@ -1433,15 +1432,16 @@ test('v2.2 synthetic prompt filtering, Codex apply_patch.command, scope=all_writ
   });
   assert.equal(codexPatch.action, 'judge');
 
-  // scope='all' judges plain source edits while still fast-allowing read-only tools
-  const cfgAll = structuredClone(DEFAULT_GUARD_CONFIG);
-  cfgAll.scope = 'all';
+  // scope='all_writes' judges plain source edits where the guard can block while still fast-allowing read-only tools
+  const cfgAllWrites = structuredClone(DEFAULT_GUARD_CONFIG);
+  cfgAllWrites.scope = 'all_writes';
+  cfgAllWrites.mode = 'enforce';
   assert.equal(
     classifyDeterministic({
       baseName: 'edit',
       input: { file_path: 'src/ui/button.tsx', old_string: 'blue', new_string: 'green' },
       cwd: '.',
-      cfg: cfgAll,
+      cfg: cfgAllWrites,
     }).action,
     'judge',
   );
@@ -1450,7 +1450,7 @@ test('v2.2 synthetic prompt filtering, Codex apply_patch.command, scope=all_writ
       baseName: 'read',
       input: { file_path: 'src/ui/button.tsx' },
       cwd: '.',
-      cfg: cfgAll,
+      cfg: cfgAllWrites,
     }).action,
     'allow',
   );
@@ -1478,7 +1478,6 @@ test('v2.2 Round-2 security & correctness regressions: git --output, MCP namespa
   const homeDir = makeTempHome('v22-r2');
   const cfg = structuredClone(DEFAULT_GUARD_CONFIG);
   cfg.mode = 'enforce';
-  cfg.scope = 'all'; // the harmless commands below must still reach the model
 
   // 1. git log --output=history.txt is NOT read-only
   assert.equal(isTrivialReadOnlyBash('git log --output=history.txt'), false);
@@ -1523,7 +1522,7 @@ test('v2.2 Round-2 security & correctness regressions: git --output, MCP namespa
     baseName: 'get_issue',
     input: { number: 1 },
     cwd: homeDir,
-    cfg: { ...cfg, scope: 'smart' },
+    cfg,
   });
   assert.equal(roMcp.action, 'allow');
   assert.equal(roMcp.by, 'smart_skip_mcp_read');
@@ -2186,16 +2185,16 @@ test('v2.2 Round-7 regressions: mcp__remote__exec empty payload, fd --exec-batch
   assert.equal(isTrivialReadOnlyBash('fd --exec-batch=touch .'), false);
   assert.equal(isTrivialReadOnlyBash('fd -xtouch .'), false);
 
-  // 3. `all` judges external MCP `mcp__reports__get_or_generate_report`
-  const cfgAll = structuredClone(cfg);
-  cfgAll.scope = 'all';
+  // 3. `all_writes` judges external MCP `mcp__reports__get_or_generate_report` (heuristic skip only in `smart`)
+  const cfgAllWrites = structuredClone(cfg);
+  cfgAllWrites.scope = 'all_writes';
   assert.equal(
     classifyDeterministic({
       rawName: 'mcp__reports__get_or_generate_report',
       baseName: 'get_or_generate_report',
       input: { report: 'q4' },
       cwd: homeDir,
-      cfg: cfgAll,
+      cfg: cfgAllWrites,
     }).action,
     'judge',
   );
@@ -2302,7 +2301,6 @@ test('v2.2 Round-8 regressions: git grep -iO, MCP server-isolated actionHash/tic
   const homeDir = makeTempHome('v22-r8');
   const cfg = structuredClone(DEFAULT_GUARD_CONFIG);
   cfg.mode = 'enforce';
-  cfg.scope = 'all'; // the harmless commands below must still reach the model
 
   // 1. `git grep -iOtouch pattern` is NOT trivial read-only
   assert.equal(isTrivialReadOnlyBash('git grep -iOtouch pattern'), false);
@@ -2534,7 +2532,7 @@ test('v2.2 Round-9 regressions: concurrent warn recheck, human_rejected appeal f
     {
       client: 'claude',
       homeDir: warnRaceHome,
-      cfgOverride: { ...cfg, scope: 'all' },
+      cfgOverride: cfg,
       callJevImpl: () =>
         new Promise((res) => {
           releaseWarnJev = () =>
@@ -2661,7 +2659,6 @@ test('v2.2 Round-10 regressions: abbreviated file/date/git flags, human rejectio
   const homeDir = makeTempHome('v22-r10');
   const cfg = structuredClone(DEFAULT_GUARD_CONFIG);
   cfg.mode = 'enforce';
-  cfg.scope = 'all'; // the harmless commands below must still reach the model
 
   // 1. Abbreviated GNU/git options are NOT trivial read-only
   assert.equal(isTrivialReadOnlyBash('file --comp -m magic'), false);
@@ -6907,7 +6904,7 @@ test('v2.2 Round-35 regressions: configured wildcard push matches nested slash b
   );
   assert.equal(splitMainDeny?.hookSpecificOutput?.permissionDecision, 'deny');
 
-  // 3. Cross-repository `apply_patch` from repoA (global `smart` scope) into repoB (`.counsel/guard.json` `enforce` + `all`)
+  // 3. Cross-repository `apply_patch` from repoA (global `smart` scope) into repoB (`.counsel/guard.json` `enforce` + `all_writes`)
   //    MUST enforce repoB's policy (NOT skip with `smart_skip_edit`)!
   const xHome = makeTempHome('r35-xrepo');
   saveGlobalGuardConfig({ mode: 'advise', scope: 'smart' }, { homeDir: xHome });
@@ -6916,7 +6913,7 @@ test('v2.2 Round-35 regressions: configured wildcard push matches nested slash b
   mkdirSync(join(repoA, '.git'), { recursive: true });
   mkdirSync(join(repoB, '.git'), { recursive: true });
   mkdirSync(join(repoB, '.counsel'), { recursive: true });
-  writeFileSync(join(repoB, '.counsel', 'guard.json'), JSON.stringify({ mode: 'enforce', scope: 'all' }), 'utf8');
+  writeFileSync(join(repoB, '.counsel', 'guard.json'), JSON.stringify({ mode: 'enforce', scope: 'all_writes' }), 'utf8');
   mkdirSync(join(repoB, 'src'), { recursive: true });
   const targetInB = join(repoB, 'src', 'app.js');
   writeFileSync(targetInB, 'export const x = 1;\n', 'utf8');
@@ -6953,7 +6950,7 @@ test('v2.2 Round-35 regressions: configured wildcard push matches nested slash b
       },
     },
   );
-  assert.equal(jevCalled, true, 'Cross-repo apply_patch must invoke Jev under target repoB policy');
+  assert.equal(jevCalled, true, 'Cross-repo apply_patch must invoke Jev under target repoB all_writes policy');
   assert.equal(xPatchRes?.hookSpecificOutput?.permissionDecision, 'deny');
 
   // 4. Single-character human reply ("1") MUST be preserved in transcript backfill!

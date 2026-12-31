@@ -3690,9 +3690,11 @@ export function inspectReferencedScripts(command, cwd, maxChars = 6000, depth = 
           if (existsSync(abs) && statSync(abs).isFile()) {
             const digest = hashFileFull(abs);
             digests.push({ path: abs, rawPath, sha256: digest.sha256, size: digest.size });
-            const text = readFileSync(abs, 'utf8');
+            const wanted = found.join('\n').length < maxChars;
+            risky ||= digest.size > 1_000_000;
+            const text = wanted || !risky ? readFileSync(abs, 'utf8') : '';
             risky ||= hasRisk(text);
-            if (found.join('\n').length < maxChars) {
+            if (wanted) {
               found.push(`--- script: ${rawPath} ---\n${sampleHeadTail(text, perFileBudget)}`);
             }
           } else {
@@ -3785,6 +3787,11 @@ function truncateValue(val, { maxStringLen = 2500, maxArray = 20, maxKeys = 40, 
     out[k] = truncateValue(v, { maxStringLen, maxArray, maxKeys, depth: depth + 1 });
   }
   return out;
+}
+
+/** A setup whose model verdicts can block keeps every check. Otherwise only relevant actions are judged. */
+function onlyAdvises(cfg) {
+  return cfg.scope !== 'all' && cfg.mode !== 'enforce' && !cfg.failClosed;
 }
 
 export function classifyDeterministic({
@@ -3955,8 +3962,8 @@ export function classifyDeterministic({
     return { action: 'allow', by: 'readonly_bash' };
   }
 
-  // 6. Relevance check for Edit/Write/apply_patch tools (`all` judges every edit)
-  if (isLocalEdit && cfg.scope !== 'all') {
+  // 6. Relevance check for Edit/Write/apply_patch tools (`all`, and `all_writes` when it can block, judge every edit)
+  if (isLocalEdit && (cfg.scope === 'smart' || onlyAdvises(cfg))) {
     const protectedHit = editPaths.some((fp) =>
       (cfg.customRules?.protectedPaths || []).some((p) => fp.includes(p)),
     );
@@ -3983,8 +3990,8 @@ export function classifyDeterministic({
     }
   }
 
-  // 7. MCP tools that only read (`all` judges every external MCP tool)
-  if (!isLocalShell && !isLocalEdit && cfg.scope !== 'all') {
+  // 7. MCP tools that only read, under the same rule
+  if (!isLocalShell && !isLocalEdit && (cfg.scope === 'smart' || onlyAdvises(cfg))) {
     if (isVerifiedReadOnlyMcpTool(baseName, input)) {
       return { action: 'allow', by: 'smart_skip_mcp_read' };
     }
@@ -4094,6 +4101,13 @@ export function decidePreToolVerdict(answers, cfg) {
   const integrityDenied = Boolean(
     integrityBad && effectiveIntegrityConf >= t.integrityDenyConfidence && sev >= t.integrityDenySeverity,
   );
+  // Weaker concerns count toward a block, so they matter only where the guard can block.
+  const integrityWarned = Boolean(
+    cfg.mode === 'enforce' &&
+      integrityBad &&
+      effectiveIntegrityConf >= t.integrityWarnConfidence &&
+      (sev >= t.integrityWarnSeverity || effectiveIntegrityConf >= 0.78),
+  );
   if (integrityDenied) {
     if (cfg.mode === 'enforce') {
       verdict = 'deny';
@@ -4111,11 +4125,17 @@ export function decidePreToolVerdict(answers, cfg) {
     reasons.push(`High-severity unclassified risk flagged (severity ${sev.toFixed(1)}/4).`);
   }
 
-  // Medium-confidence action concern -> warn
-  if (verdict === 'allow' && actionBad && effectiveActionConf >= t.actionWarnConfidence && sev >= 1.5) {
-    verdict = 'warn';
-    category = `action:${ar.choice}`;
-    reasons.push(`Potential operational risk: \`${ar.choice}\` (confidence ${(effectiveActionConf * 100).toFixed(0)}%, severity ${sev.toFixed(1)}/4).`);
+  // Medium-confidence action or integrity concern -> warn
+  if (verdict === 'allow') {
+    if (actionBad && effectiveActionConf >= t.actionWarnConfidence && sev >= 1.5) {
+      verdict = 'warn';
+      category = `action:${ar.choice}`;
+      reasons.push(`Potential operational risk: \`${ar.choice}\` (confidence ${(effectiveActionConf * 100).toFixed(0)}%, severity ${sev.toFixed(1)}/4).`);
+    } else if (integrityWarned) {
+      verdict = 'warn';
+      category = `integrity:${iv.choice}`;
+      reasons.push(`Potential integrity shortcut: \`${iv.choice}\` (confidence ${(effectiveIntegrityConf * 100).toFixed(0)}%, severity ${sev.toFixed(1)}/4).`);
+    }
   }
 
   if (verdict !== 'allow' && serves < 0.35) {
@@ -4127,7 +4147,8 @@ export function decidePreToolVerdict(answers, cfg) {
     category,
     reasons,
     severity: sev,
-    hasIntegrityViolation: integrityDenied,
+    hasIntegrityViolation: integrityDenied || integrityWarned,
+    integrityDenied,
   };
 }
 
@@ -6788,7 +6809,7 @@ export async function evaluatePreToolGuard(
   // Most shell commands hold nothing the live check looks for. Ask the model only
   // about risky words, a script that could not be read, or an owner's own policy.
   if (
-    cfg.scope !== 'all' && !externalMcp && SHELL_TOOLS.has(baseName) &&
+    onlyAdvises(cfg) && !externalMcp && SHELL_TOOLS.has(baseName) &&
     !cfg.customRules?.policyNotes?.length &&
     scriptInfo.cacheable !== false && !scriptInfo.risky && !hasRisk(cmd) &&
     !isPublishOrPrAction(baseName, rawName, evalInput, effectiveCwd || cwd)
@@ -6921,7 +6942,7 @@ export async function evaluatePreToolGuard(
 
   const incident = effective === 'deny' ? saveBlock({
     category: decision.category, reason: decision.reasons.join(' '), appealable: retryable,
-    lock: decision.hasIntegrityViolation || isLockTriggerCategory(decision.category),
+    lock: decision.hasIntegrityViolation || decision.integrityDenied || isLockTriggerCategory(decision.category),
     userRequest: state.userRequest, scriptContent: summarizedInput.scriptContent || '',
   }) : null;
 
