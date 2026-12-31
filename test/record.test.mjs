@@ -70,7 +70,7 @@ test('a worktree and its main checkout are the same repository', () => {
   git('worktree', 'add', '-q', join(HOME, 'tree2'), '-b', 'other');
   assert.deepEqual(whereIs(join(HOME, 'tree2')), { repo: dir, branch: 'other' });
   assert.deepEqual(whereIs(dir), { repo: dir, branch: 'feature' });
-  assert.equal(whereIs(HOME), null);
+  assert.equal(whereIs('/'), null);
 });
 
 test('findings left standing are pushed at the end of the turn, until the code changes or a review passes', async () => {
