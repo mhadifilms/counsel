@@ -11,6 +11,7 @@ import {
   resolveHookSessionId,
   resolveRepoRoot,
   switchedOff,
+  workspaceCwd,
 } from './guard-config.mjs';
 import { callJev } from './jev.mjs';
 import { redactText } from './redact.mjs';
@@ -77,7 +78,7 @@ export async function suggestNextStep(event, { homeDir = homedir(), env = proces
   const step = findOpenStep(reply);
   if (!step) return null;
 
-  const cfg = loadGuardConfig({ repoRoot: resolveRepoRoot(event.cwd), homeDir, env });
+  const cfg = loadGuardConfig({ repoRoot: resolveRepoRoot(workspaceCwd(event)), homeDir, env });
   if (cfg.mode !== 'advise' && cfg.mode !== 'enforce') return null;
   const sessionId = resolveHookSessionId(event);
   const ledger = readSessionLedger(sessionId, { homeDir, env });

@@ -81,6 +81,10 @@ export function resolveHookSessionId(event, cwd = null) {
   return id ? String(id) : `cwd:${effectiveCwd}`;
 }
 
+export function workspaceCwd(event) {
+  return event?.cwd || (Array.isArray(event?.workspacePaths) && event.workspacePaths[0]) || process.cwd();
+}
+
 export function resolveRepoRoot(cwd) {
   if (!cwd) return null;
   let dir = resolve(cwd);

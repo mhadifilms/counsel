@@ -38,6 +38,7 @@ import {
   resolveHookSessionId,
   resolveRepoRoot,
   switchedOff,
+  workspaceCwd,
 } from './guard-config.mjs';
 import {
   buildAppealQuestions,
@@ -2359,10 +2360,6 @@ function stripToolPrefix(name) {
 function getClient(event, explicitClient) {
   if (explicitClient === 'antigravity' || Boolean(event?.toolCall)) return 'antigravity';
   return explicitClient || 'claude';
-}
-
-function workspaceCwd(event) {
-  return event?.cwd || (Array.isArray(event?.workspacePaths) && event.workspacePaths[0]) || process.cwd();
 }
 
 export function toolWorkingDirectory(event, rawName, input) {

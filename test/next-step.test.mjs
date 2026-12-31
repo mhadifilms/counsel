@@ -111,7 +111,7 @@ test('repository rules, the pinned model and conversation ids are respected', as
   mkdirSync(join(homeDir, '.counsel'));
   writeFileSync(join(homeDir, '.counsel', 'guard.json'), JSON.stringify({ customRules: { extraRedactions: ['Bluebird'] } }));
   saveGlobalGuardConfig({ model: 'jev-pinned' }, { homeDir });
-  const ids = { session_id: undefined, conversation_id: 'c9' };
+  const ids = { session_id: undefined, conversation_id: 'c9', cwd: undefined, workspacePaths: [homeDir] };
   await send('UserPromptSubmit', { ...ids, prompt: 'sort out the Bluebird export, it is broken' });
   assert.equal((await end(`Bluebird loses a row. ${OFFER}`, OPEN_OFFER, ids)).decision, 'block');
   assert.doesNotMatch(JSON.stringify(seen[0].state), /Bluebird/);
