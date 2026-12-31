@@ -43,15 +43,15 @@ export function workState(root) {
   return sha256([read('rev-parse', 'HEAD'), read('diff', '--no-ext-diff', 'HEAD'), ...untracked].join('\0'));
 }
 
-/** Recent rows about this repository, oldest first. Reads only the end of the file, so a hook stays fast. */
-export function repoRows(cwd, { homeDir = homedir(), env = process.env } = {}) {
+/** Rows about this repository, oldest first. Unless asked for all, reads only the end of the file, so a hook stays fast. */
+export function repoRows(cwd, { homeDir = homedir(), env = process.env, all = false } = {}) {
   const here = whereIs(cwd);
   const file = getRecordPath(homeDir, env);
   if (!here || !existsSync(file)) return [];
   const fd = openSync(file, 'r');
   try {
     const { size } = fstatSync(fd);
-    const buf = Buffer.alloc(Math.min(size, TAIL_BYTES));
+    const buf = Buffer.alloc(all ? size : Math.min(size, TAIL_BYTES));
     readSync(fd, buf, 0, buf.length, size - buf.length);
     return buf
       .toString('utf8')

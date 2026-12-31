@@ -475,7 +475,7 @@ export function buildPlanDebatePrompt({
     '- You may ONLY raise `blocker` or `major` objections in these 5 concrete categories:',
     '  1. `wrong_goal`: The plan misses part of the stated goal, solves the wrong problem, or makes an unjustified assumption.',
     '  2. `reuse_existing`: An existing module/function/service in this repo already solves or should be extended for this (cite exact `file` and `line`).',
-    '  3. `flawed_design`: A concrete bug, race condition, broken caller, missing sibling registry, or unhandled edge case in the proposed design (explain the concrete failure mode).',
+    '  3. `flawed_design`: A concrete bug, race condition, broken caller, missing sibling registry, or unhandled edge case in the proposed design (explain the concrete failure mode). Always ask what happens when it is stopped halfway and run again, meets records made before the change, or gets a very long list.',
     '  4. `over_engineering`: Unnecessary abstractions, wrappers, parallel code paths, or speculative layers when a simpler root-cause change achieves the goal (provide the concrete simpler alternative).',
     '  5. `decision_conflict`: Directly violates a supplied Sourced Decision or standing Repo Convention Doc.',
     '- **Smallest version:** Before you agree, work out the smallest change that fully meets the goal. If the plan holds anything the goal does not need, object with `over_engineering` and name exactly what to leave out. When you agree, say in `summary` what is deliberately left out.',

@@ -41,8 +41,8 @@ import {
   git,
   resolveDefaultBaseRef,
 } from './discover.mjs';
-import { collectMisses } from './misses.mjs';
-import { liveFlags, recordOutcome, workState } from './record.mjs';
+import { collectMisses, knownMisses } from './misses.mjs';
+import { liveFlags, recordOutcome, whereIs, workState } from './record.mjs';
 import { buildDiffQuestions, buildPlanQuestions, QUESTION_VERSION } from './questions.mjs';
 import { runPlanDebateReviewer, runScopedVerifier } from './verifier.mjs';
 
@@ -1221,7 +1221,10 @@ export async function diff({
 
   const wantVerify = Boolean(prePr || forceVerify || routing.shouldVerify);
   const prePrRoundsPath = join(dir, 'prepr-rounds.json');
-  const priorPrePrRounds = prePr || rebuttal?.trim() ? readOptionalJson(prePrRoundsPath) || [] : [];
+  // A detached checkout has no branch name, only a commit that changes every time.
+  const branch = whereIs(root)?.branch.replace(/^[0-9a-f]{40,64}$/, 'detached');
+  const savedRounds = prePr || rebuttal?.trim() ? readOptionalJson(prePrRoundsPath) || [] : [];
+  const priorPrePrRounds = savedRounds.filter((r) => !r.branch || r.branch === branch);
   const lastPrePrRound = priorPrePrRounds.length > 0 ? priorPrePrRounds[priorPrePrRounds.length - 1] : null;
   const nextPrePrRound = lastPrePrRound ? Number(lastPrePrRound.round || priorPrePrRounds.length) + 1 : 1;
   const currentHeadSha = git(root, ['rev-parse', '--verify', '--quiet', 'HEAD'], { allowFail: true }).trim() || null;
@@ -1231,26 +1234,30 @@ export async function diff({
   // re-red-teaming the entire 10k-line branch from scratch forever!
   let prevRoundHeadSha = null;
   let incrementalDiff = '';
+  // Only this branch's own files, or a merge from the base would bury the fixes. A file it added and removed again still counts.
+  const ownFiles = [...new Set([...(lastPrePrRound?.files || []), ...contextGraph.sourceFiles])];
   if (prePr && lastPrePrRound?.headSha && currentHeadSha && lastPrePrRound.headSha !== currentHeadSha) {
     const prevExists = git(root, ['rev-parse', '--verify', '--quiet', `${lastPrePrRound.headSha}^{commit}`], {
       allowFail: true,
     }).trim();
     if (prevExists) {
       prevRoundHeadSha = lastPrePrRound.headSha;
-      // Only this branch's own files: a merge from the base would bury the fixes.
-      incrementalDiff = git(root, ['diff', `${prevRoundHeadSha}..HEAD`, '--', ...contextGraph.sourceFiles], { allowFail: true });
+      incrementalDiff = git(root, ['diff', `${prevRoundHeadSha}..HEAD`, '--', ...ownFiles], { allowFail: true });
     }
   }
   const lastFullAudit = lastPrePrRound?.fullAuditSha;
   // One full audit misses about half of what a second fresh look finds, so the first round of fixes gets one too.
   const secondLook = lastPrePrRound?.fullAudits === 1 && lastPrePrRound.verdict !== 'PASS' && lastPrePrRound.headSha !== currentHeadSha;
-  const fullAudit = !lastFullAudit || secondLook || changedLines(root, lastFullAudit, contextGraph.sourceFiles) > FULL_AUDIT_AFTER_LINES;
+  const fullAudit = !lastFullAudit || secondLook || changedLines(root, lastFullAudit, ownFiles) > FULL_AUDIT_AFTER_LINES;
 
   let verification = null;
+  let missesCheckedAt;
   let finalAction = routing.action;
 
   if (wantVerify && verifier !== 'none') {
-    const { misses } = prePr ? await collectMisses(root) : { misses: [] };
+    // GitHub answers while the reviewer reads, so it never adds waiting time. The next review sees what is new.
+    const pastMisses = prePr ? knownMisses(root).slice(-10) : [];
+    const collecting = prePr ? collectMisses(root).catch(() => null) : null;
     verification = await runVerifier({
       repoRoot: verifierWorkdir || root,
       goal: effectiveGoal,
@@ -1268,11 +1275,12 @@ export async function diff({
       priorRounds: priorPrePrRounds,
       fullAudit,
       liveFlags: liveFlags(root),
-      pastMisses: misses.slice(-10),
+      pastMisses,
       backend: verifier,
       model: verifierModel,
       effort: verifierEffort,
     });
+    missesCheckedAt = (await collecting)?.checkedAt;
 
     if (verification.executed) {
       const allFindings = Array.isArray(verification.findings) ? verification.findings : [];
@@ -1286,8 +1294,11 @@ export async function diff({
           {
             round: nextPrePrRound,
             headSha: currentHeadSha,
-            fullAuditSha: fullAudit ? currentHeadSha : lastFullAudit,
-            fullAudits: (lastPrePrRound?.fullAudits || 0) + (fullAudit ? 1 : 0),
+            branch,
+            files: ownFiles,
+            // Uncommitted edits alone say nothing about the commits below them.
+            fullAuditSha: fullAudit && reviewedCommittedHead ? currentHeadSha : lastFullAudit || null,
+            fullAudits: (lastPrePrRound?.fullAudits || 0) + (fullAudit && reviewedCommittedHead ? 1 : 0),
             verdict: verification.verdict,
             summary: verification.summary || '',
             findings: allFindings,
@@ -1388,7 +1399,8 @@ export async function diff({
         prePr: Boolean(prePr),
         action: finalAction,
         backend: verification.backend,
-        commit: currentHeadSha,
+        commit: reviewedCommittedHead ? currentHeadSha : null,
+        missesCheckedAt,
         state: reviewedState,
         findings: (verification.findings || []).map(({ severity, category, file, line, title }) => ({ severity, category, file, line, title })),
       },

@@ -8,7 +8,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 import { buildDiffContextGraph, git, resolveDefaultBaseRef } from '../src/discover.mjs';
-import { collectMisses } from '../src/misses.mjs';
+import { collectMisses, knownMisses } from '../src/misses.mjs';
 import { resolveCommonDir } from '../src/record.mjs';
 import { runScopedVerifier } from '../src/verifier.mjs';
 
@@ -17,7 +17,9 @@ const { values, positionals } = parseArgs({
   options: { limit: { type: 'string', default: '10' }, verifier: { type: 'string', default: 'auto' } },
 });
 const repo = resolve(positionals[0] || '.');
-const byCommit = Map.groupBy((await collectMisses(repo, { pages: 10 })).misses, (m) => m.commit);
+const { error } = await collectMisses(repo, { fromStart: true });
+if (error) console.error(error);
+const byCommit = Map.groupBy(knownMisses(repo), (m) => m.commit);
 const queue = [...byCommit].slice(-Number(values.limit));
 
 /** Where the branch started, also when it has been merged since. */
@@ -34,7 +36,9 @@ async function worker() {
     try {
       git(repo, ['-c', 'core.hooksPath=/dev/null', 'worktree', 'add', '--detach', join(folder, 'tree'), sha]);
       const root = join(folder, 'tree');
-      const contextGraph = buildDiffContextGraph({ repoRoot: root, diffText: git(root, ['diff', '--no-ext-diff', baseOf(sha), sha]) });
+      const diffText = git(root, ['diff', '--no-ext-diff', baseOf(sha), sha]);
+      if (!diffText.trim()) throw new Error('where its branch started is not known any more');
+      const contextGraph = buildDiffContextGraph({ repoRoot: root, diffText });
       const goal = git(root, ['log', '--format=%s', `${baseOf(sha)}..${sha}`]);
       const review = await runScopedVerifier({ repoRoot: root, goal, contextGraph, diff: contextGraph.cleanDiff, prePr: true, backend: values.verifier });
       console.log([

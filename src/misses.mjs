@@ -12,16 +12,20 @@ import { recordOutcome, repoRows, resolveCommonDir } from './record.mjs';
 const run = promisify(execFile);
 const list = (dir) => (existsSync(dir) ? readdirSync(dir) : []);
 
-/** Commits whose pre-PR review passed: from the record, and from review rounds saved before there was one. */
+/** When each commit first passed a pre-PR review: from the record, and from review rounds saved before there was one. */
 function passedCommits(cwd, rows) {
-  const passed = new Set(rows.filter((r) => r.hook === 'Review' && r.prePr && r.action === 'proceed').map((r) => r.commit));
+  const passed = new Map();
+  const add = (commit, at) => {
+    if (commit && at && !(passed.get(commit) <= at)) passed.set(commit, at);
+  };
+  for (const r of rows) if (r.hook === 'Review' && r.prePr && r.action === 'proceed') add(r.commit, r.ts);
   const common = resolveCommonDir(cwd);
   const stores = [common, ...list(join(common, 'worktrees')).map((name) => join(common, 'worktrees', name))].map((dir) => join(dir, 'counsel'));
   for (const store of stores) {
     for (const task of list(store)) {
       try {
         for (const round of JSON.parse(readFileSync(join(store, task, 'prepr-rounds.json'), 'utf8'))) {
-          if (round.verdict === 'PASS') passed.add(round.headSha);
+          if (round.verdict === 'PASS' && round.fullAuditSha !== null) add(round.headSha, round.timestamp);
         }
       } catch {
         // Not a task folder, or no saved rounds.
@@ -37,38 +41,40 @@ function titleOf(body) {
   return line.replace(/^#+\s*/, '').trim().slice(0, 160);
 }
 
-const askGitHub = async (cwd, page) => {
-  const path = `repos/{owner}/{repo}/pulls/comments?sort=created&direction=desc&per_page=100&page=${page}`;
+const askGitHub = async (cwd, page, since) => {
+  const path = `repos/{owner}/{repo}/pulls/comments?sort=created&direction=desc&per_page=100&page=${page}&since=${since}`;
   const { stdout } = await run('gh', ['api', path], { cwd, timeout: 8000, maxBuffer: 32 * 1024 * 1024 });
   return JSON.parse(stdout);
 };
 
-/** Records new misses and returns every one known for this repository, newest last. */
-export async function collectMisses(cwd, { pages = 1, homeDir = homedir(), env = process.env, fetchPage = askGitHub } = {}) {
-  const rows = repoRows(cwd, { homeDir, env });
-  // Two reviews can find the same comment at once, so the link decides what counts as one miss.
-  const known = [...new Map(rows.filter((r) => r.hook === 'Miss').map((r) => [r.url, r])).values()];
+/** Every miss recorded for this repository, oldest first. Two reviews can record the same comment, so the link decides. */
+export function knownMisses(cwd, options = {}) {
+  const rows = repoRows(cwd, { ...options, all: true }).filter((r) => r.hook === 'Miss');
+  return [...new Map(rows.map((r) => [r.url, r])).values()].sort((a, b) => (a.foundAt < b.foundAt ? -1 : 1));
+}
+
+/** Asks GitHub for comments since the last successful check, or since the first passed review, and records new misses. */
+export async function collectMisses(cwd, { fromStart = false, homeDir = homedir(), env = process.env, fetchPage = askGitHub } = {}) {
+  const options = { homeDir, env };
+  const rows = repoRows(cwd, { ...options, all: true });
   const passed = passedCommits(cwd, rows);
-  if (passed.size === 0) return { misses: known, passed: 0 };
-  const seen = new Set(known.map((r) => r.url));
-  const found = [];
-  let error;
-  for (let page = 1; page <= pages; page += 1) {
-    let comments;
-    try {
-      comments = await fetchPage(cwd, page);
-    } catch (err) {
-      error = `GitHub could not be read: ${String(err.stderr || err.message).trim().slice(0, 200)}`;
-      break;
+  const checkedAt = new Date().toISOString();
+  if (passed.size === 0) return { passed: 0, checkedAt };
+  const lastCheck = fromStart ? null : rows.findLast((r) => r.missesCheckedAt)?.missesCheckedAt;
+  const since = lastCheck || [...passed.values()].sort()[0];
+  const seen = new Set(knownMisses(cwd, options).map((r) => r.url));
+  try {
+    for (let page = 1; ; page += 1) {
+      const comments = await fetchPage(cwd, page, since);
+      for (const c of comments) {
+        const counts = c.user?.type === 'Bot' && !c.in_reply_to_id && Date.parse(c.created_at) > Date.parse(passed.get(c.original_commit_id));
+        if (!counts || seen.has(c.html_url)) continue;
+        seen.add(c.html_url);
+        recordOutcome({ hook: 'Miss', commit: c.original_commit_id, file: c.path, line: c.original_line, title: titleOf(c.body), url: c.html_url, foundAt: c.created_at }, cwd, options);
+      }
+      if (comments.length < 100) return { passed: passed.size, checkedAt };
     }
-    for (const c of comments) {
-      if (c.user?.type !== 'Bot' || c.in_reply_to_id || !passed.has(c.original_commit_id) || seen.has(c.html_url)) continue;
-      seen.add(c.html_url);
-      found.push({ hook: 'Miss', commit: c.original_commit_id, file: c.path, line: c.original_line, title: titleOf(c.body), url: c.html_url, foundAt: c.created_at });
-    }
-    if (comments.length < 100) break;
+  } catch (err) {
+    return { passed: passed.size, error: `GitHub could not be read: ${String(err.stderr || err.message).trim().slice(0, 200)}` };
   }
-  found.reverse();
-  for (const row of found) recordOutcome(row, cwd, { homeDir, env });
-  return { misses: [...known, ...found], passed: passed.size, error };
 }

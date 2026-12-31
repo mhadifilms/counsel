@@ -38,7 +38,7 @@ import {
   writeJsonAtomic,
 } from '../src/guard-config.mjs';
 import { resolveApiKey } from '../src/jev.mjs';
-import { collectMisses } from '../src/misses.mjs';
+import { collectMisses, knownMisses } from '../src/misses.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const PKG_ROOT = resolve(__dirname, '..');
@@ -530,7 +530,9 @@ counsel install-hooks
 
   if (cmd === 'misses') {
     const { values } = parseArgs({ args: rest, options: { repo: { type: 'string' } } });
-    const { misses, passed, error } = await collectMisses(resolve(values.repo || '.'), { pages: 10 });
+    const repo = resolve(values.repo || '.');
+    const { passed, error } = await collectMisses(repo, { fromStart: true });
+    const misses = knownMisses(repo);
     const commits = new Set(misses.map((m) => m.commit)).size;
     console.log(JSON.stringify({ error, passedCommits: passed, commitsWithMisses: commits, misses: misses.map(({ title, file, line, url }) => ({ title, file, line, url })) }, null, 2));
     if (error) process.exitCode = 1;

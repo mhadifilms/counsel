@@ -7399,7 +7399,7 @@ export function summarizeGuardStats({ homeDir = homedir(), env = process.env, si
     plansSentBack: of('Plan').filter((r) => !['agreed', 'proceed'].includes(r.action)).length,
     reviewsSentBack: of('Review').filter((r) => r.action === 'revise').length,
     reviewsPassed: of('Review').filter((r) => r.action === 'proceed').length,
-    missed: of('Miss').length,
+    missed: new Set(of('Miss').map((r) => r.url)).size,
     counts,
     byHook,
     byCategory,
