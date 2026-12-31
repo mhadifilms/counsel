@@ -1085,7 +1085,7 @@ function upsertRuleBlock(filePath) {
 function isCounselHookCommand(h) {
   return (
     typeof h?.command === 'string' &&
-    (h.command.includes('counsel-hook.mjs') || (h.command.includes('counsel.mjs') && h.command.includes(' hook')))
+    (/counsel-hook\.(?:mjs|sh)/.test(h.command) || (h.command.includes('counsel.mjs') && h.command.includes(' hook')))
   );
 }
 
@@ -1099,6 +1099,10 @@ function buildHookCommand(binPath, eventName, client, { pushGateOnly = false } =
   const fastBin = resolveFastHookBin(binPath);
   const extra = pushGateOnly ? ' --push-gate-only' : '';
   if (fastBin.endsWith('counsel-hook.mjs')) {
+    // Codex trusts a hook by its exact command, so its command stays as it is. Only these two events can be skipped.
+    if (client === 'claude' && /^P(?:re|ost)ToolUse$/.test(eventName) && !pushGateOnly && process.platform !== 'win32') {
+      return `sh "${fastBin.replace(/mjs$/, 'sh')}" --event ${eventName} --client ${client}`;
+    }
     return `node "${fastBin}" --event ${eventName} --client ${client}${extra}`;
   }
   return `node "${fastBin}" hook --event ${eventName} --client ${client}${extra}`;

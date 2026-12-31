@@ -26,6 +26,9 @@
   },
   "files": [
     "bin/",
+    "native/build.sh",
+    "native/main.blood",
+    "native/package.blood",
     "rules/",
     "src/",
     "skills/",

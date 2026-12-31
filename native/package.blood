@@ -1,0 +1,7 @@
+Package {
+    name: "filter"
+    version: "0.1.0"
+    entry: "filter.main"
+    caps: [.Fs, .Env, .Stdio]
+    ffi: Ffi { symbols: ["alarm"] }
+}

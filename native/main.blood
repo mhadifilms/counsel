@@ -1,0 +1,531 @@
+// The first look at every Claude Code hook event. It says "skip" only for a shell
+// command it can prove harmless, by the same rules as src/quick-filter.mjs.
+// Anything it does not understand goes to Node.
+namespace filter
+
+extern service Alarm { fn alarm(seconds: u32) -> u32 = "alarm" }
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, Alarm } {
+        // A filter that hangs is killed, and Node takes over.
+        Alarm.alarm(2)
+        let args = std.os.args()
+        if args.len() < 2 { return 0 }
+        let event = std.sys.Stdio.read_all_bytes(4_000_000) catch { _ => return 0 }
+        let ok = can_skip(event.view_of(), args[0], args[1]) ?? false
+        if !ok { return 0 }
+        std.sys.Stdio.write_out("skip ${event.len()}\n") catch { _ => return 0 }
+        42
+    }
+}
+
+priv enum Unsure { No }
+
+priv struct Event {
+    command: str = ""
+    session: str = ""
+    cwd: str = ""
+    has_command: bool = false
+    is_bash: bool = false
+}
+
+/// Reads the five fields the decision needs. A repeated, escaped or unexpected field is left to Node.
+priv fn read_event(raw: [u8]) -> Event fails { std.json.Bad, Unsure } {
+    let ev = Event {}
+    let top = std.json.Cursor.new(raw)
+    if top.kind()? != .Object { fail .No }
+    top.raw()?
+    let seen: u64 = 0
+    while top.next_field()? is .Some(f) {
+        if has(f.key_raw, '\\') { fail .No }
+        let bit: u64 = 0
+        if std.bytes.eq(f.key_raw, "toolCall") { fail .No }
+        if std.bytes.eq(f.key_raw, "tool_name") {
+            bit = 1
+            ev.is_bash = std.bytes.eq(f.value.as_str()?, "Bash")
+        } else if std.bytes.eq(f.key_raw, "session_id") {
+            bit = 2
+            ev.session = f.value.as_str()?
+        } else if std.bytes.eq(f.key_raw, "cwd") {
+            bit = 4
+            ev.cwd = f.value.as_str()?
+        } else if std.bytes.eq(f.key_raw, "tool_input") {
+            bit = 8
+            let input = f.value
+            if input.kind()? != .Object { fail .No }
+            while input.next_field()? is .Some(g) {
+                if has(g.key_raw, '\\') { fail .No }
+                if std.bytes.eq(g.key_raw, "workdir") || std.bytes.eq(g.key_raw, "cwd") { fail .No }
+                if std.bytes.eq(g.key_raw, "command") {
+                    if ev.has_command { fail .No }
+                    ev.has_command = true
+                    ev.command = g.value.as_str()?
+                }
+            }
+        }
+        if seen & bit != 0 { fail .No }
+        seen = seen | bit
+    }
+    ev
+}
+
+priv fn can_skip(raw: [u8], event_name: str, rules_dir: str) -> bool
+    needs { std.sys.Fs, std.sys.Env }
+    fails { std.json.Bad, Unsure, std.sys.IoError }
+{
+    let before = event_name == "PreToolUse"
+    if !before && event_name != "PostToolUse" { return false }
+    // Two letters outside ASCII become plain ones in lower case. Too rare to handle here.
+    if contains(raw, "\u{212A}") || contains(raw, "\u{130}") { return false }
+    let ev = read_event(raw)?
+    if !ev.is_bash || !ev.has_command { return false }
+    if !harmless(ev.command) { return false }
+    if !plain_settings(ev.cwd, ev.session)? { return false }
+    if before { return !matches(rules_dir, "risk.txt", ev.command)? }
+    let from = std.bytes.find(raw, 0, raw.len, "\"tool_input\"")
+    let lines = std.bytes.Bytes.with_capacity(raw.len)
+    let i = from
+    while i < raw.len {
+        let next = at(raw, i + 1)
+        if raw[i] == '\\' && (next == 'n' || next == 'r' || next == 't') {
+            lines.push_byte('\n')
+            i += 2
+        } else {
+            lines.push_byte(raw[i])
+            i += 1
+        }
+    }
+    let output = std.bytes.Bytes.with_capacity(raw.len)
+    let src = lines.view_of()
+    for j in 0..src.len {
+        if src[j] == '\\' && at(src, j + 1) == '"' { continue }
+        output.push_byte(src[j])
+    }
+    !matches(rules_dir, "results.txt", output.view_of())? && !reports_failure(output.view_of())
+}
+
+// ---- small helpers over bytes ----
+
+/// The byte at `i`, or 0 past the end.
+priv fn at(t: [u8], i: u64) -> u8 { if i < t.len { t[i] } else { 0 } }
+priv fn has(t: [u8], c: u8) -> bool { std.bytes.find_byte(t, 0, t.len, c) < t.len }
+priv fn contains(t: [u8], needle: [u8]) -> bool {
+    needle.len <= t.len && std.bytes.find(t, 0, t.len, needle) + needle.len <= t.len
+}
+priv fn starts(t: [u8], prefix: [u8]) -> bool { std.bytes.starts_with(t, prefix) }
+priv fn lower(c: u8) -> u8 { if c >= 'A' && c <= 'Z' { c + 32 } else { c } }
+priv fn letter(c: u8) -> bool { lower(c) >= 'a' && lower(c) <= 'z' }
+priv fn digit(c: u8) -> bool { c >= '0' && c <= '9' }
+priv fn name_char(c: u8) -> bool { letter(c) || digit(c) || c == '_' }
+priv fn is_space(c: u8) -> bool { c == ' ' || (c >= 9 && c <= 13) }
+
+/// True when `word` is one of the space-separated words in `list`.
+priv fn one_of(word: [u8], list: [u8]) -> bool {
+    let from: u64 = 0
+    while from <= list.len {
+        let end = std.bytes.find_byte(list, from, list.len, ' ')
+        if std.bytes.eq(word, list[from..end]) { return true }
+        from = end + 1
+    }
+    false
+}
+
+/// The same, ignoring case, for words that start with an entry ("git") or equal it ("path$").
+priv fn unsafe_name(name: [u8]) -> bool {
+    let list = "git ld_ dyld path$ bash env$ pager less ifs$ counsel ripgrep gh_ home$ xdg"
+    for entry in list.split(" ") {
+        let whole = entry.ends_with("$")
+        let n = if whole { entry.len() - 1 } else { entry.len() }
+        if name.len < n || (whole && name.len != n) { continue }
+        let same = true
+        for i in 0..n { if lower(name[i]) != entry.byte(i) { same = false } }
+        if same { return true }
+    }
+    false
+}
+
+// ---- shell ----
+
+priv const BAD: u64 = std.u64.MAX
+
+/// True when every command in a shell line is a known read with no file write.
+priv fn harmless(command: [u8]) -> bool { scan(command, 0, 0) != BAD }
+
+priv struct Line {
+    words: Vec<std.bytes.Bytes> = []
+    word: std.bytes.Bytes = std.bytes.Bytes.new()
+    in_word: bool = false
+    start: bool = true
+    redirect: bool = false
+}
+
+priv fn Line.add(mut l: Line, bytes: [u8]) {
+    l.word.push_bytes(bytes)
+    l.in_word = true
+}
+
+priv fn Line.end_word(mut l: Line) -> bool {
+    if !l.in_word { return true }
+    let w = std.mem.replace(mut l.word, std.bytes.Bytes.new())
+    l.in_word = false
+    let v = w.view_of()
+    if l.redirect {
+        l.redirect = false
+        return one_of(v, "/dev/null &1 &2")
+    }
+    if l.start {
+        if one_of(v, "if then else elif do while until ! { time") { return true }
+        let n: u64 = 0
+        while n < v.len && name_char(v[n]) { n += 1 }
+        if n > 0 && !digit(v[0]) && at(v, n) == '=' { return !unsafe_name(v[0..n]) }
+        l.start = false
+    }
+    l.words.push(move w)
+    true
+}
+
+priv fn Line.end_command(mut l: Line) -> bool {
+    if !l.end_word() || l.redirect { return false }
+    let ok = l.words.len() == 0 || safe_command(l.words)
+    l.words.clear()
+    l.start = true
+    ok
+}
+
+/// Reads commands from `from` to `close` (0: the end) and returns the place after it, or BAD.
+priv fn scan(t: [u8], from: u64, close: u8) -> u64 {
+    let l = Line {}
+    let i = from
+    while i < t.len {
+        let c = t[i]
+        let next = at(t, i + 1)
+        if close != 0 && c == close { return if l.end_command() { i + 1 } else { BAD } }
+        if c == 0 { return BAD }
+        if c == '\'' {
+            let end = std.bytes.find_byte(t, i + 1, t.len, '\'')
+            if end == t.len { return BAD }
+            l.add(t[i..end + 1])
+            i = end + 1
+        } else if c == '"' {
+            l.add("\"")
+            i += 1
+            while at(t, i) != '"' {
+                if i >= t.len || t[i] == '`' || t[i] == 0 { return BAD }
+                if t[i] == '$' && at(t, i + 1) == '(' {
+                    i = scan(t, i + 2, ')')
+                    if i == BAD { return BAD }
+                    l.add("$$()")
+                } else if t[i] == '\\' {
+                    if i + 1 >= t.len { return BAD }
+                    l.add(t[i..i + 2])
+                    i += 2
+                } else {
+                    l.add(t[i..i + 1])
+                    i += 1
+                }
+            }
+            l.add("\"")
+            i += 1
+        } else if c == '\\' {
+            if i + 1 >= t.len { return BAD }
+            if next != '\n' { l.add(t[i..i + 2]) }
+            i += 2
+        } else if c == '$' && next == '(' {
+            i = scan(t, i + 2, ')')
+            if i == BAD { return BAD }
+            l.add("$$()")
+        } else if c == '(' && l.start && !l.in_word && l.words.len() == 0 {
+            i = scan(t, i + 1, ')')
+            if i == BAD { return BAD }
+        } else if c == '`' || c == '(' || c == ')' {
+            return BAD
+        } else if c == ' ' || c == '\t' {
+            if !l.end_word() { return BAD }
+            i += 1
+        } else if c == '#' && !l.in_word {
+            i = std.bytes.find_byte(t, i, t.len, '\n')
+        } else if c == '<' {
+            if next == '<' || next == '(' || next == '>' || !l.end_word() { return BAD }
+            i += 1
+        } else if c == '>' {
+            if l.word.len() == 1 && digit(l.word.view_of()[0]) {
+                l.word.clear()
+                l.in_word = false
+            }
+            if !l.end_word() || l.redirect { return BAD }
+            i += 1
+            if at(t, i) == '>' { i += 1 }
+            if at(t, i) == '&' {
+                l.add("&")
+                i += 1
+            }
+            l.redirect = true
+        } else if c == '&' && next == '>' {
+            if !l.end_word() { return BAD }
+            i += 1
+        } else if c == ';' || c == '\n' || c == '|' || c == '&' {
+            if !l.end_command() { return BAD }
+            i += 1
+        } else {
+            l.add(t[i..i + 1])
+            i += 1
+        }
+    }
+    if close == 0 && l.end_command() { t.len } else { BAD }
+}
+
+priv fn safe_command(words: Vec<std.bytes.Bytes>) -> bool {
+    let name = words[0].view_of()
+    if one_of(name, "ls cat head tail wc grep egrep cut tr jq echo cd pwd stat du df which type ps pgrep uname whoami id diff cmp comm column nl basename dirname realpath readlink seq sleep true false test [ [[ md5sum sha256sum shasum set exit break continue wait done fi for") { return true }
+    if std.bytes.eq(name, "awk") { return safe_awk(words) }
+    if std.bytes.eq(name, "sed") { return safe_sed(words) }
+    let args: Vec<std.bytes.Bytes> = []
+    for i in 1..words.len() {
+        let plain = std.bytes.Bytes.new()
+        for c in words[i].view_of() { if c != '"' && c != '\'' && c != '\\' { plain.push_byte(c) } }
+        args.push(move plain)
+    }
+    if std.bytes.eq(name, "gh") {
+        return args.len() >= 2 && one_of(pair(args, 0).view_of(), "pr/view pr/list pr/checks pr/diff run/view run/list run/watch repo/view")
+    }
+    if std.bytes.eq(name, "git") { return safe_git(args) }
+    // A variable could expand to an option that writes a file or runs a command.
+    for a in args { if starts(a.view_of(), "$$") { return false } }
+    if std.bytes.eq(name, "printf") { return args.len() == 0 || !starts(args[0].view_of(), "-") }
+    let kind: u64 = if std.bytes.eq(name, "rg") { 1 } else if std.bytes.eq(name, "date") { 2 } else if std.bytes.eq(name, "sort") { 3 } else if std.bytes.eq(name, "uniq") { 4 } else if std.bytes.eq(name, "find") { 5 } else { 0 }
+    if kind == 0 { return false }
+    for b in args {
+        let a = b.view_of()
+        let ok = if kind == 1 {
+            !starts(a, "--pre") && !starts(a, "--hostname-bin")
+        } else if kind == 2 {
+            starts(a, "+") || std.bytes.eq(a, "-u") || starts(a, "-Is") || starts(a, "-d") || starts(a, "@")
+        } else if kind == 3 {
+            !short_option(a, 'o', 'o') && !starts(a, "--o") && !starts(a, "--c")
+        } else if kind == 4 {
+            starts(a, "-")
+        } else {
+            !starts(a, "-exec") && !starts(a, "-ok") && !starts(a, "-delete") && !starts(a, "-fprint") && !starts(a, "-fls")
+        }
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn pair(args: Vec<std.bytes.Bytes>, i: u64) -> std.bytes.Bytes {
+    let p = std.bytes.Bytes.new()
+    p.push_bytes(args[i].view_of())
+    p.push_byte('/')
+    p.push_bytes(args[i + 1].view_of())
+    p
+}
+
+/// True when the letters right after one dash include `a` or `b`, as in "-xo".
+priv fn short_option(t: [u8], a: u8, b: u8) -> bool {
+    if at(t, 0) != '-' { return false }
+    let i: u64 = 1
+    while i < t.len && letter(t[i]) {
+        if t[i] == a || t[i] == b { return true }
+        i += 1
+    }
+    false
+}
+
+priv fn safe_git(args: Vec<std.bytes.Bytes>) -> bool {
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i].view_of()
+        if std.bytes.eq(a, "-C") { i += 2 } else if std.bytes.eq(a, "--no-pager") || std.bytes.eq(a, "-P") { i += 1 } else { break }
+    }
+    if i >= args.len() { return false }
+    let reads = one_of(args[i].view_of(), "status log show diff rev-parse ls-files ls-tree describe blame merge-base rev-list grep cat-file shortlog show-ref for-each-ref fetch")
+    let reads_pair = i + 1 < args.len() && one_of(pair(args, i).view_of(), "worktree/list branch/--show-current branch/-a branch/-r branch/-vv remote/-v remote/get-url stash/list")
+    if !reads && !reads_pair { return false }
+    for j in i..args.len() {
+        let a = args[j].view_of()
+        if std.bytes.eq(a, "--oneline") { continue }
+        if starts(a, "$$") || short_option(a, 'o', 'O') || starts(a, "--o") || starts(a, "--ext") || starts(a, "--text") || starts(a, "--exec") || starts(a, "--upl") { return false }
+    }
+    true
+}
+
+priv fn safe_awk(words: Vec<std.bytes.Bytes>) -> bool {
+    for i in 1..words.len() {
+        let a = words[i].view_of()
+        if contains(a, "system") || contains(a, "getline") || has(a, '>') || has(a, '|') { return false }
+        // JavaScript also starts a new line after these two.
+        if contains(a, "\u{2028}") || contains(a, "\u{2029}") { return false }
+        for j in 0..a.len {
+            let line_start = j == 0 || a[j - 1] == '\n' || a[j - 1] == '\r'
+            // A dash that ends one word is followed by the next word's line break.
+            let after = if j + 1 < a.len { a[j + 1] } else if i + 1 < words.len() { '\n' } else { 'F' }
+            if line_start && a[j] == '-' && after != 'F' && after != 'v' { return false }
+        }
+    }
+    true
+}
+
+priv fn safe_sed(words: Vec<std.bytes.Bytes>) -> bool {
+    let script: u64 = 0
+    for i in 1..words.len() {
+        let a = words[i].view_of()
+        if script == 0 && at(a, 0) != '-' { script = i }
+        let q: u64 = 0
+        while at(a, q) == '"' || at(a, q) == '\'' || at(a, q) == '\\' { q += 1 }
+        if at(a, q) != '-' { continue }
+        if q > 0 || a.len < 2 { return false }
+        for j in 1..a.len { if a[j] != 'n' && a[j] != 'E' && a[j] != 'r' { return false } }
+    }
+    if script == 0 { return false }
+    let s = words[script].view_of()
+    prints_lines(s) || replaces(s)
+}
+
+priv fn quote(c: u8) -> bool { c == '"' || c == '\'' }
+priv fn slash(c: u8) -> bool { c == '/' || c == '|' || c == '#' }
+
+/// Only line numbers and `p`, as in '1,40p'.
+priv fn prints_lines(s: [u8]) -> bool {
+    let from: u64 = if quote(at(s, 0)) { 1 } else { 0 }
+    let to = if s.len > from && quote(s[s.len - 1]) { s.len - 1 } else { s.len }
+    if from >= to { return false }
+    for i in from..to { if !digit(s[i]) && !has(",$$;p ", s[i]) { return false } }
+    true
+}
+
+/// One quoted 's/a/b/' or '/a/p' with nothing after it that could write or run something.
+priv fn replaces(s: [u8]) -> bool {
+    if s.len < 4 || !quote(s[0]) || !quote(s[s.len - 1]) { return false }
+    let from: u64 = if s[1] == 's' && slash(s[2]) { 3 } else if s[1] == '/' { 2 } else { return false }
+    let last = s.len - 2
+    let end = if slash(s[last]) { last } else if (s[last] == 'g' || s[last] == 'p' || s[last] == 'd') && slash(s[last - 1]) { last - 1 } else { return false }
+    if end < from { return false }
+    for i in from..end { if s[i] == ';' || s[i] == '{' || s[i] == '}' || s[i] == '\n' { return false } }
+    true
+}
+
+// ---- rules files ----
+
+priv fn edge(t: [u8], i: u64) -> bool { i >= t.len || !(name_char(t[i]) || t[i] == '-') }
+
+/// Does the pattern `p` (one line of a rules file) match `t` from `i`?
+priv fn match_from(t: [u8], i: u64, p: [u8]) -> bool {
+    let end = std.bytes.find_byte(p, 0, p.len, ' ')
+    let open = at(p, 0) == '*'
+    let shut = end > 1 && p[end - 1] == '*'
+    let word = p[if open { 1 } else { 0 }..if shut { end - 1 } else { end }]
+    let stop = i + word.len
+    if stop > t.len || !std.bytes.eq(t[i..stop], word) { return false }
+    if !open && i > 0 && !edge(t, i - 1) { return false }
+    if !shut && !edge(t, stop) { return false }
+    if end == p.len { return true }
+    if starts(p[end..], " .. ") {
+        let rest = p[end + 4..]
+        let j = stop
+        while j <= t.len {
+            if match_from(t, j, rest) { return true }
+            if at(t, j) == '\n' { return false }
+            j += 1
+        }
+        return false
+    }
+    let k = stop
+    while at(t, k) == ' ' || at(t, k) == '\t' { k += 1 }
+    k > stop && match_from(t, k, p[end + 1..])
+}
+
+/// True when any line of a rules file matches the text, in lower case and with continued lines joined.
+priv fn matches(dir: str, file: str, text: [u8]) -> bool needs { std.sys.Fs } fails { std.sys.IoError, Unsure } {
+    let t = std.bytes.Bytes.with_capacity(text.len)
+    let i: u64 = 0
+    while i < text.len {
+        if text[i] == '\\' && at(text, i + 1) == '\n' {
+            t.push_byte(' ')
+            i += 2
+        } else {
+            t.push_byte(lower(text[i]))
+            i += 1
+        }
+    }
+    let v = t.view_of()
+    let rules = std.sys.Fs.read("$dir/$file")?
+    let r = rules.view_of()
+    let from: u64 = 0
+    let count: u64 = 0
+    while from < r.len {
+        let end = std.bytes.find_byte(r, from, r.len, '\n')
+        let p = r[from..end]
+        from = end + 1
+        if p.len == 0 || starts(p, "# ") { continue }
+        count += 1
+        // Jump to each place the first word starts.
+        let first = at(p, if at(p, 0) == '*' { 1 } else { 0 })
+        let j = std.bytes.find_byte(v, 0, v.len, first)
+        while j < v.len {
+            if match_from(v, j, p) { return true }
+            j = std.bytes.find_byte(v, j + 1, v.len, first)
+        }
+    }
+    if count == 0 { fail .No }
+    false
+}
+
+/// Finds "exit_code": other than 0, or "is_error": true, in any case.
+priv fn reports_failure(t: [u8]) -> bool {
+    let i: u64 = 0
+    while i < t.len {
+        i = std.bytes.find_byte(t, i, t.len, '"')
+        for key in ["exitcode", "exit_code", "iserror", "is_error"] {
+            let end = i + 1 + key.len()
+            if end + 1 >= t.len || t[end] != '"' || t[end + 1] != ':' { continue }
+            if !std.bytes.eq_ignore_ascii_case(t, i + 1, end, key) { continue }
+            let v = end + 2
+            while v < t.len && is_space(t[v]) { v += 1 }
+            if v >= t.len { continue }
+            if key.starts_with("exit") {
+                if t[v] != '0' { return true }
+            } else if t[v] >= 128 || (v + 4 <= t.len && std.bytes.eq_ignore_ascii_case(t, v, v + 4, "true")) {
+                return true
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+// ---- settings ----
+
+/// Settings this filter does not understand send every event to the guard.
+priv fn plain_settings(cwd: str, session: str) -> bool needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    if session.len() == 0 { return false }
+    for i in 0..session.len() { if !name_char(session.byte(i)) && session.byte(i) != '-' { return false } }
+    if !cwd.starts_with("/") || cwd.contains("//") || cwd.contains("/.") && dotted(cwd) || (cwd.len() > 1 && cwd.ends_with("/")) { return false }
+    for v in std.sys.Env.vars() { if v.0.starts_with("COUNSEL_") { return false } }
+    let .Some(home) = std.sys.Env.var("HOME") else { return false }
+    if !home.starts_with("/") { return false }
+    if std.sys.Fs.exists("$home/.cache/counsel/locked/$session")? { return false }
+    let dir = std.bytes.of_str(cwd)
+    let n = if cwd.len() == 1 { 0 } else { cwd.len() }
+    loop {
+        let parent = cwd[0..n]
+        if std.sys.Fs.exists("$parent/.counsel/guard.json")? { return false }
+        if n == 0 { break }
+        n -= 1
+        while dir[n] != '/' { n -= 1 }
+    }
+    let path = "$home/.config/counsel/guard.json"
+    if !std.sys.Fs.exists(path)? { return true }
+    let text = std.sys.Fs.read(path)?
+    let config = std.bytes.Bytes.new()
+    for c in text.view_of() { if !is_space(c) { config.push_byte(c) } }
+    let c = config.view_of()
+    if contains(c, "\"mode\":\"enforce\"") || contains(c, "\"scope\":\"all\"") || contains(c, "\"failClosed\":true") { return false }
+    for i in 0..c.len { if c[i] == '[' && i + 1 < c.len && c[i + 1] != ']' { return false } }
+    true
+}
+
+/// A "." or ".." folder in the path, which Node would resolve first.
+priv fn dotted(cwd: str) -> bool {
+    for part in cwd.split("/") { if part == "." || part == ".." { return true } }
+    false
+}
