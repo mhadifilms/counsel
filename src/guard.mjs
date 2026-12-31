@@ -35,6 +35,9 @@ import {
   mutateSessionLedger,
   readAuditRecords,
   readSessionLedger,
+  resolveHookSessionId,
+  resolveRepoRoot,
+  switchedOff,
 } from './guard-config.mjs';
 import {
   buildAppealQuestions,
@@ -2358,21 +2361,6 @@ function getClient(event, explicitClient) {
   return explicitClient || 'claude';
 }
 
-/**
- * Shared canonical session ID resolver across ALL hook lifecycle events
- * (`UserPromptSubmit`, `PreToolUse`, `PostToolUse`, `PostToolUseFailure`,
- * and interactive `write_stdin` state).
- */
-export function resolveHookSessionId(event, cwd = null) {
-  const effectiveCwd =
-    cwd ||
-    event?.cwd ||
-    (Array.isArray(event?.workspacePaths) ? event.workspacePaths[0] : null) ||
-    process.cwd();
-  const id = event?.session_id || event?.sessionId || event?.conversation_id || event?.conversationId;
-  return id ? String(id) : `cwd:${effectiveCwd}`;
-}
-
 function workspaceCwd(event) {
   return event?.cwd || (Array.isArray(event?.workspacePaths) && event.workspacePaths[0]) || process.cwd();
 }
@@ -4175,18 +4163,6 @@ export function formatPreToolHookOutput(client, verdict, message) {
         additionalContext: message,
       },
     };
-  }
-  return null;
-}
-
-function resolveRepoRoot(cwd) {
-  if (!cwd) return null;
-  let dir = resolve(cwd);
-  for (let i = 0; i < 24; i += 1) {
-    if (existsSync(join(dir, '.git'))) return dir;
-    const parent = dirname(dir);
-    if (parent === dir) break;
-    dir = parent;
   }
   return null;
 }
@@ -6314,7 +6290,7 @@ export async function evaluatePreToolGuard(
   } = {},
 ) {
   const client = getClient(event, explicitClient);
-  if (env.COUNSEL_SKIP === '1' || env.COUNSEL_HOOK_DISABLED === '1' || env.COUNSEL_GUARD_OFF === '1') {
+  if (switchedOff(env)) {
     return formatPreToolHookOutput(client, 'allow', '');
   }
 

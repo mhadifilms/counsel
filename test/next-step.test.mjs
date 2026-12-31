@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { test } from 'node:test';
-import { saveGlobalGuardConfig } from '../src/guard-config.mjs';
+import { mutateSessionLedger, saveGlobalGuardConfig } from '../src/guard-config.mjs';
 import { evaluateHookEvent } from '../src/hook.mjs';
 
 const OFFER = 'The export drops the last row because of an off-by-one error. Want me to fix it and add a test?';
@@ -11,13 +11,13 @@ const noul = (values) => ({ answers: Object.fromEntries(Object.entries(values).m
 const OPEN_OFFER = noul({ offer: 0.98, left: 0.8, plain: 0.9, owner: 0.2, waiting: 0.1 });
 const OPEN_LEFTOVER = noul({ offer: 0.05, left: 0.92, plain: 0.88, owner: 0.2, waiting: 0.2 });
 
-async function session(t, { mode = 'advise', prompt = 'the export is broken, sort it out' } = {}) {
+async function session(t, { mode = 'advise', env = {}, prompt = 'the export is broken, sort it out' } = {}) {
   const root = resolve('.test-scratch-next-step-');
   const homeDir = mkdtempSync(root);
   t.after(() => rmSync(homeDir, { recursive: true, force: true }));
   saveGlobalGuardConfig({ mode }, { homeDir });
   const base = { session_id: 's1', cwd: join(homeDir) };
-  const send = (eventName, extra) => evaluateHookEvent({ ...base, ...extra }, { eventName, client: 'claude', homeDir, env: {}, callJevImpl: extra.jev });
+  const send = (eventName, extra) => evaluateHookEvent({ ...base, ...extra }, { eventName, client: 'claude', homeDir, env, callJevImpl: extra.jev });
   await send('UserPromptSubmit', { prompt });
   const seen = [];
   const end = (reply, answers, extra = {}) =>
@@ -30,7 +30,7 @@ async function session(t, { mode = 'advise', prompt = 'the export is broken, sor
       },
       ...extra,
     });
-  return { send, end, seen };
+  return { send, end, seen, homeDir };
 }
 
 test('an offer to do ordinary work gets one follow-up that quotes the request', async (t) => {
@@ -84,14 +84,38 @@ test('a turn started by an automated message is left alone', async (t) => {
   assert.equal(seen.length, 0);
 });
 
-test('only a command started in this turn counts as still running', async (t) => {
-  const { send, end } = await session(t);
-  const run = { tool_name: 'exec_command', tool_input: { cmd: 'npm run dev' }, tool_response: { session_id: 7, running: true, output: 'started' } };
+test('a command still running keeps it silent, until it is an hour old with no known end', async (t) => {
+  const { send, end, homeDir } = await session(t);
+  const run = { tool_name: 'exec_command', tool_input: { cmd: 'npm test' }, tool_response: { session_id: 7, running: true, output: 'started' } };
   await send('PostToolUse', run);
   assert.equal(await end(OFFER, OPEN_OFFER), null);
-  await new Promise((r) => setTimeout(r, 5));
   await send('UserPromptSubmit', { prompt: 'and the import page, sort that out as well please' });
+  assert.equal(await end(OFFER, OPEN_OFFER), null, 'carried into the next request');
+  const old = new Date(Date.now() - 2 * 3_600_000).toISOString();
+  mutateSessionLedger('s1', (l) => ({ ...l, toolEvents: l.toolEvents.map((e) => ({ ...e, ts: old })) }), { homeDir, env: {} });
   assert.equal((await end(OFFER, OPEN_OFFER)).decision, 'block');
+});
+
+test('it stays silent when the session moves on while the model answers', async (t) => {
+  const { send, end } = await session(t);
+  const automated = () => send('UserPromptSubmit', { prompt: '<task-notification>build finished</task-notification>' });
+  assert.equal(await end(OFFER, null, { jev: async () => (await automated(), OPEN_OFFER) }), null);
+  await send('UserPromptSubmit', { prompt: 'please carry on with the export now' });
+  const run = { tool_name: 'exec_command', tool_input: { cmd: 'npm test' }, tool_response: { session_id: 8, running: true, output: '' } };
+  assert.equal(await end(OFFER, null, { jev: async () => (await send('PostToolUse', run), OPEN_OFFER) }), null);
+});
+
+test('repository rules, the pinned model and conversation ids are respected', async (t) => {
+  const { send, end, seen, homeDir } = await session(t);
+  mkdirSync(join(homeDir, '.git'));
+  mkdirSync(join(homeDir, '.counsel'));
+  writeFileSync(join(homeDir, '.counsel', 'guard.json'), JSON.stringify({ customRules: { extraRedactions: ['Bluebird'] } }));
+  saveGlobalGuardConfig({ model: 'jev-pinned' }, { homeDir });
+  const ids = { session_id: undefined, conversation_id: 'c9' };
+  await send('UserPromptSubmit', { ...ids, prompt: 'sort out the Bluebird export, it is broken' });
+  assert.equal((await end(`Bluebird loses a row. ${OFFER}`, OPEN_OFFER, ids)).decision, 'block');
+  assert.doesNotMatch(JSON.stringify(seen[0].state), /Bluebird/);
+  assert.equal(seen[0].model, 'jev-pinned');
 });
 
 test('off and shadow modes never speak', async (t) => {

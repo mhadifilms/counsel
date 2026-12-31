@@ -4,7 +4,14 @@
  * The agent knows the whole chat, so it decides whether to carry on.
  */
 import { homedir } from 'node:os';
-import { loadGuardConfig, mutateSessionLedger, readSessionLedger } from './guard-config.mjs';
+import {
+  loadGuardConfig,
+  mutateSessionLedger,
+  readSessionLedger,
+  resolveHookSessionId,
+  resolveRepoRoot,
+  switchedOff,
+} from './guard-config.mjs';
 import { callJev } from './jev.mjs';
 import { redactText } from './redact.mjs';
 
@@ -59,22 +66,24 @@ export function chooseFollowUp(answers, step) {
 function hasRunningWork(event, ledger) {
   const live = (list) => Array.isArray(list) && list.some((t) => !/^(?:completed|failed|killed|stopped|cancelled)$/i.test(String(t?.status || '')));
   if (live(event?.background_tasks) || (Array.isArray(event?.session_crons) && event.session_crons.length > 0)) return true;
-  // A command that never reported its end would stay "running" forever, so only this turn counts.
-  const start = Date.parse(ledger.turnStartedAt || '') || 0;
-  return ledger.toolEvents.some((e) => e?.status === 'running' && Date.parse(e.ts || '') >= start);
+  // A command whose end was never seen would stay "running" forever, so an old one stops counting after an hour.
+  const since = Math.min(Date.parse(ledger.turnStartedAt || '') || 0, Date.now() - 3_600_000);
+  return ledger.toolEvents.some((e) => e?.status === 'running' && Date.parse(e.ts || '') >= since);
 }
 
 export async function suggestNextStep(event, { homeDir = homedir(), env = process.env, callJevImpl = callJev } = {}) {
   const reply = event?.last_assistant_message;
-  const sessionId = event?.session_id || event?.sessionId;
-  if (event?.stop_hook_active || !sessionId || typeof reply !== 'string') return null;
+  if (switchedOff(env) || event?.stop_hook_active || typeof reply !== 'string') return null;
   const step = findOpenStep(reply);
   if (!step) return null;
 
-  const cfg = loadGuardConfig({ homeDir, env });
+  const cfg = loadGuardConfig({ repoRoot: resolveRepoRoot(event.cwd), homeDir, env });
   if (cfg.mode !== 'advise' && cfg.mode !== 'enforce') return null;
+  const sessionId = resolveHookSessionId(event);
   const ledger = readSessionLedger(sessionId, { homeDir, env });
-  if (ledger.turnOrigin !== 'owner' || ledger.nudgedTurnId === ledger.turnId || hasRunningWork(event, ledger)) return null;
+  const mayRemind = (now) =>
+    now.turnOrigin === 'owner' && now.turnId === ledger.turnId && now.nudgedTurnId !== now.turnId && !hasRunningWork(event, now);
+  if (!mayRemind(ledger)) return null;
 
   const clean = (text) => redactText(String(text), cfg.customRules?.extraRedactions || []);
   let quote;
@@ -82,6 +91,7 @@ export async function suggestNextStep(event, { homeDir = homedir(), env = proces
     const res = await callJevImpl({
       state: { ownerMessages: ledger.userMessages.slice(-4).map((m) => clean(m).slice(0, 900)), reply: clean(reply).slice(-2500) },
       questions: NEXT_STEP_QUESTIONS,
+      model: cfg.model,
       timeoutMs: 4000,
       homeDir,
       env,
@@ -92,12 +102,12 @@ export async function suggestNextStep(event, { homeDir = homedir(), env = proces
   }
   if (!quote) return null;
 
-  // Two hooks can end the same turn at once. Only the first one speaks.
+  // The session may have moved on while the model answered, and two hooks can end one turn at once.
   let first = false;
   mutateSessionLedger(
     sessionId,
     (prev) => {
-      first = prev.turnId === ledger.turnId && prev.nudgedTurnId !== prev.turnId;
+      first = mayRemind(prev);
       return first ? { ...prev, nudgedTurnId: prev.turnId } : prev;
     },
     { homeDir, env },
@@ -111,7 +121,7 @@ export async function suggestNextStep(event, { homeDir = homedir(), env = proces
       `Counsel: you stopped at "${quote.slice(0, 300)}" but the owner already asked: "${asked.replace(/\s+/g, ' ').trim()}"\n` +
       'If that request covers this step, finish it now and report the result. Ordinary work needs no second yes: ' +
       'finding out, checking, fixing, building, testing or opening a pull request. ' +
-      'If they asked why something is broken, fixing it is covered. ' +
+      'If they asked why something is broken, they usually want it fixed too. ' +
       'Leave it if the request does not cover it, or if it spends money, deletes, merges, releases, messages someone, ' +
       'or turns on a choice only the owner can make. In that case send your last reply again unchanged.',
   };
