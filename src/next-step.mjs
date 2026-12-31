@@ -4,7 +4,6 @@
  * The agent knows the whole chat, so it decides whether to carry on.
  */
 import { homedir } from 'node:os';
-import { basename } from 'node:path';
 import {
   loadGuardConfig,
   mutateSessionLedger,
@@ -92,20 +91,21 @@ async function askWhatIsOpen({ reply, step, ledger, cfg, callJevImpl, homeDir, e
 }
 
 /** The turn after a reminder shows whether it helped: did the agent run or change anything? */
-function recordAnswer(sessionId, ledger, cwd, options) {
+export function recordAnswer(sessionId, ledger, cwd, options) {
   if (!ledger.reminder) return;
-  let answered = null;
+  const { at, about } = ledger.reminder;
+  let carriedOn;
   mutateSessionLedger(
     sessionId,
     (prev) => {
-      if (prev.nudgedTurnId === prev.turnId) answered = prev.reminder;
+      // Another hook may have answered this one, or a new turn may already have its own.
+      if (prev.reminder?.at !== at) return prev;
+      carriedOn = prev.nudgedTurnId === prev.turnId && prev.toolEvents.some((e) => e?.ts > at);
       return { ...prev, reminder: null };
     },
     options,
   );
-  if (!answered) return;
-  const carriedOn = ledger.toolEvents.some((e) => e?.ts > answered.at);
-  recordOutcome({ hook: 'NextStep', sessionId, about: answered.about, carriedOn }, cwd, options);
+  if (carriedOn !== undefined) recordOutcome({ hook: 'NextStep', sessionId, about, carriedOn }, cwd, options);
 }
 
 export async function suggestNextStep(event, { homeDir = homedir(), env = process.env, callJevImpl = callJev } = {}) {
@@ -125,8 +125,8 @@ export async function suggestNextStep(event, { homeDir = homedir(), env = proces
     now.turnOrigin === 'owner' && now.turnId === ledger.turnId && now.nudgedTurnId !== now.turnId && !hasRunningWork(event, now);
   if (!mayRemind(ledger)) return null;
 
-  // A review that still stands needs no guess. Naming the file counts as answering its finding.
-  const findings = openFindings(cwd, { homeDir, env }).filter((f) => !reply.includes(basename(String(f.file))));
+  // A review that still stands needs no guess.
+  const findings = openFindings(cwd, { homeDir, env });
   const step = findings.length > 0 ? null : findOpenStep(reply);
   const quote = step && (await askWhatIsOpen({ reply, step, ledger, cfg, callJevImpl, homeDir, env }));
   if (!quote && findings.length === 0) {

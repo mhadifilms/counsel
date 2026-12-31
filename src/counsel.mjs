@@ -611,7 +611,7 @@ export async function plan({
       timestamp: result.timestamp,
     })}\n`,
   );
-  recordOutcome({ hook: 'Plan', task, action: result.action, backend: 'jev', objections: result.findings.map(({ severity, title }) => ({ severity, title })) }, root);
+  recordOutcome({ hook: 'Plan', task, action: result.action, backend: 'jev', objections: result.findings.map(({ check, category, guidance }) => ({ check, category, guidance })) }, root);
   return result;
 }
 

@@ -237,8 +237,11 @@ test('End-to-end cache, budget, selective verifier integration, and MCP JSON-RPC
   assert.equal(calls, 1);
   const quick = await debate({ repo: dir, task: 'csv-2', goal: 'Add header option', proposal: 'Add header flag to export_csv', forceDebate: false, evaluate: mockEval });
   assert.equal(quick.fastPassed, true);
+  await plan({ repo: dir, task: 'csv-3', goal: 'Add header option', proposal: 'Write a second exporter', evaluate: async () => ({ ...(await mockEval({ questions: { why_clarity: 1 } })), answers: mockPlanAnswers({ reuse_existing: { type: 'choice', choice: 'likely_duplicates_existing', confidence: 0.95 } }) }) });
   const plans = readAuditRecords().filter((r) => r.hook === 'Plan' && r.repo === dir);
-  assert.deepEqual(plans.map((r) => [r.task, r.action]), [['csv-1', 'proceed'], ['csv-2', 'agreed']], 'one row per check, none for a cached answer');
+  assert.deepEqual(plans.map((r) => [r.task, r.action]), [['csv-1', 'proceed'], ['csv-2', 'agreed'], ['csv-3', 'reuse_existing']], 'one row per check, none for a cached answer');
+  assert.equal(plans[2].objections[0].category, 'reuse');
+  assert.ok(plans[2].objections[0].guidance);
 
   // 3. Diff triggers selective verifier ONLY when flagged
   writeFileSync(join(dir, 'export.py'), 'def export_csv(rows, header=None):\n    return ",".join(rows)\n');

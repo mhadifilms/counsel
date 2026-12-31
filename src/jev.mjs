@@ -288,7 +288,7 @@ export function outageNotice({ homeDir = homedir(), env = process.env } = {}) {
   let health = null;
   if (existsSync(file)) {
     changeHealth(file, (now) => {
-      if (!REFUSED.has(now?.status) || Date.now() - now.toldAt < 6 * 3_600_000) return now;
+      if (!REFUSED.has(now?.status) || now.pausedUntil <= Date.now() || Date.now() - now.toldAt < 6 * 3_600_000) return now;
       health = now;
       return { ...now, toldAt: Date.now() };
     });

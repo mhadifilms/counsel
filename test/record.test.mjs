@@ -5,10 +5,11 @@ import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { test } from 'node:test';
 import { diff } from '../src/counsel.mjs';
-import { appendAuditRecord, getAuditLogPath, getRecordPath, readAuditRecords, saveGlobalGuardConfig } from '../src/guard-config.mjs';
+import { appendAuditRecord, getAuditLogPath, getRecordPath, mutateSessionLedger, readAuditRecords, readSessionLedger, saveGlobalGuardConfig } from '../src/guard-config.mjs';
 import { hasCounselStateTamper, summarizeGuardStats } from '../src/guard.mjs';
 import { evaluateHookEvent } from '../src/hook.mjs';
 import { callLive, JevError, outageNotice } from '../src/jev.mjs';
+import { recordAnswer } from '../src/next-step.mjs';
 import { liveFlags, openFindings, whereIs } from '../src/record.mjs';
 import { buildVerifierPrompt } from '../src/verifier.mjs';
 
@@ -80,9 +81,7 @@ test('findings left standing are pushed at the end of the turn, until the code c
   assert.equal(openFindings(dir, opts).length, 1);
 
   await send('UserPromptSubmit', dir, { prompt: 'get this branch ready for a pull request' });
-  const done = { last_assistant_message: 'All set, the branch is ready for review.', jev: async () => assert.fail('no model needed') };
-  const explained = { ...done, last_assistant_message: 'a.js is right as it is, because the loop is inclusive.' };
-  assert.equal(await send('Stop', dir, explained), null, 'the agent already answers it');
+  const done = { last_assistant_message: 'Updated a.js, the branch is ready for review.', jev: async () => assert.fail('no model needed') };
   const out = await send('Stop', dir, done);
   assert.match(out.reason, /"Loses the last row" \(a\.js:1\)/);
   assert.doesNotMatch(out.reason, /Small thing/);
@@ -91,6 +90,10 @@ test('findings left standing are pushed at the end of the turn, until the code c
   await send('Stop', dir, { ...done, stop_hook_active: true });
   const reminders = readAuditRecords(opts).filter((r) => r.hook === 'NextStep');
   assert.deepEqual(reminders.map((r) => [r.about, r.carriedOn, r.branch]), [['review findings', true, 'feature']]);
+  await send('UserPromptSubmit', dir, { prompt: 'thanks, now write the release text' });
+  assert.equal(await send('Stop', dir, { ...done, last_assistant_message: 'Written.' }), null, 'one reminder per review');
+  await review(dir, 'CHANGES_NEEDED', [FINDING]);
+  assert.equal(openFindings(dir, opts).length, 1);
 
   writeFileSync(join(dir, 'a.js'), 'export const a = 3;\n');
   assert.deepEqual(openFindings(dir, opts), [], 'an uncommitted fix counts as a change');
@@ -140,8 +143,11 @@ test('an outage pauses live checks, tells the owner once, and ends by itself', a
   assert.equal(calls, 1, 'a refused key is not tried again for 10 minutes');
   assert.match(outageNotice(opts), /HTTP 402/);
   assert.equal(outageNotice(opts), '', 'only once in 6 hours');
-
   const saved = JSON.parse(readFileSync(health, 'utf8'));
+  writeFileSync(health, JSON.stringify({ ...saved, toldAt: 0, pausedUntil: Date.now() - 1 }));
+  assert.equal(outageNotice(opts), '', 'an old refusal may be over by now');
+  writeFileSync(health, JSON.stringify(saved));
+
   writeFileSync(health, JSON.stringify({ ...saved, pausedUntil: 0 }));
   assert.equal(await live(async () => 'back'), 'back');
   assert.equal(existsSync(health), false);
@@ -202,4 +208,14 @@ test('hooks running at the same moment lose nothing and repeat nothing', async (
   ]);
   assert.equal(JSON.parse(readFileSync(join(HOME, '.cache', 'counsel', 'health.json'), 'utf8')).failures, 12);
   assert.equal(readAuditRecords(opts).filter((r) => r.hook === 'NextStep').length, 1);
+});
+
+test('an ending from an older turn leaves the newer reminder alone', async () => {
+  reset();
+  saveGlobalGuardConfig({ mode: 'advise' }, opts);
+  const old = { at: '2026-01-01T00:00:00.000Z', about: 'open step' };
+  mutateSessionLedger('s1', (prev) => ({ ...prev, turnId: 't2', nudgedTurnId: 't2', reminder: { ...old, at: '2026-01-02T00:00:00.000Z' } }), opts);
+  recordAnswer('s1', { reminder: old }, HOME, opts);
+  assert.equal(readSessionLedger('s1', opts).reminder.at, '2026-01-02T00:00:00.000Z');
+  assert.equal(existsSync(getRecordPath(HOME, {})), false);
 });

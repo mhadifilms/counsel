@@ -67,9 +67,9 @@ export function recordOutcome(row, cwd, options) {
   appendAuditRecord({ ...row, ...whereIs(cwd) }, options);
 }
 
-/** Serious findings of the latest review, while the code is still exactly what was reviewed. */
+/** Serious findings of the latest review, while the code is still exactly what was reviewed and nobody was reminded yet. */
 export function openFindings(cwd, options) {
-  const last = branchRows(cwd, options).filter((row) => row.hook === 'Review').at(-1);
+  const last = branchRows(cwd, options).filter((row) => row.hook === 'Review' || row.about === 'review findings').at(-1);
   if (last?.action !== 'revise') return [];
   const serious = (last.findings || []).filter((f) => f.severity !== 'minor');
   return serious.length > 0 && last.state === workState(resolveRepoRoot(cwd)) ? serious : [];
