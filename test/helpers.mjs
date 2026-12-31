@@ -1,11 +1,10 @@
 /** Shared by the tests. Loading it gives the test file a home folder of its own, removed at the end. */
 import { execFileSync, spawn } from 'node:child_process';
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 
 export const HOME = realpathSync(mkdtempSync(resolve('.test-scratch-home-')));
 process.env.HOME = HOME;
-delete process.env.COUNSEL_REVIEWER;
 process.on('exit', () => rmSync(HOME, { recursive: true, force: true }));
 export const opts = { homeDir: HOME, env: {} };
 
@@ -55,11 +54,18 @@ export function makeBranch(options) {
   return repo;
 }
 
-/** A reviewer that answers this. What it was asked lands in `seen`. */
-export const reviewer = (answer, seen = {}) => async (question) => {
-  Object.assign(seen, { question });
-  return { executed: true, backend: 'claude', summary: '', findings: [], objections: [], ...answer };
-};
+/**
+ * A whole review: asks for the question, and gives this answer to it like a sub-agent would.
+ * What the sub-agent read lands in `seen.question`. `during` runs while it reads.
+ */
+export async function reviewed(ask, args, answer, { seen = {}, during } = {}) {
+  const asked = await ask(args);
+  if (asked.action !== 'ask_reviewer') return asked;
+  seen.question = readFileSync(/read the file (.+?) to the end/.exec(asked.prompt)[1], 'utf8');
+  await during?.();
+  const id = /"id":"(\w+)"/.exec(seen.question)[1];
+  return ask({ repo: args.repo, task: args.task, answer: JSON.stringify({ id, summary: '', findings: [], objections: [], ...answer }) });
+}
 export const PASS = { verdict: 'PASS' };
 export const FINDING = { severity: 'major', category: 'bug', file: 'a.js', line: 1, title: 'Loses the last row', trigger: 't', wrongOutcome: 'w', minimalFix: 'm' };
 

@@ -1,18 +1,21 @@
 /**
  * Counsel's two reviews: the plan before the code is written, and the code once it
- * is committed. Nothing waits for them. What they say is kept in .git/counsel.
+ * is committed. Each takes two calls: the first returns a question for a sub-agent of
+ * the calling agent, the second brings its answer. What they say is kept in .git/counsel.
  */
-import { mkdirSync, rmSync } from 'node:fs';
+import { rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { branchDiff, buildDiffContextGraph, discoverRepoDocs, findReuseCandidates, git, resolveDefaultBaseRef } from './discover.mjs';
 import { collectMisses, knownMisses } from './misses.mjs';
 import { liveFlags, recordOutcome, whereIs, workState } from './record.mjs';
 import { readJson, writeJson } from './store.mjs';
-import { reviewDiff, reviewPlan } from './verifier.mjs';
+import { buildPlanPrompt, buildReviewPrompt, handOver, settle, takeAnswer } from './reviewer.mjs';
 
 const MAX_ROUNDS = 3;
 /** More edits than this since the last full review, and a re-check of only the edits is no longer enough. */
 const FULL_AUDIT_AFTER_LINES = 200;
+/** GitHub gets this long to say what other reviewers found. Without an answer the next review asks again. */
+const GITHUB_MS = 4000;
 
 const ask = (root, ...args) => git(root, args, { allowFail: true }).trim();
 const commitOf = (root, ref) => ask(root, 'rev-parse', '--verify', '--quiet', '--end-of-options', `${ref}^{commit}`);
@@ -54,12 +57,12 @@ export function discover({ repo = '.', query, targetFiles = [] }) {
 }
 
 /** One round about the plan. Agreement saves the goal and the plan for the review of the code. */
-export async function debate({ repo = '.', task = 'default', goal = '', proposal = '', rebuttal = '', decisions = [], targetFiles = [], verifier = 'auto', reset = false, runReviewer = reviewPlan }) {
+export async function debate({ repo = '.', task = 'default', goal = '', proposal = '', rebuttal = '', decisions = [], targetFiles = [], reset = false, answer = '' }) {
   const root = rootOf(repo);
   const dir = taskDir(root, task);
   const file = join(dir, 'debate.json');
   const contractPath = join(dir, 'contract.json');
-  if (reset) for (const name of ['debate.json', 'contract.json', 'prepr-rounds.json']) rmSync(join(dir, name), { force: true });
+  if (reset) for (const name of ['debate.json', 'contract.json', 'prepr-rounds.json', 'plan-waiting.json', 'review-waiting.json']) rmSync(join(dir, name), { force: true });
   const saved = readJson(file) || {};
   const priorRounds = saved.rounds || [];
   const last = priorRounds.at(-1);
@@ -69,6 +72,8 @@ export async function debate({ repo = '.', task = 'default', goal = '', proposal
   if (saved.status === 'escalated' || priorRounds.length >= MAX_ROUNDS) {
     return { stage: 'debate', task, round: last.round, action: 'escalate_human', summary: last.summary, objections: last.objections, humanQuestion: last.humanQuestion || undefined, detail: 'This debate is over. Ask the owner, or pass reset: true to start over.' };
   }
+
+  if (answer) return debated({ root, dir, file, contractPath, task, priorRounds, reply: answer });
 
   const round = priorRounds.length + 1;
   const about = {
@@ -81,42 +86,43 @@ export async function debate({ repo = '.', task = 'default', goal = '', proposal
   if (!about.proposal) throw new Error('A debate needs a concrete proposal.');
   if (round > 1 && !proposal.trim() && !rebuttal.trim()) throw new Error('The next round needs a changed proposal, or a rebuttal with evidence.');
 
-  const reuseCandidates = findReuseCandidates({ repoRoot: root, query: `${about.goal} ${about.proposal}`, excludeFiles: about.targetFiles, maxResults: 8 });
-  const review = await runReviewer({
-    repoRoot: root,
-    verifier,
+  const question = buildPlanPrompt({
     ...about,
     rebuttal: rebuttal.trim(),
-    reuseCandidates,
+    reuseCandidates: findReuseCandidates({ repoRoot: root, query: `${about.goal} ${about.proposal}`, excludeFiles: about.targetFiles, maxResults: 8 }),
     repoDocs: discoverRepoDocs(root, about.targetFiles),
     priorRounds,
     round,
     maxRounds: MAX_ROUNDS,
   });
-  if (!review.executed) return { stage: 'debate', task, round, action: 'verifier_unavailable', backend: review.backend, error: review.error, reuseCandidates };
+  return { stage: 'debate', task, round, ...handOver(dir, 'plan', question, { root, round, about, rebuttal: rebuttal.trim() }, { tool: 'counsel_debate' }) };
+}
 
-  const objections = review.objections || [];
+/** The reviewer's answer about the plan. */
+function debated({ root, dir, file, contractPath, task, priorRounds, reply }) {
+  const { about: { round, about, rebuttal }, answer } = takeAnswer(dir, 'plan', reply);
+  const { verdict, summary, objections, humanQuestion = '' } = answer;
   let action = 'revise';
   let detail = 'Change the proposal, or answer each objection id with evidence, then call counsel_debate again with the same task.';
-  if (review.verdict === 'AGREED' || (review.verdict === 'CHALLENGE' && objections.length === 0)) {
+  if (verdict === 'AGREED' || (verdict === 'CHALLENGE' && objections.length === 0)) {
     action = 'agreed';
     detail = undefined;
-  } else if (review.verdict === 'ESCALATE_HUMAN' || round >= MAX_ROUNDS) {
+  } else if (verdict === 'ESCALATE_HUMAN' || round >= MAX_ROUNDS) {
     action = 'escalate_human';
-    detail = review.humanQuestion || `No agreement after ${MAX_ROUNDS} rounds. Show the owner both positions, briefly.`;
+    detail = humanQuestion || `No agreement after ${MAX_ROUNDS} rounds. Show the owner both positions, briefly.`;
   }
-  const { verdict, summary = '', humanQuestion = '', backend, latencyMs } = review;
   const timestamp = new Date().toISOString();
   const status = { agreed: 'agreed', escalate_human: 'escalated', revise: 'in_progress' }[action];
   if (action === 'agreed') {
-    writeJson(contractPath, { task, goal: about.goal, agreedPlan: about.proposal, decisions: about.decisions, targetFiles: about.targetFiles, status: 'agreed', agreedBy: backend, rounds: round, updatedAt: timestamp });
+    writeJson(contractPath, { task, goal: about.goal, agreedPlan: about.proposal, decisions: about.decisions, targetFiles: about.targetFiles, status: 'agreed', rounds: round, updatedAt: timestamp });
   }
   // Last, so an agreement is never on file without its contract.
-  writeJson(file, { task, ...about, status, rounds: [...priorRounds, { round, proposal: about.proposal, rebuttal: rebuttal.trim(), verdict, summary, objections, humanQuestion, backend, timestamp }] });
-  recordOutcome({ hook: 'Plan', task, round, action, backend, objections: objections.map(({ severity, title }) => ({ severity, title })) }, root);
+  writeJson(file, { task, ...about, status, rounds: [...priorRounds, { round, proposal: about.proposal, rebuttal, verdict, summary, objections, humanQuestion, timestamp }] });
+  settle(dir, 'plan');
+  recordOutcome({ hook: 'Plan', task, round, action, objections: objections.map(({ severity, title }) => ({ severity, title })) }, root);
   return {
-    stage: 'debate', task, round, remainingRounds: MAX_ROUNDS - round, action, backend, fallbackFrom: review.fallbackFrom, latencyMs, summary, objections,
-    humanQuestion: humanQuestion || undefined, detail, agreedPlan: action === 'agreed' ? about.proposal : undefined, contractPath: action === 'agreed' ? contractPath : undefined, reuseCandidates,
+    stage: 'debate', task, round, remainingRounds: MAX_ROUNDS - round, action, summary, objections,
+    humanQuestion: humanQuestion || undefined, detail, agreedPlan: action === 'agreed' ? about.proposal : undefined, contractPath: action === 'agreed' ? contractPath : undefined,
   };
 }
 
@@ -152,7 +158,8 @@ function changedLines(root, sha, files, until = 'HEAD') {
 }
 
 /** The review of the code: goal and plan against what this branch commits. */
-export async function diff({ repo = '.', task = 'default', goal = '', planText = '', decisions = [], base = null, range = null, mode = null, rebuttal = '', verifier = 'auto', runReviewer = reviewDiff }) {
+export async function diff({ repo = '.', task = 'default', goal = '', planText = '', decisions = [], base = null, range = null, mode = null, rebuttal = '', answer = '' }) {
+  if (answer) return reviewed({ root: rootOf(repo), task, reply: answer });
   if (range || mode === 'staged') throw new Error('Counsel reviews all committed work of a branch. Commit your changes, then pass base, for example base: "origin/main".');
   const root = rootOf(repo);
   // Read once, before the diff: a commit made during the review was not reviewed.
@@ -172,14 +179,11 @@ export async function diff({ repo = '.', task = 'default', goal = '', planText =
   if (!context.cleanDiff.trim()) return { ...about, action: 'proceed', detail: `Only generated files changed (${context.noiseFiles.length}).`, uncommitted };
 
   const dir = taskDir(root, task);
-  mkdirSync(dir, { recursive: true, mode: 0o700 });
   const saved = readJson(join(dir, 'contract.json'));
   const contract = saved?.status === 'agreed' ? saved : null;
-  const roundsPath = join(dir, 'prepr-rounds.json');
-  const savedRounds = readJson(roundsPath) || [];
   // A detached checkout has no branch name, only a commit that changes every time.
   const branch = whereIs(root)?.branch.replace(/^[0-9a-f]{40,64}$/, 'detached');
-  const priorRounds = savedRounds.filter((r) => !r.branch || r.branch === branch);
+  const { priorRounds } = roundsOf(dir, branch);
   const last = priorRounds.findLast((r) => r.headSha);
   const round = (priorRounds.at(-1)?.round || 0) + 1;
 
@@ -187,19 +191,12 @@ export async function diff({ repo = '.', task = 'default', goal = '', planText =
   const files = [...new Set([...(last?.files || []), ...context.sourceFiles])];
   const moved = last && last.headSha !== head;
   const incrementalDiff = moved && commitOf(root, last.headSha) ? git(root, ['--literal-pathspecs', 'diff', last.headSha, head, '--', ...files], { allowFail: true }) : '';
-  // One full review misses about half of what a second fresh look finds, so the first round of fixes gets one too.
-  const secondLook = moved && last.fullAudits === 1 && last.verdict !== 'PASS';
   // When the starting point moved under a file of this branch, a re-check could miss that a merge dropped work of others: the file itself did not change.
   const startMoved = last && changedLines(root, last.from, context.sourceFiles, from) > 0;
-  const fullAudit = !last?.fullAuditSha || secondLook || startMoved || changedLines(root, last.fullAuditSha, files) > FULL_AUDIT_AFTER_LINES;
+  const fullAudit = !last?.fullAuditSha || startMoved || changedLines(root, last.fullAuditSha, files) > FULL_AUDIT_AFTER_LINES;
 
-  // GitHub answers while the reviewer reads and is cut off after that, so it never adds waiting time. The next review sees what is new.
-  const reviewing = new AbortController();
-  const pastMisses = knownMisses(root).slice(-10);
-  const collecting = collectMisses(root, { signal: reviewing.signal }).catch(() => null);
-  const review = await runReviewer({
-    repoRoot: root,
-    verifier,
+  const missesCheckedAt = (await collectMisses(root, { signal: AbortSignal.timeout(GITHUB_MS) }).catch(() => null))?.checkedAt;
+  const question = buildReviewPrompt({
     goal: goal.trim() || contract?.goal || ask(root, 'log', '-1', '--format=%s', head),
     originalGoal: contract?.goal || '',
     planText: planText.trim() || contract?.agreedPlan || '',
@@ -213,32 +210,44 @@ export async function diff({ repo = '.', task = 'default', goal = '', planText =
     priorRounds,
     fullAudit,
     liveFlags: liveFlags(root),
-    pastMisses,
+    pastMisses: knownMisses(root).slice(-10),
   });
-  reviewing.abort();
-  const missesCheckedAt = (await collecting)?.checkedAt;
-  if (!review.executed) return { ...about, action: 'verify_failed', backend: review.backend, error: review.error, uncommitted };
-
-  const findings = Array.isArray(review.findings) ? review.findings : [];
-  // Anything but a clear answer is not a pass.
-  const onlyMinor = review.verdict === 'CHANGES_NEEDED' && findings.length > 0 && findings.every((f) => f?.severity === 'minor');
-  const verdict = onlyMinor ? 'PASS' : review.verdict;
-  const action = { PASS: 'proceed', CHANGES_NEEDED: 'revise' }[verdict] || 'verify_failed';
-  const { summary = '', backend, latencyMs, fallbackFrom } = review;
-  const thisRound = {
-    round, from, headSha: head, branch, files, fullAuditSha: fullAudit ? head : last.fullAuditSha, fullAudits: (last?.fullAudits || 0) + (fullAudit ? 1 : 0),
-    verdict: review.verdict, summary, findings, rebuttal: rebuttal.trim(), backend, timestamp: new Date().toISOString(),
+  const waiting = {
+    root, about, whole, uncommitted, state, missesCheckedAt, contractUsed: Boolean(contract),
+    thisRound: { round, from, headSha: head, branch, files, fullAuditSha: fullAudit ? head : last.fullAuditSha, rebuttal: rebuttal.trim() },
   };
-  // What a later review builds on must have answered, and seen the whole branch.
-  if (whole && action !== 'verify_failed') writeJson(roundsPath, [...savedRounds.filter((r) => !priorRounds.includes(r)), ...[...priorRounds, thisRound].slice(-5)]);
+  return { ...about, round, uncommitted, ...handOver(dir, 'review', question, waiting, { tool: 'counsel_diff' }) };
+}
+
+/** Earlier rounds about this branch, and those about other branches with the same task. */
+function roundsOf(dir, branch) {
+  const saved = readJson(join(dir, 'prepr-rounds.json')) || [];
+  const mine = (r) => !r.branch || r.branch === branch;
+  return { priorRounds: saved.filter(mine), others: saved.filter((r) => !mine(r)) };
+}
+
+/** The reviewer's answer about the code. It counts for the commit that was read, also when there are newer ones now. */
+function reviewed({ root, task, reply }) {
+  const dir = taskDir(root, task);
+  const { about: { about, whole, uncommitted, state, missesCheckedAt, contractUsed, thisRound }, answer } = takeAnswer(dir, 'review', reply);
+  const { verdict, summary, findings } = answer;
+  const { round, headSha } = thisRound;
+  // Small remarks alone are no reason to send it back. A "no" without a reason is, and so is a "yes" with a serious finding.
+  const serious = findings.some((f) => f.severity !== 'minor');
+  const action = serious || (verdict !== 'PASS' && findings.length === 0) ? 'revise' : 'proceed';
+  // What a later review builds on must have seen the whole branch.
+  if (whole) {
+    const { priorRounds, others } = roundsOf(dir, thisRound.branch);
+    writeJson(join(dir, 'prepr-rounds.json'), [...others, ...[...priorRounds, { ...thisRound, verdict, summary, findings, timestamp: new Date().toISOString() }].slice(-5)]);
+  }
+  settle(dir, 'review');
   recordOutcome(
-    { hook: 'Review', task, prePr: whole, action, backend, commit: head, missesCheckedAt, state, findings: findings.map(({ severity, category, file, line, title }) => ({ severity, category, file, line, title })) },
+    { hook: 'Review', task, prePr: whole, action, commit: headSha, missesCheckedAt, state, findings: findings.map(({ severity, category, file, line, title }) => ({ severity, category, file, line, title })) },
     root,
   );
   return {
     ...about, round, action,
     detail: whole ? undefined : `This read only a part of the branch. For all of it, start at ${reviewBase(root) || 'the first commit (leave base out)'}.`,
-    uncommitted, contractUsed: Boolean(contract), backend, fallbackFrom, latencyMs, summary, findings,
-    context: { files: context.sourceFiles, generatedFilesLeftOut: context.noiseFiles, siblingRegistries: context.siblingRegistries.map((r) => `${r.path}:${r.lineRange} (missing ${r.addedIdentifier})`) },
+    uncommitted, contractUsed, summary, findings,
   };
 }

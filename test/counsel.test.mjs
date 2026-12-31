@@ -1,15 +1,16 @@
 import assert from 'node:assert/strict';
-import { chmodSync, existsSync, readFileSync } from 'node:fs';
+import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { test } from 'node:test';
 import { gunzipSync } from 'node:zlib';
 import { debate, diff, discover } from '../src/counsel.mjs';
 import { buildDiffContextGraph, findReuseCandidates } from '../src/discover.mjs';
 import { callJev, validateJevResponse } from '../src/jev.mjs';
-import { buildPlanPrompt, buildReviewPrompt } from '../src/verifier.mjs';
-import { FINDING, folder, HOME, makeBranch, makeRepo, PASS, put, reviewer, run } from './helpers.mjs';
+import { buildPlanPrompt, buildReviewPrompt } from '../src/reviewer.mjs';
+import { FINDING, folder, HOME, makeBranch, makeRepo, PASS, put, reviewed, run } from './helpers.mjs';
 
-const review = (dir, answer = PASS, more = {}, seen = {}) => diff({ repo: dir, task: 'feature', goal: 'g', runReviewer: reviewer(answer, seen), ...more });
+const review = (dir, answer = PASS, more = {}, seen = {}) => reviewed(diff, { repo: dir, task: 'feature', goal: 'g', ...more }, answer, { seen });
+const argue = (args, answer, seen = {}) => reviewed(debate, args, answer, { seen });
 
 test('an answer of the wrong shape is refused', () => {
   const questions = { risk: { type: 'choice', criteria: { fine: {}, bad: {} } }, level: { type: 'score', criteria: ['a', 'b'] }, ok: { type: 'noul' } };
@@ -72,57 +73,55 @@ test('a plan is argued about until both agree, and the agreement is kept', async
   const { dir } = makeRepo();
   const contract = join(dir, '.git/counsel/csv/contract.json');
   const seen = {};
-  const round = (answer, more) => debate({ repo: dir, task: 'csv', runReviewer: reviewer(answer, seen), ...more });
+  const round = (answer, more) => argue({ repo: dir, task: 'csv', ...more }, answer, seen);
   const first = await round(CHALLENGE, { goal: 'Export the table', proposal: 'Write a new class', decisions: ['Owner: must work offline'] });
   assert.deepEqual([first.action, first.round, first.remainingRounds, first.objections.length, existsSync(contract)], ['revise', 1, 2, 1, false]);
   await assert.rejects(round(PASS), /changed proposal, or a rebuttal/);
 
   const second = await round({ verdict: 'AGREED' }, { proposal: 'Use write_csv', rebuttal: 'obj-1: done' });
-  assert.deepEqual([second.action, seen.question.goal, seen.question.priorRounds.length, seen.question.rebuttal], ['agreed', 'Export the table', 1, 'obj-1: done']);
+  assert.equal(second.action, 'agreed');
+  for (const part of [/Stated Goal\nExport the table/, /Exists already/, /obj-1: done/, /Current Proposal \(Round 2\)\nUse write_csv/]) assert.match(seen.question, part);
   const saved = JSON.parse(readFileSync(contract, 'utf8'));
   assert.deepEqual([saved.goal, saved.agreedPlan, saved.decisions], ['Export the table', 'Use write_csv', [{ source: 'Owner', text: 'must work offline' }]]);
 
-  const never = async () => assert.fail('the debate is over');
-  const again = await debate({ repo: dir, task: 'csv', proposal: 'Something else', runReviewer: never });
+  const again = await debate({ repo: dir, task: 'csv', proposal: 'Something else' });
   assert.deepEqual([again.action, again.agreedPlan], ['agreed', 'Use write_csv']);
   assert.equal((await round(CHALLENGE, { goal: 'New goal', proposal: 'p', reset: true })).round, 1);
   assert.equal(existsSync(contract), false, 'starting over drops the old agreement');
 });
 
-test('a debate ends with the owner after three rounds, and a missing reviewer never agrees', async () => {
+test('a debate ends with the owner after three rounds, and an unclear answer never agrees', async () => {
   const { dir } = makeRepo();
-  const round = (answer) => debate({ repo: dir, task: 't', goal: 'g', proposal: 'p', runReviewer: reviewer(answer) });
-  assert.equal((await round({ executed: false, error: 'no login' })).action, 'verifier_unavailable');
+  const round = (answer) => argue({ repo: dir, task: 't', goal: 'g', proposal: 'p', rebuttal: 'r' }, answer);
+  await assert.rejects(round({ verdict: 'FINE' }), /nothing was reviewed/);
   assert.deepEqual([(await round(CHALLENGE)).action, (await round(CHALLENGE)).action, (await round(CHALLENGE)).action], ['revise', 'revise', 'escalate_human']);
   const late = await round({ verdict: 'AGREED' });
   assert.deepEqual([late.action, late.objections.length], ['escalate_human', 1]);
-  assert.equal((await debate({ repo: dir, task: 'ask', goal: 'g', proposal: 'p', runReviewer: reviewer({ verdict: 'ESCALATE_HUMAN', humanQuestion: 'A or B?' }) })).detail, 'A or B?');
+  assert.equal((await argue({ repo: dir, task: 'ask', goal: 'g', proposal: 'p' }, { verdict: 'ESCALATE_HUMAN', humanQuestion: 'A or B?' })).detail, 'A or B?');
   await assert.rejects(debate({ repo: dir, task: 'x', proposal: 'p' }), /needs the goal/);
   await assert.rejects(debate({ repo: '/', goal: 'g', proposal: 'p' }), /Not a Git repository/);
 });
 
 test('a review gets the agreed goal and plan, and what was said before', async () => {
   const { dir, head } = makeBranch();
-  await debate({ repo: dir, task: 'feature', goal: 'Return 2', proposal: 'Change a', decisions: [{ source: 'Owner', text: 'Keep the name' }], runReviewer: reviewer({ verdict: 'AGREED' }) });
+  await argue({ repo: dir, task: 'feature', goal: 'Return 2', proposal: 'Change a', decisions: [{ source: 'Owner', text: 'Keep the name' }] }, { verdict: 'AGREED' });
   const seen = {};
   const sentBack = await review(dir, { verdict: 'CHANGES_NEEDED', findings: [FINDING] }, { goal: '' }, seen);
   assert.deepEqual([sentBack.action, sentBack.contractUsed], ['revise', true]);
-  const { originalGoal, planText, decisions, diff: read } = seen.question;
-  assert.deepEqual([originalGoal, planText, decisions.length], ['Return 2', 'Change a', 1]);
-  assert.match(read, /\+export const a = 2/);
+  for (const part of [/Stated Goal\nReturn 2/, /Agreed Plan .*\nChange a/, /\[Owner\] Keep the name/, /\+export const a = 2/]) assert.match(seen.question, part);
 
   const passed = await review(dir, PASS, { goal: '', rebuttal: 'not a bug' }, seen);
   assert.deepEqual([passed.action, passed.detail, passed.round, passed.reviewed], ['proceed', undefined, 2, `origin/main...${head.slice(0, 8)}`]);
-  assert.deepEqual([seen.question.priorRounds.length, seen.question.rebuttal], [1, 'not a bug']);
+  assert.match(seen.question, /Prior Pre-PR Round 1[\s\S]*Loses the last row[\s\S]*not a bug/);
 });
 
 test('only a clear pass is a pass', async () => {
   const { dir } = makeBranch();
   const result = async (answer) => (await review(dir, answer)).action;
-  assert.equal(await result({ executed: false, error: 'usage limit' }), 'verify_failed');
   assert.equal(await result({ verdict: 'CHANGES_NEEDED', findings: [] }), 'revise', 'it says no without saying why');
-  assert.equal(await result({ verdict: 'CHANGES_NEEDED', findings: null }), 'revise');
-  assert.equal(await result({ verdict: 'ERROR' }), 'verify_failed');
+  assert.equal(await result({ verdict: 'PASS', findings: [FINDING] }), 'revise', 'a serious finding counts, whatever the verdict says');
+  for (const unclear of [{ verdict: 'CHANGES_NEEDED', findings: null }, { verdict: 'ERROR' }, { ...PASS, id: 'other' }]) await assert.rejects(result(unclear), /nothing was reviewed|another question/);
+  await assert.rejects(diff({ repo: dir, task: 'feature', answer: 'I could not read the file.' }), /nothing was reviewed/);
   assert.equal(await result({ verdict: 'CHANGES_NEEDED', findings: [{ ...FINDING, severity: 'minor' }] }), 'proceed', 'small remarks are no reason to send it back');
 });
 
@@ -132,7 +131,7 @@ test('the result says what was not reviewed', async () => {
   const seen = {};
   const result = await review(dir, PASS, { mode: 'working' }, seen);
   assert.match(result.uncommitted, /Commit them first/);
-  assert.doesNotMatch(seen.question.diff, /b\.js/);
+  assert.doesNotMatch(seen.question, /b\.js/);
   assert.equal(result.detail, undefined, 'the commit itself was read in full');
   git('switch', '-q', 'main');
   assert.deepEqual([(await review(dir)).action, (await review(dir)).detail], ['empty', 'Uncommitted changes were not reviewed. Commit them first.']);
@@ -148,7 +147,7 @@ test('a review that starts too late says so', async () => {
   assert.match(late.detail, /only a part of the branch[\s\S]*start at origin\/main/);
   const seen = {};
   assert.equal((await review(dir, PASS, { base: 'origin/main' }, seen)).detail, undefined);
-  assert.deepEqual([seen.question.fullAudit, seen.question.priorRounds], [true, []], 'nothing is built on the short one');
+  assert.doesNotMatch(seen.question, /Prior Pre-PR/, 'nothing is built on the short one');
 
   const alone = makeRepo();
   alone.commit({ 'a.js': '2' });
@@ -156,14 +155,14 @@ test('a review that starts too late says so', async () => {
   assert.match((await review(alone.dir, PASS, { base: 'HEAD~1' })).detail, /start at the first commit/, 'nothing was ever published, so all of it is new');
   const all = await review(alone.dir, PASS, {}, seen);
   assert.deepEqual([all.detail, all.reviewed.split('...')[0]], [undefined, 'everything']);
-  assert.match(seen.question.diff, /export const a = 1|\+3/, 'the first commit is read too');
+  assert.match(seen.question, /export const a = 1|\+3/, 'the first commit is read too');
 });
 
 test('only generated files: no reviewer is needed', async () => {
   const { dir, git, commit } = makeRepo({ remote: true });
   git('switch', '-qc', 'lock');
   commit({ 'package-lock.json': '{"a":1}' });
-  const result = await diff({ repo: dir, runReviewer: async () => assert.fail('nothing to read') });
+  const result = await diff({ repo: dir });
   assert.equal(result.action, 'proceed');
 });
 
@@ -178,37 +177,38 @@ test('the reviewer is told how to look, and how to re-check', () => {
   for (const part of [/Round 2\/3/, /Exists already/, /changed/]) assert.match(plan, part);
 });
 
-/** A folder with stand-ins for the reviewers' programs, and this Node. */
-function programs(scripts) {
-  const dir = folder('programs');
-  for (const [name, script] of Object.entries(scripts)) {
-    put(dir, { [`${name}.mjs`]: script, [name]: `#!/bin/sh\nexec "${process.execPath}" "${join(dir, name)}.mjs" "$@"\n` });
-    chmodSync(join(dir, name), 0o755);
-  }
-  return dir;
-}
-const cli = async (args, { path = '', input = '' } = {}) => {
-  const { status, stdout, stderr } = await run(process.execPath, [resolve('bin/counsel.mjs'), ...args], { input, env: { ...process.env, PATH: `${path}:${process.env.PATH}` } });
+const cli = async (args, { input = '' } = {}) => {
+  const { status, stdout, stderr } = await run(process.execPath, [resolve('bin/counsel.mjs'), ...args], { input });
   return { status, stderr, out: stdout.startsWith('{') && !stdout.startsWith('{"jsonrpc') ? JSON.parse(stdout) : stdout };
 };
 
-test('the command line runs a real reviewer process, and moves to the next one when the first fails', async () => {
+test('the command line asks for a sub-agent and takes its reply, as text or as a file', async () => {
   const { dir } = makeBranch();
-  const path = programs({
-    claude: "console.log(JSON.stringify({ is_error: true, api_error: 'usage_limit_reached', result: 'Weekly limit' })); process.exit(1);",
-    codex: `import { writeFileSync } from 'node:fs';
-      let prompt = ''; for await (const c of process.stdin) prompt += c;
-      const ok = process.env.COUNSEL_REVIEWER === '1' && prompt.includes('+export const a = 2') && process.argv.includes('read-only');
-      writeFileSync(process.argv[process.argv.indexOf('--output-last-message') + 1], 'Here it is: ' + JSON.stringify({ verdict: ok ? 'PASS' : 'CHANGES_NEEDED', summary: 'read', findings: [] }));`,
-  });
-  const passed = await cli(['diff', '--repo', dir, '--task', 'feature', '--goal', 'g', '--pre-pr'], { path });
-  assert.equal(passed.status, 0, passed.stderr);
-  assert.deepEqual([passed.out.action, passed.out.backend], ['proceed', 'codex']);
-  assert.match(passed.out.fallbackFrom[0].error, /usage_limit_reached.*Weekly limit/);
+  const args = ['diff', '--repo', dir, '--task', 'feature'];
+  const start = async () => {
+    const asked = await cli([...args, '--goal', 'g', '--pre-pr']);
+    assert.deepEqual([asked.status, asked.out.action], [2, 'ask_reviewer'], asked.stderr);
+    return /"id":"(\w+)"/.exec(readFileSync(join(dir, '.git/counsel/feature/review.md'), 'utf8'))[1];
+  };
+  const reply = JSON.stringify({ id: await start(), verdict: 'PASS', summary: 'read', findings: [] });
+  const passed = await cli([...args, '--answer', reply]);
+  assert.deepEqual([passed.status, passed.out.action, passed.out.summary], [0, 'proceed', 'read'], passed.stderr);
+  const twice = await cli([...args, '--answer', reply]);
+  assert.deepEqual([twice.status, /Nothing is waiting/.test(twice.stderr)], [1, true]);
 
-  const failed = await cli(['diff', '--repo', dir, '--verifier', 'claude'], { path });
-  assert.deepEqual([failed.status, failed.out.action], [2, 'verify_failed']);
-  assert.match((await cli(['diff', '--repo', dir, '--verifier', 'gemini'], { path })).out.error, /Unknown reviewer/);
+  const file = join(folder(), 'reply.txt');
+  writeFileSync(file, `I read {all} of it:\n\`\`\`json\n${JSON.stringify({ id: await start(), verdict: 'CHANGES_NEEDED', findings: [FINDING] })}\n\`\`\`\n`);
+  const back = await cli([...args, '--answer', file]);
+  assert.deepEqual([back.status, back.out.action, back.out.findings.length], [2, 'revise', 1], back.stderr);
+});
+
+test('the reviewer is a sub-agent on the model of the chat, unless the owner set another', async () => {
+  const { dir } = makeBranch();
+  const ask = () => diff({ repo: dir, task: 'feature' });
+  assert.match((await ask()).detail, /seen nothing of this chat, on this chat's own model/);
+  put(HOME, { '.config/counsel/config.json': '{"reviewModel":"small-one"}' });
+  assert.match((await ask()).detail, /on the model "small-one"/);
+  rmSync(join(HOME, '.config/counsel/config.json'));
 });
 
 test('the command line explains itself, and counts what Counsel did', async () => {

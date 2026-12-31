@@ -10,12 +10,13 @@ import { recordAnswer, suggestNextStep } from '../src/next-step.mjs';
 import { liveFlags, openFindings, recordOutcome, whereIs } from '../src/record.mjs';
 import { changeSession, readSession, recordPrompt, recordResult } from '../src/session.mjs';
 import { addToRecord, logCall, logPath, parseRows, recordPath } from '../src/store.mjs';
-import { buildReviewPrompt } from '../src/verifier.mjs';
-import { FINDING, folder, HOME, makeBranch, opts, reviewer, run } from './helpers.mjs';
+import { FINDING, folder, HOME, makeBranch, opts, reviewed, run } from './helpers.mjs';
 
 const reset = () => ['.config', '.cache'].forEach((dir) => rmSync(join(HOME, dir), { recursive: true, force: true }));
 const rows = () => (existsSync(recordPath(HOME)) ? parseRows(readFileSync(recordPath(HOME), 'utf8')) : []);
-const review = (dir, verdict, findings, seen = {}, more = {}) => diff({ repo: dir, task: 'feature', goal: 'g', base: 'main', runReviewer: reviewer({ verdict, findings }, seen), ...more });
+const review = (dir, verdict, findings, seen = {}, during) => reviewed(diff, { repo: dir, task: 'feature', goal: 'g', base: 'main' }, { verdict, findings }, { seen, during });
+const isFull = (seen) => seen.question.startsWith('# Pre-PR Fresh-Context Audit');
+const roundsIn = (seen) => seen.question.match(/### Prior Pre-PR Round/g)?.length || 0;
 const OPEN = { answers: Object.fromEntries(Object.entries({ offer: 0.98, left: 0.8, plain: 0.9, owner: 0.2, waiting: 0.1 }).map(([k, v]) => [k, { type: 'noul', noul: v }])) };
 const say = (cwd, prompt) => recordPrompt({ session_id: 's1', cwd, prompt }, opts);
 const stop = (cwd, last_assistant_message, more = {}, callModel = async () => OPEN) => suggestNextStep({ session_id: 's1', cwd, last_assistant_message, ...more }, { ...opts, callModel });
@@ -77,7 +78,7 @@ test('findings left standing are pushed at the end of the turn, until the code c
   assert.deepEqual(openFindings(dir, opts), []);
   commit({ 'a.js': 'export const a = 4;\n' });
   const fresh = join(dir, 'new.js');
-  await diff({ repo: dir, task: 'feature', runReviewer: async (q) => (writeFileSync(fresh, 'fixed'), reviewer({ verdict: 'CHANGES_NEEDED', findings: [FINDING] })(q)) });
+  await review(dir, 'CHANGES_NEEDED', [FINDING], {}, () => writeFileSync(fresh, 'fixed'));
   assert.deepEqual(openFindings(dir, opts), [], 'the code changed while the reviewer was reading');
   await review(dir, 'CHANGES_NEEDED', [FINDING]);
   assert.equal(openFindings(dir, opts).length, 1);
@@ -95,7 +96,7 @@ test('what the live checks flagged on this branch reaches the reviewer', async (
   assert.equal(liveFlags(dir, opts).length, 1);
   const seen = {};
   await review(dir, 'PASS', [], seen);
-  assert.match(buildReviewPrompt(seen.question), /Flagged While This Was Built[\s\S]*test_or_eval_weakening: sed -i/);
+  assert.match(seen.question, /Flagged While This Was Built[\s\S]*test_or_eval_weakening: sed -i/);
 });
 
 test('an outage pauses live checks, tells the owner once, and ends by itself', async () => {
@@ -228,7 +229,7 @@ test('bugs other reviewers found on passed commits are recorded once and shown t
 
   const seen = {};
   await review(dir, 'PASS', [], seen);
-  assert.match(buildReviewPrompt(seen.question), /Missed Here Before[\s\S]*- a\.js: Old rows stop opening/);
+  assert.match(seen.question, /Missed Here Before[\s\S]*- a\.js: Old rows stop opening/);
 });
 
 test('a big change, a removed file or another branch gets a full audit again', async () => {
@@ -237,22 +238,21 @@ test('a big change, a removed file or another branch gets a full audit again', a
   const seen = {};
   const pass = () => review(dir, 'PASS', [], seen);
   await pass();
-  assert.equal(seen.question.fullAudit, true);
+  assert.equal(isFull(seen), true);
   commit({ 'big.js': 'export const big = 1;\n'.repeat(250) });
   await pass();
   git('rm', '-q', 'big.js');
   commit({ 'a.js': 'export const a = 6;\n' }, 'take it out again');
   await pass();
-  assert.equal(seen.question.fullAudit, true, 'a removed file is a big change too');
-  assert.match(seen.question.incrementalDiff, /big\.js/);
+  assert.equal(isFull(seen), true, 'a removed file is a big change too');
 
   git('switch', '-qc', 'second', 'main');
   commit({ 'a.js': 'export const a = 7;\n' });
   await pass();
-  assert.deepEqual([seen.question.fullAudit, seen.question.priorRounds.length], [true, 0]);
+  assert.deepEqual([isFull(seen), roundsIn(seen)], [true, 0]);
   git('switch', '-q', 'feature');
   await pass();
-  assert.equal(seen.question.priorRounds.length, 3, 'work on another branch erases nothing here');
+  assert.equal(roundsIn(seen), 3, 'work on another branch erases nothing here');
 });
 
 test('no commit is hidden from the next review', async () => {
@@ -262,17 +262,16 @@ test('no commit is hidden from the next review', async () => {
   await review(dir, 'PASS', [], seen);
   commit({ 'é [id].js': 'export const unseen = 1;\n' }, 'nobody reviewed this yet');
   await review(dir, 'PASS', [], seen);
-  assert.equal(seen.question.prevRoundHeadSha, head);
-  assert.match(seen.question.incrementalDiff, /é \[id\]\.js[\s\S]*unseen|unseen/);
+  assert.ok(seen.question.includes(`(${head.slice(0, 8)}..HEAD)`));
+  assert.match(seen.question, /é \[id\]\.js[\s\S]*unseen|unseen/);
 
   const reviewed = commit({ 'a.js': 'export const a = 8;\n' });
-  const during = async (question) => (git('commit', '-q', '--allow-empty', '-m', 'made during the review'), reviewer({ verdict: 'PASS' })(question));
-  await review(dir, '', [], {}, { runReviewer: during });
+  await review(dir, 'PASS', [], {}, () => git('commit', '-q', '--allow-empty', '-m', 'made during the review'));
   assert.equal(JSON.parse(readFileSync(join(dir, '.git', 'counsel', 'feature', 'prepr-rounds.json'), 'utf8')).at(-1).headSha, reviewed);
   assert.equal(rows().filter((r) => r.hook === 'Review').at(-1).commit, reviewed);
 });
 
-test('the first fixes get a second full audit, and later small ones only a re-check', async () => {
+test('one full audit, and after that only the fixes are read', async () => {
   reset();
   const { dir, git } = makeBranch();
   const kinds = [];
@@ -284,9 +283,9 @@ test('the first fixes get a second full audit, and later small ones only a re-ch
       git('commit', '-qam', 'edit');
     }
     await review(dir, verdict, verdict === 'PASS' ? [] : [FINDING], seen);
-    kinds.push(seen.question.fullAudit);
+    kinds.push(isFull(seen));
   }
-  assert.deepEqual(kinds, [true, false, true, false]);
+  assert.deepEqual(kinds, [true, false, false, false]);
 });
 
 test('a re-check becomes a full audit again once the branch has changed a lot', async () => {
@@ -299,12 +298,12 @@ test('a re-check becomes a full audit again once the branch has changed a lot', 
       git('commit', '-qam', `${lines} lines`);
     }
     await review(dir, 'PASS', [], seen);
-    return buildReviewPrompt(seen.question).startsWith('# Pre-PR Fresh-Context Audit');
+    return isFull(seen);
   };
   assert.equal(await next(0), true);
   assert.equal(await next(150), false);
   assert.equal(await next(210), true, 'small steps add up');
-  assert.match(buildReviewPrompt(seen.question), /audit the whole diff again with fresh eyes/);
+  assert.match(seen.question, /audit the whole diff again with fresh eyes/);
   assert.equal(await next(0), false, 'same commit again');
   assert.equal(await next(215), false, 'counted from the last full audit');
 
@@ -318,7 +317,7 @@ test('a re-check becomes a full audit again once the branch has changed a lot', 
   git('switch', '-q', 'feature');
   git('merge', '-q', '--no-edit', 'main');
   assert.equal(await next(0), false, 'merged work by others is not this branch');
-  assert.doesNotMatch(seen.question.incrementalDiff, /other/);
+  assert.doesNotMatch(seen.question, /other\.js/);
 
   git('switch', '-q', 'main');
   writeFileSync(join(dir, 'small.js'), 'export const small = 1;\n');
@@ -335,7 +334,7 @@ test('a review without an answer is no baseline', async () => {
   reset();
   const { dir } = makeBranch();
   const seen = {};
-  assert.equal((await review(dir, 'UNCLEAR', [])).action, 'verify_failed');
+  await assert.rejects(review(dir, 'UNCLEAR', []), /nothing was reviewed/);
   await review(dir, 'PASS', [], seen);
-  assert.deepEqual([seen.question.fullAudit, seen.question.priorRounds.length], [true, 0]);
+  assert.deepEqual([isFull(seen), roundsIn(seen)], [true, 0]);
 });

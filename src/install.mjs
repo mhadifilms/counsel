@@ -16,8 +16,8 @@ export const RULE = `${RULE_START}
 ## Counsel
 
 - **Before a change that is more than a small fix:** call \`counsel_discover\` and \`counsel_debate\` with \`repo\` (absolute path), \`task\` (the branch name), \`goal\` (the owner's own words) and \`proposal\` (your concrete plan). Answer the objections until \`action\` is "agreed".
-- **Pushing and opening a pull request wait for no review.** Do both once the project's own checks pass.
-- **Optional, after the pull request is open:** \`counsel_diff\` with the same \`repo\` and \`task\`. Use it when a mistake would lose data, money or access, or when no review bot reads the pull request. Run it while CI runs, and fix what it finds before the merge.
+- **Before you open the pull request for such a change:** commit, then call \`counsel_diff\` with the same \`repo\` and \`task\`, once. Fix what is real. Call it again only after a serious finding. No push or pull request is held back for it.
+- **Both answer "ask_reviewer" first:** give the \`prompt\` to one sub-agent of yours that has seen nothing of the chat, then pass its reply back as \`answer\`. Counsel starts no model itself.
 - **When Counsel stops or flags something:** fix the cause or tell the owner. Never go around it with another tool or a script.
 ${RULE_END}`;
 
