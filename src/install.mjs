@@ -16,7 +16,8 @@ export const RULE = `${RULE_START}
 ## Counsel
 
 - **Before a change that is more than a small fix:** call \`counsel_discover\` and \`counsel_debate\` with \`repo\` (absolute path), \`task\` (the branch name), \`goal\` (the owner's own words) and \`proposal\` (your concrete plan). Answer the objections until \`action\` is "agreed".
-- **Before \`git push\` or a new pull request:** commit first, then call \`counsel_diff\` with the same \`repo\` and \`task\`. Fix what it finds and commit, until \`action\` is "proceed". Then push with its own command. An unreviewed commit is held back.
+- **Pushing and opening a pull request wait for no review.** Do both once the project's own checks pass.
+- **Optional, after the pull request is open:** \`counsel_diff\` with the same \`repo\` and \`task\`. Use it when a mistake would lose data, money or access, or when no review bot reads the pull request. Run it while CI runs, and fix what it finds before the merge.
 - **When Counsel stops or flags something:** fix the cause or tell the owner. Never go around it with another tool or a script.
 ${RULE_END}`;
 

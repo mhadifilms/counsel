@@ -1,6 +1,6 @@
 ---
 name: counsel
-description: Have a second model challenge your plan before you write code, and review the committed branch before you push it or open a pull request. Use for any change that is more than a small fix, and when Counsel holds back a push.
+description: Have a second model challenge your plan before you write code, and review the committed branch once the pull request is open. Use for any change that is more than a small fix.
 ---
 
 # Counsel
@@ -24,19 +24,18 @@ Skip this for a small fix in one file.
    - `escalate_human`: ask the owner the open question, briefly.
    - `verifier_unavailable`: go on carefully, and say that nobody checked the plan.
 
-## Before a push or a pull request
+## Once the pull request is open
 
-1. Run the project's own checks and commit. Only committed work is reviewed.
-2. `counsel_diff`. Add `goal` if you skipped the debate. It takes one to four minutes, so allow a long timeout.
-3. Act on `action`:
-   - `proceed` with `approved: true`: exactly this commit may be published. Push it with a command of its own.
-   - `revise`: fix each real problem where it starts, commit and call it again. If a finding is wrong, send a `rebuttal` with file, line and evidence.
+Pushing and opening a pull request wait for no review. This one is optional. Use it when a mistake would lose data, money or access, or when no review bot reads the pull request.
+
+1. `counsel_diff`, while CI and other reviewers run. Add `goal` if you skipped the debate. Only committed work is read. It takes one to four minutes, so allow a long timeout.
+2. Act on `action`:
+   - `proceed`: nothing serious was found. If `detail` says that only a part was read, it speaks for that part only.
+   - `revise`: fix each real problem where it starts, together with what CI and other reviewers found, and push once. If a finding is wrong, send a `rebuttal` with file, line and evidence. For a serious finding, call it again before the merge. Only what changed is read then.
    - `verify_failed`: the review did not happen. Never report it as passed.
-
-A new commit needs a new review. After the first fixes, only what changed is read again.
 
 ## When Counsel speaks up during the work
 
-- **Stopped or held back:** the message says why and what to do. Do that, or tell the owner. Never go around it with another tool, a script or a different spelling.
+- **Stopped:** the message says why and what to do. Do that, or tell the owner. Never go around it with another tool, a script or a different spelling.
 - **Flagged:** the action still ran. Check that it is faithful to the request. Fix it, or mention the tradeoff in your reply.
 - **A reminder at the end of your turn:** finish the step if the request covers it. If it does not, send your last reply again unchanged.

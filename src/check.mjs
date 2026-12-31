@@ -1,13 +1,13 @@
 /**
  * The one check before an action. In order: reads pass, a few catastrophic
- * commands are stopped, unreviewed work is not published, and anything with a
- * risky word in it goes to a fast model that can only warn.
+ * commands are stopped, and anything with a risky word in it goes to a fast
+ * model that can only warn.
  */
 import { closeSync, existsSync, openSync, readFileSync, readSync, realpathSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
+import { forcePush } from './force-push.mjs';
 import { callJev, callLive, outageNotice } from './jev.mjs';
-import { holdBack, publications, toolPublication } from './push-gate.mjs';
 import { ACTION_QUESTIONS } from './questions.mjs';
 import { hasRisk } from './quick-filter.mjs';
 import { recordOutcome } from './record.mjs';
@@ -37,7 +37,7 @@ function counselCall({ words }) {
   return /^counsel(?:\.mjs)?$/.test(basename(words[at] || '')) ? words[at + 1] || '' : null;
 }
 
-/** Counsel's own approvals and settings. An agent that could write them could approve itself. */
+/** Counsel's own record and key. */
 function isProtected(path, homeDir) {
   let real = path;
   try {
@@ -46,7 +46,7 @@ function isProtected(path, homeDir) {
     // The folder does not exist yet.
   }
   const own = configDir(homeDir);
-  return [path, real].some((p) => p === own || p.startsWith(`${own}/`) || /\/counsel\/approved-head\.json$/.test(p));
+  return [path, real].some((p) => p === own || p.startsWith(`${own}/`));
 }
 
 /** Why a command must not run at all, or null. */
@@ -64,7 +64,7 @@ function catastrophe(command, homeDir) {
   }
   const changed = CHANGES_ANY.has(name) || (name === 'sed' && args.some((a) => /^-[a-z]*i|^--in-place/.test(a))) ? args : CHANGES_LAST.has(name) ? args.slice(-1) : [];
   if ([...changed, ...writes].some((p) => !p.startsWith('-') && isProtected(inFolder(cwd, p) || p, homeDir))) {
-    return "only the owner changes Counsel's settings and approvals.";
+    return "only the owner changes Counsel's own files.";
   }
   if (/^(?:un)?install(?:-hooks)?$/.test(counselCall(command) || '')) return 'only the owner installs or removes Counsel.';
   if (name === 'ssh') {
@@ -235,19 +235,11 @@ export async function checkAction(event, { client = 'claude', homeDir = homedir(
   const commands = call.kind === 'shell' ? readCommands(call.command, call.cwd, { homeDir }) : [];
   const stopped =
     commands.map((c) => catastrophe(c, homeDir)).find(Boolean) ||
-    (call.paths.some((p) => isProtected(inFolder(place, p), homeDir)) && "only the owner changes Counsel's settings and approvals.");
+    forcePush(commands) ||
+    (call.paths.some((p) => isProtected(inFolder(place, p), homeDir)) && "only the owner changes Counsel's own files.");
   if (stopped) {
     note({ verdict: 'deny', rule: 'fixed', reason: stopped });
     return deny(call.client, `Counsel stopped this: ${stopped} Find another way, or ask the owner.`);
-  }
-
-  const publishing = call.kind === 'tool' ? [toolPublication(call.rawName, call.input, place)].filter(Boolean) : publications(commands);
-  for (const publication of publishing) {
-    const why = holdBack(publication);
-    if (why) {
-      note({ verdict: 'held', rule: 'publish', reason: why.split('\n')[0] });
-      return deny(call.client, why);
-    }
   }
 
   let script = null;
@@ -255,7 +247,7 @@ export async function checkAction(event, { client = 'claude', homeDir = homedir(
     // A review quotes the plan and the diff, which are full of risky words.
     if (commands.some((c) => counselCall(c) !== null) && commands.every((c) => counselCall(c) !== null || /^(?:cd|cat|echo|export)?$/.test(nameOf(c)))) return pass;
     script = readScripts(commands);
-    if (!script.risky && !hasRisk(call.command) && publishing.length === 0) return pass;
+    if (!script.risky && !hasRisk(call.command)) return pass;
     // A script of the repository can have the name of a command that reads, such as bin/test.
     if (!script.risky && onlyReads(commands)) return pass;
   } else if (call.kind === 'edit') {
@@ -267,7 +259,8 @@ export async function checkAction(event, { client = 'claude', homeDir = homedir(
   const plan = agreedPlan(root);
   const latest = session.userMessages.at(-1) || '';
   const goal = session.sessionGoal || latest || plan?.goal || '(not captured)';
-  const publishes = publishing.length > 0 || /\bgh\s+pr\s+(?:create|edit|ready|merge)\b|\bpr:(?:create|push|merge)\b/.test(call.command || '') || /pull_request/i.test(call.rawName);
+  // T3 Code wraps its tools in one that takes the name as an input.
+  const publishes = /\bgit\b.*\bpush\b|\bgh\s+pr\s+(?:create|new|edit|ready|merge)\b|\bpr:(?:create|push|merge)\b/.test(call.command || '') || /pull_request/i.test(`${call.rawName} ${call.input?.name}`);
   const state = redactValue({
     userRequest: latest && !goal.startsWith(latest) ? `${goal}\n[Latest user message]: ${latest}` : goal,
     lockedPlan: plan?.agreedPlan && redactText(plan.agreedPlan).slice(0, 1200),

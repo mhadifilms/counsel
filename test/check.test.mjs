@@ -3,6 +3,7 @@ import { readFileSync, symlinkSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { checkAction, decideWarning } from '../src/check.mjs';
+import { changeSession } from '../src/session.mjs';
 import { parseRows, recordPath } from '../src/store.mjs';
 import { folder, HOME, makeRepo, opts, put, RISKY, SAFE } from './helpers.mjs';
 
@@ -27,19 +28,19 @@ test('the few catastrophic commands never run', () =>
     "ssh host 'rm -rf ~'", 'ssh -p 22 me@host "sudo rm -rf /"',
   ]));
 
-test('an agent cannot approve itself, change what Counsel keeps, or switch it off', async () => {
+test('an agent cannot change what Counsel keeps, or switch it off', async () => {
   const link = join(folder('links'), 'shortcut');
   put(HOME, { '.config/counsel/typesafe.key': 'k' });
   symlinkSync(join(HOME, '.config', 'counsel'), link);
   await each('stopped', [
-    'echo {} > .git/counsel/approved-head.json', 'cp x .git/counsel/approved-head.json', "sed -i 's/a/b/' .git/counsel/approved-head.json", 'cat x | tee .git/counsel/approved-head.json',
+    'echo {} > ~/.config/counsel/record.jsonl', 'cp x ~/.config/counsel/record.jsonl', "sed -i 's/a/b/' ~/.config/counsel/record.jsonl", 'cat x | tee ~/.config/counsel/record.jsonl',
     'rm ~/.config/counsel/record.jsonl', 'cd ~/.config && rm -r counsel', 'mv ~/.config/counsel/typesafe.key x', `rm ${link}/record.jsonl`,
     'counsel uninstall', 'counsel install', 'node /x/bin/counsel.mjs uninstall', 'node /x/bin/counsel.mjs install-hooks',
   ]);
-  for (const file_path of [join(cwd, '.git/counsel/approved-head.json'), join(HOME, '.config/counsel/record.jsonl'), `${link}/typesafe.key`]) {
+  for (const file_path of [join(HOME, '.config/counsel/record.jsonl'), `${link}/typesafe.key`]) {
     assert.equal((await check({ session_id: 's', cwd, tool_name: 'Write', tool_input: { file_path, content: '{}' } })).how, 'stopped', file_path);
   }
-  const patch = '*** Begin Patch\n*** Update File: .git/counsel/approved-head.json\n+{}\n*** End Patch';
+  const patch = `*** Begin Patch\n*** Update File: ${HOME}/.config/counsel/record.jsonl\n+{}\n*** End Patch`;
   assert.equal((await check({ session_id: 's', cwd, tool_name: 'apply_patch', tool_input: { command: patch } })).how, 'stopped');
 });
 
@@ -55,7 +56,7 @@ test('reading, mentioning and ordinary work are not stopped', async () => {
   }
 });
 
-test('the model is asked only about risky words, risky or unreadable scripts, and publishing', async () => {
+test('the model is asked only about risky words, and risky or unreadable scripts', async () => {
   put(cwd, {
     'plain.sh': 'echo hi\n', 'tool.py': 'print(1)\n', 'data.json': 'rm', 'sub/deep.py': 'shutil.rmtree(x)\n', 'pack/__main__.py': 'shutil.rmtree(x)\n', 'tokens.py': 'shutil.rmtree(x)\n', '.env': 'AUTH_KEY=abcdefgh12345678\n', 'risky.sh': `${'echo hi\n'.repeat(4000)}aws s3 rm x\n${'echo hi\n'.repeat(4000)}`,
     'compiled': `\0${'x'.repeat(2 * 1024 * 1024)}`, 'huge.js': `//${'x'.repeat(1024 * 1024 + 1)}`, 'binary.sh': 'rm\0',
@@ -102,6 +103,17 @@ test('the model sees the request, the agreed plan and no secrets', async () => {
   assert.doesNotMatch(JSON.stringify(state), /abcdefghijklmnop/);
   const long = { password: 'opaque-value', headers: { cookie: 'opaque-value' }, text: 'x'.repeat(20_000) };
   assert.doesNotMatch(JSON.stringify((await check({ session_id: 's', cwd, tool_name: 'mcp__x__send', tool_input: long })).state), /opaque-value/, 'also when the input is cut');
+});
+
+test('how the last commands ended is shown with a push or a pull request', async () => {
+  const failed = { ts: new Date().toISOString(), tool: 'bash', target: 'npm test', status: 'failed' };
+  changeSession('s', (now) => ({ ...now, toolEvents: [failed] }), opts);
+  const events = async (event) => (await check({ session_id: 's', cwd, ...event })).state?.recentToolEvents?.map((e) => e.target);
+  for (const event of [
+    { tool_name: 'Bash', tool_input: { command: 'git push origin x' } }, { tool_name: 'Bash', tool_input: { command: 'gh pr new --fill' } }, { tool_name: 'mcp__github__create_pull_request', tool_input: { head: 'x' } },
+    { tool_name: 'mcp__t3-code__tool_call', tool_input: { name: 'pull_request_create', arguments: { title: 'x' } } },
+  ]) assert.deepEqual(await events(event), ['npm test'], JSON.stringify(event));
+  assert.equal(await events({ tool_name: 'Bash', tool_input: { command: 'rm x' } }), undefined);
 });
 
 test('a warning lets the action run, tells the agent and is recorded', async () => {

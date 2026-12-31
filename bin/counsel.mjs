@@ -17,7 +17,7 @@ const USAGE = `counsel ${version}
   counsel uninstall               Turn it off again
   counsel discover "<idea>"       Existing code that may already do this
   counsel debate --goal "..." --proposal "..."   Have the plan challenged before the code is written
-  counsel diff                    Review this branch before publishing it
+  counsel diff                    Review what this branch commits. Optional, nothing waits for it
   counsel stats [--days 7]        What Counsel did, and what it cost
   counsel misses                  What other review bots found on commits Counsel had passed
   counsel mcp                     The same reviews as an MCP server
@@ -73,7 +73,7 @@ const TOOLS = [
   {
     name: 'counsel_diff',
     description:
-      'Has a second model that has not seen this chat review everything this branch commits, against the goal and the agreed plan. Commit first. When action is "proceed", exactly this commit is approved for a push or a pull request. When it is "revise", fix the findings, commit and call it again. Also set a long tool timeout: a review takes one to four minutes.',
+      'Has a second model that has not seen this chat review everything this branch commits, against the goal and the agreed plan. Commit first. Optional: a push or a pull request does not wait for it, so run it while CI runs. When action is "revise", fix the findings before the merge. Also set a long tool timeout: a review takes one to four minutes.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -135,7 +135,6 @@ function stats(days) {
   return {
     days,
     stopped: count('PreToolUse', (r) => r.verdict === 'deny'),
-    heldBack: count('PreToolUse', (r) => r.verdict === 'held'),
     warned: count('PreToolUse', (r) => r.verdict === 'warn'),
     reminded: count('NextStep'),
     carriedOnAfterReminder: count('NextStep', (r) => r.carriedOn),

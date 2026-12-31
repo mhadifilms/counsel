@@ -1,6 +1,6 @@
 /**
- * Counsel's two reviews: the plan before the code is written, and the code before
- * it is published. What they decide is kept in the repository's own .git/counsel.
+ * Counsel's two reviews: the plan before the code is written, and the code once it
+ * is committed. Nothing waits for them. What they say is kept in .git/counsel.
  */
 import { mkdirSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
@@ -25,11 +25,7 @@ function rootOf(repo) {
   }
 }
 
-const counselDir = (root) => join(git(root, ['rev-parse', '--absolute-git-dir']).trim(), 'counsel');
-const taskDir = (root, task) => join(counselDir(root), String(task).replace(/[^\w.-]/g, '_').slice(0, 64));
-const approvalFile = (root) => join(counselDir(root), 'approved-head.json');
-
-export const readApprovedHead = (root) => readJson(approvalFile(root));
+const taskDir = (root, task) => join(git(root, ['rev-parse', '--absolute-git-dir']).trim(), 'counsel', String(task).replace(/[^\w.-]/g, '_').slice(0, 64));
 
 function readDecisions(decisions) {
   return decisions.map((d) => {
@@ -155,7 +151,7 @@ function changedLines(root, sha, files, until = 'HEAD') {
   }
 }
 
-/** The review before publishing: goal and plan against the committed code. A pass approves exactly this commit. */
+/** The review of the code: goal and plan against what this branch commits. */
 export async function diff({ repo = '.', task = 'default', goal = '', planText = '', decisions = [], base = null, range = null, mode = null, rebuttal = '', verifier = 'auto', runReviewer = reviewDiff }) {
   if (range || mode === 'staged') throw new Error('Counsel reviews all committed work of a branch. Commit your changes, then pass base, for example base: "origin/main".');
   const root = rootOf(repo);
@@ -165,19 +161,15 @@ export async function diff({ repo = '.', task = 'default', goal = '', planText =
   const against = base || reviewBase(root);
   if (base && !commitOf(root, base)) throw new Error(`"${base}" is not a commit in ${root}.`);
   const from = against ? git(root, ['merge-base', against, head]).trim() : ask(root, 'hash-object', '-t', 'tree', '/dev/null');
-  const approves = !against || coversBranch(root, from, base);
+  const whole = !against || coversBranch(root, from, base);
   const state = workState(root);
   const diffText = branchDiff(root, from, head);
   const about = { stage: 'diff', task, reviewed: `${against || 'everything'}...${head.slice(0, 8)}` };
   const uncommitted = ask(root, 'status', '--porcelain') ? 'Uncommitted changes were not reviewed. Commit them first.' : undefined;
   if (!diffText.trim()) return { ...about, action: 'empty', detail: uncommitted || `Nothing is committed on top of ${against}.` };
 
-  const approve = (backend) => {
-    if (approves) writeJson(approvalFile(root), { version: 1, headSha: head, task, action: 'proceed', prePr: true, backend, reviewedBaseSha: from, timestamp: new Date().toISOString() });
-    return approves;
-  };
   const context = buildDiffContextGraph({ repoRoot: root, diffText, ref: head });
-  if (!context.cleanDiff.trim()) return { ...about, action: 'proceed', approved: approve('generated files only'), detail: `Only generated files changed (${context.noiseFiles.length}).`, uncommitted };
+  if (!context.cleanDiff.trim()) return { ...about, action: 'proceed', detail: `Only generated files changed (${context.noiseFiles.length}).`, uncommitted };
 
   const dir = taskDir(root, task);
   mkdirSync(dir, { recursive: true, mode: 0o700 });
@@ -228,7 +220,7 @@ export async function diff({ repo = '.', task = 'default', goal = '', planText =
   if (!review.executed) return { ...about, action: 'verify_failed', backend: review.backend, error: review.error, uncommitted };
 
   const findings = Array.isArray(review.findings) ? review.findings : [];
-  // Anything but a clear answer approves nothing.
+  // Anything but a clear answer is not a pass.
   const onlyMinor = review.verdict === 'CHANGES_NEEDED' && findings.length > 0 && findings.every((f) => f?.severity === 'minor');
   const verdict = onlyMinor ? 'PASS' : review.verdict;
   const action = { PASS: 'proceed', CHANGES_NEEDED: 'revise' }[verdict] || 'verify_failed';
@@ -237,18 +229,15 @@ export async function diff({ repo = '.', task = 'default', goal = '', planText =
     round, from, headSha: head, branch, files, fullAuditSha: fullAudit ? head : last.fullAuditSha, fullAudits: (last?.fullAudits || 0) + (fullAudit ? 1 : 0),
     verdict: review.verdict, summary, findings, rebuttal: rebuttal.trim(), backend, timestamp: new Date().toISOString(),
   };
-  // Before the rejection is saved, or an interruption here would leave the old approval usable.
-  if (action === 'revise' && readApprovedHead(root)?.headSha === head) rmSync(approvalFile(root), { force: true });
   // What a later review builds on must have answered, and seen the whole branch.
-  if (approves && action !== 'verify_failed') writeJson(roundsPath, [...savedRounds.filter((r) => !priorRounds.includes(r)), ...[...priorRounds, thisRound].slice(-5)]);
+  if (whole && action !== 'verify_failed') writeJson(roundsPath, [...savedRounds.filter((r) => !priorRounds.includes(r)), ...[...priorRounds, thisRound].slice(-5)]);
   recordOutcome(
-    { hook: 'Review', task, prePr: approves, action, backend, commit: head, missesCheckedAt, state, findings: findings.map(({ severity, category, file, line, title }) => ({ severity, category, file, line, title })) },
+    { hook: 'Review', task, prePr: whole, action, backend, commit: head, missesCheckedAt, state, findings: findings.map(({ severity, category, file, line, title }) => ({ severity, category, file, line, title })) },
     root,
   );
-  const approved = action === 'proceed' && approve(backend);
   return {
-    ...about, round, action, approved,
-    detail: action === 'proceed' && !approved ? `Not approved for publishing: start the review at ${reviewBase(root) || 'the first commit (leave base out)'}.` : undefined,
+    ...about, round, action,
+    detail: whole ? undefined : `This read only a part of the branch. For all of it, start at ${reviewBase(root) || 'the first commit (leave base out)'}.`,
     uncommitted, contractUsed: Boolean(contract), backend, fallbackFrom, latencyMs, summary, findings,
     context: { files: context.sourceFiles, generatedFilesLeftOut: context.noiseFiles, siblingRegistries: context.siblingRegistries.map((r) => `${r.path}:${r.lineRange} (missing ${r.addedIdentifier})`) },
   };
