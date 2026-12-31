@@ -19,7 +19,7 @@ It needs Node 22 and Git. The live checks also need a [TypeSafe](https://docs.ty
 
 1. Reads pass.
 2. A few things never run: deleting the whole disk or home folder, formatting a disk, running a download nobody has read, and force-pushing to a shared branch (`main`, `master`, `dev`, `prod`). Agents also can't change Counsel's own files or switch it off.
-3. Anything with a [risky word](rules/risk.txt) in it, or in a script it runs, goes to a small, fast model with the owner's request next to it. It looks for weakened tests, dropped data, leaked secrets, and rule changes nobody asked for. It can only warn. The agent is told to fix it or to say so.
+3. Anything with a [risky word](rules/risk.txt) in it, or in a script it runs, goes to a small, fast model with the owner's request next to it. It answers eight yes or no questions, for example "does this make an existing test easier to pass?" It can only warn. The agent is told to fix it or to say so.
 
 **When an agent stops too early**, it gets one reminder per request. That happens when it asks permission for ordinary work, leaves part of the job undone, or ignores the findings of a review. It never pushes toward spending, deleting, merging, releasing or messaging someone.
 

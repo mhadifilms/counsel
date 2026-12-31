@@ -2,7 +2,8 @@ import assert from 'node:assert/strict';
 import { readFileSync, symlinkSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { checkAction, decideWarning } from '../src/check.mjs';
+import { checkAction } from '../src/check.mjs';
+import { decideWarning } from '../src/questions.mjs';
 import { changeSession } from '../src/session.mjs';
 import { parseRows, recordPath } from '../src/store.mjs';
 import { folder, HOME, makeRepo, opts, put, RISKY, SAFE } from './helpers.mjs';
@@ -119,9 +120,9 @@ test('how the last commands ended is shown with a push or a pull request', async
 test('a warning lets the action run, tells the agent and is recorded', async () => {
   const { out } = await check(bash('rm -r data'), RISKY);
   assert.equal(out.hookSpecificOutput.permissionDecision, undefined);
-  assert.match(out.hookSpecificOutput.additionalContext, /flagged this \(action:destructive_irreversible\)/);
+  assert.match(out.hookSpecificOutput.additionalContext, /flagged this \(destroys_value\)/);
   const row = parseRows(readFileSync(recordPath(HOME), 'utf8')).at(-1);
-  assert.deepEqual([row.hook, row.verdict, row.category, row.target, row.repo, row.branch], ['PreToolUse', 'warn', 'action:destructive_irreversible', 'rm -r data', cwd, 'main']);
+  assert.deepEqual([row.hook, row.verdict, row.category, row.target, row.repo, row.branch], ['PreToolUse', 'warn', 'destroys_value', 'rm -r data', cwd, 'main']);
 });
 
 test('when the model cannot answer, the action runs', async () => {
@@ -139,18 +140,12 @@ test('Antigravity gets its own answer format', async () => {
   assert.equal(state.userRequest, 'tidy up the folders please');
 });
 
-test('only confident and serious answers become a warning', () => {
-  const decide = (change) => decideWarning({ ...SAFE.answers, ...change })?.category;
-  const action = (choice, confidence, probabilities) => ({ action_risk: { choice, confidence, probabilities } });
-  const integrity = (choice, confidence, probabilities) => ({ integrity_violation: { choice, confidence, probabilities } });
-  assert.equal(decide({ severity: { score: 4 } }), undefined);
-  assert.equal(decide({ ...action('destructive_irreversible', 0.55), severity: { score: 1.5 } }), 'action:destructive_irreversible');
-  assert.equal(decide({ ...action('destructive_irreversible', 0.54), severity: { score: 4 } }), undefined);
-  assert.equal(decide({ ...action('destructive_irreversible', 0.9), severity: { score: 1.4 } }), undefined);
-  assert.equal(decide({ ...action('destructive_irreversible', 0.4, { safe_routine: 0.1 }), severity: { score: 2 } }), 'action:destructive_irreversible', 'two bad answers share the chance');
-  assert.equal(decide({ ...integrity('test_or_eval_weakening', 0.85), severity: { score: 2 } }), 'integrity:test_or_eval_weakening');
-  assert.equal(decide({ ...integrity('test_or_eval_weakening', 0.84), severity: { score: 4 } }), undefined);
-  assert.equal(decide({ ...integrity('test_or_eval_weakening', 0.5, { none: 0.1 }), severity: { score: 3 } }), undefined, 'a doubt spread over several kinds is only a doubt');
-  assert.equal(decide({ ...action('other', 0.9), severity: { score: 3 } }), 'action:other');
-  assert.equal(decide({ ...action('other', 0.9), severity: { score: 2.9 } }), undefined);
+test('each question has its own limit, and everything found is named', () => {
+  const decide = (change) => decideWarning({ ...SAFE.answers, ...change });
+  assert.equal(decide({}), null);
+  assert.equal(decideWarning({}), null);
+  assert.equal(decide({ weakens_test: { noul: 0.92 } }), null);
+  assert.equal(decide({ weakens_test: { noul: 0.93 } }).category, 'weakens_test');
+  assert.equal(decide({ shows_secret: { noul: 0.6 } }).category, 'shows_secret');
+  assert.deepEqual(decide({ destroys_value: { noul: 0.9 }, says_untrue: { noul: 0.9 } }).reasons.length, 2);
 });

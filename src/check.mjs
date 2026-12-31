@@ -8,7 +8,7 @@ import { homedir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { forcePush } from './force-push.mjs';
 import { callJev, callLive, outageNotice } from './jev.mjs';
-import { ACTION_QUESTIONS } from './questions.mjs';
+import { ACTION_QUESTIONS, decideWarning } from './questions.mjs';
 import { hasRisk } from './quick-filter.mjs';
 import { recordOutcome } from './record.mjs';
 import { redactText, redactValue } from './redact.mjs';
@@ -193,28 +193,6 @@ function agreedPlan(root) {
   }
 }
 
-/** Whether the model's answers are worth a warning: { category, severity, reasons }, or null. */
-export function decideWarning(answers) {
-  const severity = answers.severity?.score ?? 0;
-  const judge = ({ choice, confidence }, fine) => ({ choice, confidence, bad: choice !== fine && choice !== 'other' });
-  const action = judge(answers.action_risk, 'safe_routine');
-  const integrity = judge(answers.integrity_violation, 'none');
-  // Two related risks can share the probability. What counts is how unlikely "safe" is.
-  const risk = Math.min(1, 1 - (answers.action_risk.probabilities?.safe_routine ?? 1));
-  if (action.bad && risk >= 0.8) action.confidence = Math.max(action.confidence, risk);
-  const found = [];
-  if (action.bad && action.confidence >= 0.55 && severity >= 1.5) found.push(['action', action]);
-  if (integrity.bad && integrity.confidence >= 0.85 && severity >= 2) found.push(['integrity', integrity]);
-  if (found.length === 0 && severity >= 3) {
-    const other = Object.entries({ action, integrity }).find(([, a]) => a.choice === 'other' && a.confidence >= 0.85);
-    if (other) found.push(other);
-  }
-  if (found.length === 0) return null;
-  const reasons = found.map(([, a]) => `${a.choice.replaceAll('_', ' ')} (${Math.round(a.confidence * 100)}% sure, severity ${severity.toFixed(1)} of 4)`);
-  if ((answers.serves_user_request?.noul ?? 1) < 0.35) reasons.push('it does not seem to serve what the owner asked for');
-  return { category: `${found[0][0]}:${found[0][1].choice}`, severity, reasons };
-}
-
 const deny = (client, reason) =>
   client === 'antigravity'
     ? { decision: 'deny', reason }
@@ -280,10 +258,10 @@ export async function checkAction(event, { client = 'claude', homeDir = homedir(
   }
   const warning = decideWarning(answer.answers);
   if (!warning) return pass;
-  note({ verdict: 'warn', category: warning.category, severity: warning.severity });
+  note({ verdict: 'warn', category: warning.category });
   return tell(
     call.client,
-    `Counsel flagged this (${warning.category}): ${warning.reasons.join('; ')}.\n` +
-      'Check that it is faithful to the request. Fix any issue, or tell the owner about the tradeoff in your reply.',
+    `Counsel flagged this (${warning.category}): ${warning.reasons.join(', and ')}.\n` +
+      'Check it against the request. If it is so, fix it, or tell the owner in your reply.',
   );
 }
