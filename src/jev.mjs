@@ -12,9 +12,11 @@ import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, readFileSync, rmSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
+import { gzipSync } from 'node:zlib';
 import { getCounselCacheDir, withFileLock, writeJsonAtomic } from './guard-config.mjs';
 
-export const JEV_API_URL = process.env.JEV_API_URL || 'https://api.typesafe.ai/v1/systemone';
+const TYPESAFE_URL = 'https://api.typesafe.ai/v1/systemone';
+export const JEV_API_URL = process.env.JEV_API_URL || TYPESAFE_URL;
 export const DEFAULT_JEV_MODEL = 'jev-latest';
 export const JEV_PRICE_PER_MTOK = 0.042;
 export const LONG_CONTEXT_BYTE_THRESHOLD = 75_000;
@@ -175,13 +177,16 @@ export async function callJev({
     headers['TypeSafe-Danger-Zone-Long-Context'] = 'true';
   }
 
+  // Compressed, a request is about a third of the size. Another server at JEV_API_URL may not read that.
+  let zip = apiUrl === TYPESAFE_URL;
+
   const t0 = Date.now();
   const postOnce = async () => {
     try {
       return await fetchImpl(apiUrl, {
         method: 'POST',
-        headers,
-        body,
+        headers: zip ? { ...headers, 'Content-Encoding': 'gzip' } : headers,
+        body: zip ? gzipSync(body) : body,
         redirect: 'error',
         signal: AbortSignal.timeout(timeoutMs),
       });
@@ -197,6 +202,13 @@ export async function callJev({
   if (!response.ok && response.status === 400 && !longContext && /max_tokens_exceeded/i.test(text)) {
     longContext = true;
     headers['TypeSafe-Danger-Zone-Long-Context'] = 'true';
+    response = await postOnce();
+    text = await response.text();
+  }
+
+  // In case TypeSafe stops reading compressed requests.
+  if (zip && [400, 415, 422].includes(response.status)) {
+    zip = false;
     response = await postOnce();
     text = await response.text();
   }
