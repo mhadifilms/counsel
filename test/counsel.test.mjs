@@ -93,7 +93,7 @@ test('a plan is argued about until both agree, and the agreement is kept', async
 test('a debate ends with the owner after three rounds, and an unclear answer never agrees', async () => {
   const { dir } = makeRepo();
   const round = (answer) => argue({ repo: dir, task: 't', goal: 'g', proposal: 'p', rebuttal: 'r' }, answer);
-  await assert.rejects(round({ verdict: 'FINE' }), /nothing was reviewed/);
+  for (const unclear of [{ verdict: 'FINE' }, { verdict: 'CHALLENGE', objections: ['a.js does this already'] }]) await assert.rejects(round(unclear), /nothing was reviewed/);
   assert.deepEqual([(await round(CHALLENGE)).action, (await round(CHALLENGE)).action, (await round(CHALLENGE)).action], ['revise', 'revise', 'escalate_human']);
   const late = await round({ verdict: 'AGREED' });
   assert.deepEqual([late.action, late.objections.length], ['escalate_human', 1]);
@@ -120,7 +120,7 @@ test('only a clear pass is a pass', async () => {
   const result = async (answer) => (await review(dir, answer)).action;
   assert.equal(await result({ verdict: 'CHANGES_NEEDED', findings: [] }), 'revise', 'it says no without saying why');
   assert.equal(await result({ verdict: 'PASS', findings: [FINDING] }), 'revise', 'a serious finding counts, whatever the verdict says');
-  for (const unclear of [{ verdict: 'CHANGES_NEEDED', findings: null }, { verdict: 'ERROR' }, { ...PASS, id: 'other' }]) await assert.rejects(result(unclear), /nothing was reviewed|another question/);
+  for (const unclear of [{ verdict: 'CHANGES_NEEDED', findings: null }, { verdict: 'CHANGES_NEEDED', findings: ['It loses the last row'] }, { verdict: 'ERROR' }, { ...PASS, id: 'other' }]) await assert.rejects(result(unclear), /nothing was reviewed|another question/);
   await assert.rejects(diff({ repo: dir, task: 'feature', answer: 'I could not read the file.' }), /nothing was reviewed/);
   assert.equal(await result({ verdict: 'CHANGES_NEEDED', findings: [{ ...FINDING, severity: 'minor' }] }), 'proceed', 'small remarks are no reason to send it back');
 });

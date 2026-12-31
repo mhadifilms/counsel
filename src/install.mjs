@@ -196,7 +196,7 @@ export function install({ homeDir = homedir(), bin = BIN, env = process.env } = 
   if (old) {
     const lost = Object.entries({ ...old.customRules, extraRedactions: old.extraRedactions || old.customRules?.extraRedactions }).filter(([, v]) => Array.isArray(v) && v.length > 0).map(([key]) => key);
     notices.push(
-      `${join(configDir(homeDir), 'guard.json')} has no effect any more. Counsel has one behavior and no settings.${lost.length > 0 ? ` These no longer apply: ${lost.join(', ')}.` : ''} You can delete it.`,
+      `${join(configDir(homeDir), 'guard.json')} has no effect any more. Counsel has one behavior now.${lost.length > 0 ? ` These no longer apply: ${lost.join(', ')}.` : ''} You can delete it.`,
     );
   }
   return { installed: files, removed: removeApprove(homeDir), notices, problems };

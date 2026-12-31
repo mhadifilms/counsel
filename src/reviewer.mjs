@@ -338,7 +338,7 @@ export function handOver(dir, kind, question, about, { tool, homeDir = homedir()
   const model = readJson(join(configDir(homeDir), 'config.json'))?.reviewModel;
   return {
     action: 'ask_reviewer',
-    detail: `Start one sub-agent that has seen nothing of this chat, ${model ? `on the model "${model}"` : "on this chat's own model (set no other)"}. Give it \`prompt\` word for word and add nothing, also not your own opinion. Then call ${tool} again with the same repo and task, and its reply as \`answer\`. If you cannot start one, go on and tell the owner that nobody checked this.`,
+    detail: `Start one sub-agent that has seen nothing of this chat, ${model ? `on the model "${model}", or on this chat's own model if that one is not available here` : "on this chat's own model (set no other)"}. Give it \`prompt\` word for word and add nothing, also not your own opinion. Then call ${tool} again with the same repo and task, and its reply as \`answer\`. If you cannot start one, go on and tell the owner that nobody checked this.`,
     prompt: `In the checkout ${about.root}, read the file ${file} to the end and do what it says.`,
   };
 }
@@ -363,11 +363,11 @@ export function takeAnswer(dir, kind, reply) {
   if (!about) throw new Error('Nothing is waiting for an answer here. Call this again without `answer` to start, with the same repo and task.');
   const { verdicts, list } = KINDS[kind];
   const answer = jsonIn(reply);
-  if (!verdicts.includes(answer?.verdict) || !Array.isArray(answer[list])) {
-    throw new Error(`This is not an answer Counsel can use, so nothing was reviewed. Ask the sub-agent for only the JSON object with "verdict" (${verdicts.join(', ')}) and "${list}".`);
+  if (!verdicts.includes(answer?.verdict) || !Array.isArray(answer[list]) || !answer[list].every((item) => item && typeof item === 'object')) {
+    throw new Error(`This is not an answer Counsel can use, so nothing was reviewed. Ask the sub-agent for only the JSON object with "verdict" (${verdicts.join(', ')}) and "${list}", a list of objects.`);
   }
   if (answer.id !== about.id) throw new Error(`This answers another question ("${answer.id}"). The one that is waiting is "${about.id}": ${join(dir, `${kind}.md`)}`);
-  return { about, answer: { summary: '', ...answer, [list]: answer[list].filter((item) => item && typeof item === 'object') } };
+  return { about, answer: { summary: '', ...answer } };
 }
 
 /** Called once the answer is saved, so that the same one never counts twice. */
