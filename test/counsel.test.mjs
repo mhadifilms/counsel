@@ -11,6 +11,10 @@ import { analyzeShellCommand, evaluatePreToolUse, installHooks } from '../src/ho
 import { buildDiffQuestions, buildPlanQuestions } from '../src/questions.mjs';
 import { buildPlanDebatePrompt, buildVerifierPrompt, extractErrorSummary, resolveModelForBackend } from '../src/verifier.mjs';
 
+// Reviews are recorded in the home folder, so tests never touch the real one.
+process.env.HOME = mkdtempSync(resolve('.test-scratch-home-'));
+process.on('exit', () => rmSync(process.env.HOME, { recursive: true, force: true }));
+
 function makeTempRepo(t) {
   const dir = mkdtempSync(join(tmpdir(), 'counsel-test-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));

@@ -9,9 +9,10 @@
  */
 
 import { createHash } from 'node:crypto';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readFileSync, rmSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
+import { getCounselCacheDir, writeJsonAtomic } from './guard-config.mjs';
 
 export const JEV_API_URL = process.env.JEV_API_URL || 'https://api.typesafe.ai/v1/systemone';
 export const DEFAULT_JEV_MODEL = 'jev-latest';
@@ -20,11 +21,12 @@ export const LONG_CONTEXT_BYTE_THRESHOLD = 75_000;
 export const MAX_REQUEST_BYTES = 750_000;
 
 export class JevError extends Error {
-  constructor(message, { status = null, retryable = false } = {}) {
+  constructor(message, { status = null, retryable = false, paused = false } = {}) {
     super(message);
     this.name = 'JevError';
     this.status = status;
     this.retryable = retryable;
+    this.paused = paused;
   }
 }
 
@@ -221,4 +223,68 @@ export async function callJev({
     payloadBytes: bytes,
     longContext,
   };
+}
+
+const REFUSED = new Set([401, 402, 403]);
+const healthPath = (homeDir, env) => join(getCounselCacheDir(homeDir, env), 'health.json');
+
+function readHealth(file) {
+  try {
+    return JSON.parse(readFileSync(file, 'utf8'));
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * One live check. While the service is down, checks fail at once instead of making the
+ * agent wait: 10 minutes after a refused key or empty credit, 30 seconds after three
+ * failures in a row, then the next check tests whether it is back.
+ */
+export async function callLive(call, options) {
+  const { homeDir = homedir(), env = process.env } = options;
+  const file = healthPath(homeDir, env);
+  const health = readHealth(file);
+  if (health?.pausedUntil > Date.now()) {
+    throw new JevError(`TypeSafe is unavailable: ${health.reason}`, { status: health.status, paused: true });
+  }
+  try {
+    const result = await call(options);
+    if (health) rmSync(file, { force: true });
+    return result;
+  } catch (err) {
+    const refused = REFUSED.has(err?.status);
+    if (refused || err?.retryable) {
+      const failures = (health?.failures || 0) + 1;
+      const pause = refused ? 600_000 : failures >= 3 ? 30_000 : 0;
+      try {
+        writeJsonAtomic(file, {
+          failures,
+          status: err.status,
+          reason: String(err.message).slice(0, 200),
+          pausedUntil: Date.now() + pause,
+          toldAt: health?.toldAt || 0,
+        });
+      } catch {
+        // The check already failed. Not noting it only means the next one is tried too.
+      }
+    }
+    throw err;
+  }
+}
+
+/** Text for the agent to pass on, at most once in 6 hours, when only the owner can fix the outage. */
+export function outageNotice({ homeDir = homedir(), env = process.env } = {}) {
+  const file = healthPath(homeDir, env);
+  const health = readHealth(file);
+  if (!REFUSED.has(health?.status) || Date.now() - health.toldAt < 6 * 3_600_000) return '';
+  try {
+    writeJsonAtomic(file, { ...health, toldAt: Date.now() });
+  } catch {
+    return '';
+  }
+  return (
+    `Counsel's live checks are off: TypeSafe refused them (HTTP ${health.status}, usually an expired key or no credit left). ` +
+    'Fixed rules, the push gate and reviews still work. Tell the owner this in your next reply, then carry on.'
+  );
 }

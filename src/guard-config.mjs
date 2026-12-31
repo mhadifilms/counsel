@@ -24,7 +24,8 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { homedir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { dirname, isAbsolute, join, resolve } from 'node:path';
+import { redactValue } from './redact.mjs';
 
 export const VALID_MODES = new Set(['shadow', 'advise', 'enforce', 'off']);
 export const VALID_SCOPES = new Set(['smart', 'all_writes', 'all']);
@@ -97,6 +98,26 @@ export function resolveRepoRoot(cwd) {
   return null;
 }
 
+export function resolveGitDir(repoRoot) {
+  if (!repoRoot) return null;
+  const dotGit = join(repoRoot, '.git');
+  try {
+    const st = statSync(dotGit);
+    if (st.isDirectory()) return dotGit;
+    if (st.isFile()) {
+      const txt = readFileSync(dotGit, 'utf8').trim();
+      const m = /^gitdir:\s*(.+)$/i.exec(txt);
+      if (m) {
+        const raw = m[1].trim();
+        return isAbsolute(raw) ? raw : resolve(repoRoot, raw);
+      }
+    }
+  } catch {
+    // ignore
+  }
+  return null;
+}
+
 export function getCounselConfigDir(homeDir = homedir(), env = process.env) {
   return env.COUNSEL_CONFIG_DIR || join(homeDir, '.config', 'counsel');
 }
@@ -111,6 +132,11 @@ export function getGlobalGuardConfigPath(homeDir = homedir(), env = process.env)
 
 export function getAuditLogPath(homeDir = homedir(), env = process.env) {
   return join(getCounselCacheDir(homeDir, env), 'guard-audit.jsonl');
+}
+
+/** Permanent, unlike the routine log, and inside the folder agents may not edit. */
+export function getRecordPath(homeDir = homedir(), env = process.env) {
+  return join(getCounselConfigDir(homeDir, env), 'record.jsonl');
 }
 
 export function getSessionLedgerPath(sessionId, homeDir = homedir(), env = process.env) {
@@ -532,35 +558,40 @@ export function mutateSessionLedger(sessionId, mutator, { homeDir = homedir(), e
   );
 }
 
+const OUTCOME_HOOKS = new Set(['NextStep', 'Plan', 'Review', 'Miss']);
+
+/** Anything Counsel stopped, flagged, found or missed, as opposed to a check that let the action through. */
+export function isOutcome(row) {
+  return OUTCOME_HOOKS.has(row.hook) || (['warn', 'deny', 'block'].includes(row.verdict) && row.by !== 'jev_error');
+}
+
+/** Writes each row to exactly one place: outcomes to the permanent record, the rest to the routine log. */
 export function appendAuditRecord(record, { homeDir = homedir(), env = process.env } = {}) {
-  const p = getAuditLogPath(homeDir, env);
+  const outcome = isOutcome(record);
+  const p = outcome ? getRecordPath(homeDir, env) : getAuditLogPath(homeDir, env);
   try {
     mkdirSync(dirname(p), { recursive: true });
-    appendFileSync(p, `${JSON.stringify({ ts: new Date().toISOString(), ...record })}\n`, 'utf8');
+    const row = { ts: new Date().toISOString(), ...(outcome ? redactValue(record) : record) };
+    appendFileSync(p, `${JSON.stringify(row)}\n`, { encoding: 'utf8', mode: 0o600 });
   } catch {
     // Logging failure must never break a hook
   }
 }
 
-export function readAuditRecords({ homeDir = homedir(), env = process.env, sinceMs = null, limit = 5000 } = {}) {
-  const p = getAuditLogPath(homeDir, env);
-  if (!existsSync(p)) return [];
-  const raw = readFileSync(p, 'utf8');
-  const lines = raw.split('\n').filter(Boolean);
-  const slice = lines.slice(-limit);
-  const out = [];
+export function readAuditRecords({ homeDir = homedir(), env = process.env, sinceMs = null } = {}) {
   const cutoff = sinceMs ? Date.now() - sinceMs : null;
-  for (const line of slice) {
-    try {
-      const obj = JSON.parse(line);
-      if (cutoff && obj.ts) {
-        const t = Date.parse(obj.ts);
-        if (Number.isFinite(t) && t < cutoff) continue;
+  const out = [];
+  for (const p of [getAuditLogPath(homeDir, env), getRecordPath(homeDir, env)]) {
+    if (!existsSync(p)) continue;
+    for (const line of readFileSync(p, 'utf8').split('\n')) {
+      try {
+        const row = JSON.parse(line);
+        if (cutoff && Date.parse(row.ts) < cutoff) continue;
+        out.push(row);
+      } catch {
+        // skip a blank or damaged line
       }
-      out.push(obj);
-    } catch {
-      // skip malformed line
     }
   }
-  return out;
+  return out.sort((a, b) => String(a.ts).localeCompare(String(b.ts)));
 }

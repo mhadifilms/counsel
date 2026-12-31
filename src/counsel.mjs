@@ -41,6 +41,7 @@ import {
   git,
   resolveDefaultBaseRef,
 } from './discover.mjs';
+import { liveFlags, recordOutcome, workState } from './record.mjs';
 import { buildDiffQuestions, buildPlanQuestions, QUESTION_VERSION } from './questions.mjs';
 import { runPlanDebateReviewer, runScopedVerifier } from './verifier.mjs';
 
@@ -942,6 +943,11 @@ export async function debate({
     })}\n`,
   );
 
+  recordOutcome(
+    { hook: 'Plan', task, round, action, backend: review.backend, objections: roundEntry.objections.map(({ severity, title }) => ({ severity, title })) },
+    root,
+  );
+
   return {
     stage: 'debate',
     task,
@@ -1221,6 +1227,7 @@ export async function diff({
 
   let verification = null;
   let finalAction = routing.action;
+  const reviewedState = workState(root);
 
   if (wantVerify && verifier !== 'none') {
     verification = await runVerifier({
@@ -1238,6 +1245,7 @@ export async function diff({
       prePr: Boolean(prePr),
       rebuttal: rebuttal.trim(),
       priorRounds: priorPrePrRounds,
+      liveFlags: liveFlags(root),
       backend: verifier,
       model: verifierModel,
       effort: verifierEffort,
@@ -1346,6 +1354,22 @@ export async function diff({
       timestamp: result.timestamp,
     })}\n`,
   );
+
+  if (verification?.executed) {
+    recordOutcome(
+      {
+        hook: 'Review',
+        task,
+        prePr: Boolean(prePr),
+        action: finalAction,
+        backend: verification.backend,
+        commit: currentHeadSha,
+        state: reviewedState,
+        findings: (verification.findings || []).map(({ severity, category, file, line, title }) => ({ severity, category, file, line, title })),
+      },
+      root,
+    );
+  }
 
   if (finalAction === 'proceed' && reviewedCommittedHead && prePr && verification?.executed && verification.verdict === 'PASS') {
     stampApprovedHead(root, {

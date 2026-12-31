@@ -258,6 +258,7 @@ export function buildVerifierPrompt({
   prePr = false,
   rebuttal = '',
   priorRounds = [],
+  liveFlags = [],
   maxDiffChars = 45_000,
 }) {
   const isReverifyRound = Boolean(prePr && priorRounds.length > 0);
@@ -372,6 +373,13 @@ export function buildVerifierPrompt({
     sections.push(
       '## Discovered Repository Convention Docs\n' +
         contextGraph.repoDocs.map((d) => `### ${d.path}\n${d.excerpt.slice(0, 1200)}`).join('\n\n'),
+    );
+  }
+
+  if (liveFlags.length > 0) {
+    sections.push(
+      '## Flagged While This Was Built\nLive checks flagged these actions on this branch. Many are harmless. Confirm in the final code that none left a weakened test, dropped data or a skipped check behind.\n' +
+        liveFlags.map((f) => `- ${f.what}${f.stopped ? ' (stopped)' : ''}: ${f.target}`).join('\n'),
     );
   }
 
@@ -819,6 +827,7 @@ export async function runScopedVerifier({
   prePr = false,
   rebuttal = '',
   priorRounds = [],
+  liveFlags = [],
   backend = 'auto',
   model = null,
   effort = process.env.COUNSEL_VERIFIER_EFFORT || 'medium',
@@ -838,6 +847,7 @@ export async function runScopedVerifier({
     prePr,
     rebuttal,
     priorRounds,
+    liveFlags,
   });
 
   return runBackendChain({
