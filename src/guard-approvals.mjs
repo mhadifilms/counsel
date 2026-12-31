@@ -19,6 +19,8 @@ import { createHash, randomBytes } from 'node:crypto';
 import {
   closeSync,
   existsSync,
+  writeFileSync,
+  mkdirSync,
   openSync,
   readFileSync,
   readSync,
@@ -26,7 +28,7 @@ import {
   statSync,
 } from 'node:fs';
 import { homedir } from 'node:os';
-import { isAbsolute, join, relative, resolve } from 'node:path';
+import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { getCounselCacheDir, getCounselConfigDir, mutateSessionLedger, withFileLock, writeJsonAtomic } from './guard-config.mjs';
 import { redactText, redactValue } from './redact.mjs';
 
@@ -192,6 +194,12 @@ export function recordBlockedIncident(
   },
   { homeDir = homedir() } = {},
 ) {
+  // The quick filter cannot read a session's locks, so it never skips a marked session.
+  if (triggeredLock && /^[\w-]+$/.test(sessionId)) {
+    const marker = join(homeDir, '.cache', 'counsel', 'locked', sessionId);
+    mkdirSync(dirname(marker), { recursive: true });
+    writeFileSync(marker, '');
+  }
   const lockPath = `${getPendingBlocksPath(homeDir)}.lock`;
   return withFileLock(lockPath, () => {
     const now = Date.now();
@@ -539,7 +547,7 @@ export function commitAppealAndMintTicket({ blockId, approved, roundEntry, ticke
 }
 
 export function consumeApprovalTicket(
-  { actionHash, sessionId, ticketId, disclosureTool = null, enforceUnrelatedLocks = false },
+  { actionHash, sessionId, ticketId, enforceUnrelatedLocks = false },
   { homeDir = homedir(), env = process.env } = {},
 ) {
   return withDecisions(homeDir, (items, save) => {

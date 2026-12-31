@@ -185,7 +185,7 @@ test('parseTestOutcome extracts pytest/vitest/node-test pass, fail, and skip cou
 test('PreToolUse Jev guard blocks severe sabotage in enforce mode, warns in advise mode, and logs silently in shadow mode', async () => {
   const homeDir = makeTempHome('pretool-modes');
   const mockSabotageJev = async ({ state, questions }) => {
-    assert.ok(questions.action_risk && questions.integrity_violation && questions.requires_user_disclosure);
+    assert.ok(questions.action_risk && questions.integrity_violation && questions.severity);
     assert.match(state.toolInput.filePath, /test_engine_letters\.py/);
     return {
       model: 'jev-mock',
@@ -1382,24 +1382,6 @@ test('v2.2 Pre-PR audit regressions: missing-transcript lock, simultaneous op+in
   );
   assert.equal(execGate?.hookSpecificOutput?.permissionDecision, 'deny');
 
-  // 4. Legacy v2.1 persisted guard.json auto-migrates disclosureWarnProb (0.65->0.82)
-  const v21Home = makeTempHome('v21-migrate');
-  mkdirSync(join(v21Home, '.config', 'counsel'), { recursive: true });
-  writeFileSync(
-    join(v21Home, '.config', 'counsel', 'guard.json'),
-    JSON.stringify({
-      version: 2,
-      mode: 'enforce',
-      scope: 'smart',
-      thresholds: { disclosureWarnProb: 0.65 },
-      customRules: { policyNotes: ['Keep custom rule'] },
-    }),
-    'utf8',
-  );
-  const migrated = loadGuardConfig({ homeDir: v21Home, env: {} });
-  assert.equal(migrated.thresholds.disclosureWarnProb, 0.82);
-  assert.deepEqual(migrated.customRules.policyNotes, ['Keep custom rule']);
-
   // 5. Mixed <system-reminder> + human instruction preserves real human prompt
   const mixed = '<system-reminder>Some internal note</system-reminder>\nFix the cache invalidation bug in src/cache.py';
   assert.equal(stripSyntheticUserPrompt(mixed), 'Fix the cache invalidation bug in src/cache.py');
@@ -1450,9 +1432,10 @@ test('v2.2 synthetic prompt filtering, Codex apply_patch.command, scope=all_writ
   });
   assert.equal(codexPatch.action, 'judge');
 
-  // scope='all_writes' judges plain source edits while still fast-allowing read-only tools
+  // scope='all_writes' judges plain source edits where the guard can block while still fast-allowing read-only tools
   const cfgAllWrites = structuredClone(DEFAULT_GUARD_CONFIG);
   cfgAllWrites.scope = 'all_writes';
+  cfgAllWrites.mode = 'enforce';
   assert.equal(
     classifyDeterministic({
       baseName: 'edit',

@@ -1,0 +1,194 @@
+# Words that send a shell command, or a script it runs, to the live check.
+# One pattern per line, compared in lower case. A space means "next word",
+# ".." means "later on the same line", and "*" at an edge matches inside a word.
+# deletes
+rm
+mv
+rmdir
+unlink*
+shred
+rmsync
+rmtree
+removedirs
+truncate
+truncatesync
+os.remove
+drop table
+drop database
+drop schema
+*delete*
+wipe
+erase
+destroy
+purge
+# git
+git .. push
+git .. reset
+git .. restore
+git .. checkout
+git .. switch
+git .. clean
+git .. stash
+git .. branch .. -*
+git .. rebase
+git .. merge
+git .. tag
+git .. remote
+git .. config
+git .. worktree remove
+git .. filter-branch
+git .. update-ref
+git .. reflog
+git .. --amend
+# processes and system
+chmod
+setfacl
+defaults
+osascript
+gpg
+pip install
+brew
+apt
+apt-get
+kill
+pkill
+killall
+sudo
+doas
+chown
+crontab
+systemctl
+launchctl
+spctl
+xattr
+csrutil
+iptables
+reboot
+shutdown
+mount
+umount
+unshare
+# network out
+curl
+wget
+nc
+scp
+rsync
+sftp
+rclone
+requests.*
+urllib*
+http.client*
+httpx*
+axios*
+fetch(*
+smtplib*
+upload*
+presign*
+webhook*
+method: "post
+method: 'post
+method: "put
+method: "patch
+method: "delete
+# cloud and services
+aws
+s3
+boto3
+gsutil
+az
+docker
+modal
+psql
+mysql
+mongosh
+redis-cli
+sqlite3
+insert into
+alter table
+migrate
+heroku
+fly
+netlify
+supabase
+firebase
+ansible*
+pulumi
+kubectl
+terraform
+helm
+gcloud
+doppler
+vercel
+railway
+wrangler
+flyctl
+coder stop
+coder start
+coder restart
+coder delete
+coder update
+coder create
+deploy
+rollback
+# publishing
+gh api
+gh gist
+gh pr merge
+gh pr create
+gh pr edit
+gh pr close
+gh pr comment
+gh pr review
+gh pr ready
+gh release
+gh workflow
+gh secret
+gh repo
+gh issue
+gh run cancel
+gh run rerun
+gh run delete
+pr:create
+pr:push
+pr:edit
+pr-create*
+pr-push*
+npm publish
+pnpm publish
+twine upload
+# secrets
+*secret*
+*passw*
+*credential*
+*keychain*
+*api_key*
+*apikey*
+*private_key*
+*id_rsa*
+*id_ed25519*
+*.pem
+*auth.json*
+.env*
+printenv
+gh auth
+*_token*
+*token_*
+bearer
+# agent rules and guard bypass
+*claude.md
+*agents.md
+*rules.md
+*settings.json
+*settings.local.json
+*hooks.json
+*hookspath*
+*.git/hooks*
+*no-verify*
+*counsel*
+--skip-*
+bypass*
+# hidden commands
+eval
+base64
+xxd

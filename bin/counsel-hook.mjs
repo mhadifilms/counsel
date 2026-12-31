@@ -3,6 +3,12 @@
  * Hook entrypoint for Counsel. Reads one hook event on stdin and prints the
  * client's decision JSON, or nothing to let the action through.
  */
+import * as nodeModule from 'node:module';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
+
+// Reuse compiled code between hooks. Without a folder Node would use the system temp folder.
+nodeModule.enableCompileCache?.(join(homedir(), '.cache', 'counsel', 'compiled'));
 
 function parseFlags(argv) {
   let eventName = null;
@@ -77,6 +83,9 @@ async function main() {
   } catch {
     return;
   }
+
+  const { canSkip } = await import('../src/quick-filter.mjs');
+  if (canSkip(raw, event, eventName || event.hook_event_name)) return;
 
   // Fail closed on an unexpected error for PreToolUse calls that can change something.
   try {
