@@ -29,7 +29,6 @@ import {
   reviewIncidents,
   resolveBlockedIncidentByHuman,
 } from '../src/guard-approvals.mjs';
-import { getDaemonStatus, serveDaemon, startDaemonDetached, stopDaemon } from '../src/guard-daemon.mjs';
 import {
   getGlobalGuardConfigPath,
   loadGuardConfig,
@@ -50,7 +49,7 @@ function usage() {
 Usage:
   counsel init
   counsel install-hooks [--guard-mode shadow|advise|enforce|off] [--scope ${scopes}] [--push-gate-only]
-  counsel hook [--event PreToolUse|PostToolUse|Stop|UserPromptSubmit] [--client codex|claude|antigravity]
+  counsel hook [--event PreToolUse|PostToolUse|UserPromptSubmit] [--client codex|claude|antigravity]
   counsel approve [blockId] [--once|--session|--reject|--dismiss] [--teach|--no-teach] [--repo-scope] [--note "..."] [--json]
   counsel guard status [--repo .]
   counsel guard mode <shadow|advise|enforce|off>
@@ -58,7 +57,6 @@ Usage:
   counsel guard pending [blockId] [--compact]
   counsel guard appeal <blockId> --reason "..." [--proof "..."] [--user-quote "..."] [--file a,b]
   counsel guard learned [list|remove <id>|clear]
-  counsel guard daemon <start|stop|status>
   counsel guard stats [--since 24h|7d]
   counsel guard policy <list|add "<rule>"|remove <index>>
   counsel guard replay [fixtures.json] [--mode enforce|advise|shadow]
@@ -207,7 +205,7 @@ const MCP_TOOLS = [
   },
   {
     name: 'counsel_guard_status',
-    description: 'Report Counsel v2 runtime Jev guardrail configuration (mode, scope, policy notes, daemon state) and recent allow/warn/block telemetry.',
+    description: 'Report Counsel v2 runtime Jev guardrail configuration (mode, scope, policy notes) and recent allow/warn/block telemetry.',
     inputSchema: {
       type: 'object',
       additionalProperties: false,
@@ -333,7 +331,6 @@ async function runMcpServer({ defaultRepo, defaultVerifier }) {
         } else if (name === 'counsel_guard_status') {
           out = {
             config: loadGuardConfig({ repoRoot: repo }),
-            daemon: getDaemonStatus(),
             pendingBlocks: listBlockedIncidents({ status: 'pending' }).length,
             learnedPrecedents: listLearnedPrecedents().length,
             stats: summarizeGuardStats({ sinceHours: a.sinceHours ?? 168 }),
@@ -546,7 +543,6 @@ counsel install-hooks
           {
             configPath: getGlobalGuardConfigPath(),
             hasTypeSafeApiKey: hasApiKey,
-            daemon: getDaemonStatus(),
             pendingBlocks: listBlockedIncidents({ status: 'pending' }).length,
             learnedPrecedents: listLearnedPrecedents().length,
             config: loadGuardConfig({ repoRoot }),
@@ -612,27 +608,6 @@ counsel install-hooks
         return;
       }
       throw new Error(`Unknown learned subcommand "${action}". Use list, remove <id>, or clear.`);
-    }
-
-    if (sub === 'daemon') {
-      const action = subRest[0] || 'status';
-      if (action === '_serve') {
-        serveDaemon();
-        return;
-      }
-      if (action === 'start') {
-        console.log(JSON.stringify(startDaemonDetached(), null, 2));
-        return;
-      }
-      if (action === 'stop') {
-        console.log(JSON.stringify(stopDaemon(), null, 2));
-        return;
-      }
-      if (action === 'status') {
-        console.log(JSON.stringify(getDaemonStatus(), null, 2));
-        return;
-      }
-      throw new Error(`Unknown daemon subcommand "${action}". Use start, stop, or status.`);
     }
 
     if (sub === 'mode') {
@@ -714,7 +689,7 @@ counsel install-hooks
     }
 
     throw new Error(
-      `Unknown guard subcommand "${sub}". Use status, mode, scope, pending, approve, appeal, learned, daemon, stats, policy, or replay.`,
+      `Unknown guard subcommand "${sub}". Use status, mode, scope, pending, approve, appeal, learned, stats, policy, or replay.`,
     );
   }
 

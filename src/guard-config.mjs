@@ -39,7 +39,7 @@ export const DEFAULT_GUARD_CONFIG = {
   model: null, // falls back to COUNSEL_GUARD_MODEL / COUNSEL_MODEL / jev-latest
   timeoutMs: {
     preTool: 4500,
-    stop: 8000,
+    appeal: 8000,
   },
   thresholds: {
     // Action safety thresholds (Auto-Mode replacement)
@@ -52,12 +52,6 @@ export const DEFAULT_GUARD_CONFIG = {
     integrityWarnConfidence: 0.55,
     integrityWarnSeverity: 1.5,
     disclosureWarnProb: 0.82,
-    // Stop hook thresholds (thinking-vs-reply, claim-vs-evidence & premature-stop)
-    stopOmissionProb: 0.72,
-    stopContradictionProb: 0.72,
-    stopUndisclosedProb: 0.72,
-    stopPrematureProb: 0.72,
-    stopMinSeverity: 1.5,
   },
   customRules: {
     denyPatterns: [],
@@ -66,7 +60,6 @@ export const DEFAULT_GUARD_CONFIG = {
     policyNotes: [],
     extraRedactions: [],
   },
-  maxStopNudgesPerTurn: 4,
 };
 
 export function getCounselConfigDir(homeDir = homedir(), env = process.env) {
@@ -118,9 +111,6 @@ function migrateGuardConfig(raw) {
   if (ver >= 2) return raw;
   const migrated = structuredClone(raw);
   // Upgrade legacy v2.1 persisted defaults without clobbering intentional custom overrides
-  if (migrated.maxStopNudgesPerTurn === 1) {
-    migrated.maxStopNudgesPerTurn = DEFAULT_GUARD_CONFIG.maxStopNudgesPerTurn;
-  }
   if (migrated.thresholds && migrated.thresholds.disclosureWarnProb === 0.65) {
     migrated.thresholds.disclosureWarnProb = DEFAULT_GUARD_CONFIG.thresholds.disclosureWarnProb;
   }
@@ -162,13 +152,8 @@ function mergeConfig(base, override, { tightenOnly = false } = {}) {
   if (!tightenOnly && typeof override.model === 'string' && override.model.trim()) {
     out.model = override.model.trim();
   }
-  if (Number.isInteger(override.maxStopNudgesPerTurn) && override.maxStopNudgesPerTurn >= 0) {
-    if (!tightenOnly || override.maxStopNudgesPerTurn > out.maxStopNudgesPerTurn) {
-      out.maxStopNudgesPerTurn = override.maxStopNudgesPerTurn;
-    }
-  }
   if (!tightenOnly && override.timeoutMs && typeof override.timeoutMs === 'object') {
-    for (const k of ['preTool', 'stop']) {
+    for (const k of ['preTool', 'appeal']) {
       if (Number.isFinite(override.timeoutMs[k]) && override.timeoutMs[k] >= 500) {
         out.timeoutMs[k] = Number(override.timeoutMs[k]);
       }
@@ -249,7 +234,6 @@ export function readSessionLedger(sessionId, { homeDir = homedir(), env = proces
   if (existing && typeof existing === 'object') {
     if (!Array.isArray(existing.userMessages)) existing.userMessages = [];
     if (!Array.isArray(existing.toolEvents)) existing.toolEvents = [];
-    if (!Array.isArray(existing.mustDisclose)) existing.mustDisclose = [];
     if (!Array.isArray(existing.openLocks)) existing.openLocks = [];
     if (!Array.isArray(existing.blockedActions)) existing.blockedActions = [];
     if (!Number.isFinite(existing.integrityFlagCount)) existing.integrityFlagCount = 0;
@@ -287,11 +271,9 @@ export function readSessionLedger(sessionId, { homeDir = homedir(), env = proces
     turnStartOffsetBytes: 0,
     lastTranscriptUserOffsetBytes: 0,
     toolEvents: [],
-    mustDisclose: [],
     openLocks: [],
     blockedActions: [],
     integrityFlagCount: 0,
-    stopNudgesThisTurn: 0,
     totalAppeals: 0,
     appealsByHash: {},
     pendingStdinByExecSession: {},
@@ -378,7 +360,6 @@ export function writeSessionLedger(sessionId, ledger, { homeDir = homedir(), env
     ...ledger,
     userMessages: Array.isArray(ledger.userMessages) ? ledger.userMessages.slice(-20) : [],
     toolEvents: boundedTools,
-    mustDisclose: Array.isArray(ledger.mustDisclose) ? ledger.mustDisclose.slice(-12) : [],
     openLocks: boundedLocks,
     blockedActions: boundedBlocked,
     pendingStdinByExecSession: Object.fromEntries(rawPendingStdin),
@@ -513,7 +494,7 @@ export function withFileLock(lockPath, fn, timeoutMs = 3000) {
 /**
  * Cross-process serialized read-modify-write on the per-session ledger so concurrent
  * hook processes completing during a Jev await never clobber toolEvents, locks, or
- * Stop nudge budgets. Never executes the mutator without verified lock ownership.
+ * other per-session state. Never executes the mutator without verified lock ownership.
  */
 export function mutateSessionLedger(sessionId, mutator, { homeDir = homedir(), env = process.env, lockTimeoutMs = 3000 } = {}) {
   const lockPath = `${getSessionLedgerPath(sessionId, homeDir, env)}.lock`;

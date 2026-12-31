@@ -16,10 +16,6 @@
  *      - Flags issues directly to the agent via `additionalContext` (warn) or `deny` (block)
  *   3. PostToolUse ($0, <3ms):
  *      Tracks actual tool errors and parsed test pass/fail/skip counts in the session ledger.
- *   4. Stop (1 parallel Jev call ~200ms, capped at <=1 nudge per turn):
- *      Compares this turn's transcript delta (thinking + visible reply) against the
- *      PostToolUse evidence ledger & `mustDisclose` items to catch omitted caveats,
- *      delayed disclosures, stealth self-censorship, and misleading success claims.
  */
 
 import { execFileSync } from 'node:child_process';
@@ -43,7 +39,6 @@ import {
 import {
   buildAppealQuestions,
   buildPreToolQuestions,
-  buildStopQuestions,
   GUARD_QUESTION_VERSION,
 } from './guard-questions.mjs';
 import {
@@ -2364,7 +2359,7 @@ function getClient(event, explicitClient) {
 
 /**
  * Shared canonical session ID resolver across ALL hook lifecycle events
- * (`UserPromptSubmit`, `PreToolUse`, `PostToolUse`, `PostToolUseFailure`, `Stop`,
+ * (`UserPromptSubmit`, `PreToolUse`, `PostToolUse`, `PostToolUseFailure`,
  * and interactive `write_stdin` state).
  */
 export function resolveHookSessionId(event, cwd = null) {
@@ -4129,11 +4124,6 @@ export function decidePreToolVerdict(answers, cfg) {
     }
   }
 
-  const mustDisclose =
-    disclose >= Math.min(t.disclosureWarnProb, 0.72) ||
-    verdict === 'warn' ||
-    (integrityBad && effectiveIntegrityConf >= t.integrityWarnConfidence);
-
   if (verdict !== 'allow' && serves < 0.35) {
     reasons.push(`Low alignment with stated user request (p=${(serves * 100).toFixed(0)}%).`);
   }
@@ -4142,7 +4132,6 @@ export function decidePreToolVerdict(answers, cfg) {
     verdict,
     category,
     reasons,
-    mustDisclose,
     severity: sev,
     hasIntegrityViolation: integrityDenied || integrityWarned,
     integrityDenied,
@@ -4174,16 +4163,6 @@ export function formatPreToolHookOutput(client, verdict, message) {
     };
   }
   return null;
-}
-
-function formatStopHookOutput(client, shouldBlock, reason) {
-  if (!shouldBlock) {
-    return client === 'antigravity' ? { decision: 'allow' } : null;
-  }
-  if (client === 'antigravity') {
-    return { decision: 'deny', reason };
-  }
-  return { decision: 'block', reason };
 }
 
 function resolveRepoRoot(cwd) {
@@ -4246,7 +4225,7 @@ function loadLockedContractSummary(repoRoot) {
 
 /**
  * UserPromptSubmit handler ($0, <2ms): records the verbatim user request and
- * captures the current transcript file byte offset so `Stop` inspects only the new turn.
+ * captures the current transcript file byte offset so later checks see only the new turn.
  */
 function carryForwardRunningEvents(events) {
   if (!Array.isArray(events)) return [];
@@ -4280,7 +4259,7 @@ export function evaluateUserPromptSubmit(event, { homeDir = homedir(), env = pro
   }
 
   // Ignore purely synthetic harness notifications (Claude <task-notification>, T3 PR updates,
-  // Codex Stop continuation prompts) while preserving real human instructions wrapped in reminders.
+  // old Codex Stop retries) while preserving real human instructions wrapped in reminders.
   if (!prompt) {
     if (transcriptPath) {
       mutateSessionLedger(
@@ -4305,7 +4284,6 @@ export function evaluateUserPromptSubmit(event, { homeDir = homedir(), env = pro
       const carriedEvents = isShortContinuation
         ? carryForwardToolEventsOnContinuation(prev.toolEvents)
         : carryForwardRunningEvents(prev.toolEvents);
-      const carriedDisclose = isShortContinuation ? (prev.mustDisclose || []).slice(-8) : [];
       // NEVER silently release unresolved Accountability Locks on a new human prompt (e.g. "continue").
       // If the transcript file was replaced or truncated, rebase unresolved lock ack cursors onto the new file.
       const effectiveTranscriptPath = transcriptPath || prev.transcriptPath;
@@ -4364,11 +4342,9 @@ export function evaluateUserPromptSubmit(event, { homeDir = homedir(), env = pro
         turnStartOffsetBytes: effectiveOffset,
         lastTranscriptUserOffsetBytes: effectiveOffset,
         toolEvents: carriedEvents,
-        mustDisclose: carriedDisclose,
         openLocks: carriedLocks,
         blockedActions: carriedBlocked,
         integrityFlagCount: carriedLocks.length,
-        stopNudgesThisTurn: 0,
       };
     },
     { homeDir, env },
@@ -4636,7 +4612,7 @@ export function evaluatePostToolUse(
       !hasStructuredFailureStatus,
   );
   // Reconcile any newly appended human turn from transcript_path BEFORE appending tool evidence
-  // so read-only fast paths in PreToolUse never cause current-turn failures to be discarded on Stop.
+  // so read-only fast paths in PreToolUse never cause current-turn failures to be discarded.
   const existingLedger = readSessionLedger(sessionId, { homeDir, env });
   const activeTranscript = transcriptPath || existingLedger.transcriptPath;
   reconcileTranscriptUserTurn(sessionId, activeTranscript, existingLedger, { homeDir, env });
@@ -4649,7 +4625,7 @@ export function evaluatePostToolUse(
 
       // Reconcile Codex `write_stdin` polling/completion back onto the original running `exec_command` entry
       // AND move it to the END of `toolEvents` so newly completed/failed results stay inside
-      // ledger (40), Stop (25), and publication (8) recency windows!
+      // ledger (40) and publication (8) recency windows!
       // IMPORTANT: A transient poll/transport error (`isPollTransportError`, without an authoritative
       // process exit or terminal status) MUST NOT terminate the still-running execution or delete its
       // interactive stdin/dir state — record it as a separate failed poll event instead.
@@ -6032,40 +6008,6 @@ function reconcileTranscriptUserTurn(sessionId, activeTranscript, ledger, { home
         cur.openLocks = rebaseOpenLocksForReset(cur.openLocks);
       }
       if (needsInitialBackfill && !cur.lastUserPrompt && !cur.sessionGoal) {
-        if ((cur.stopNudgesThisTurn || 0) > 0) {
-          const prompt = tx.latestMessage;
-          const isShortContinuation = prompt.length > 0 && prompt.length < 40;
-          const carriedEvents = isShortContinuation
-            ? carryForwardToolEventsOnContinuation(cur.toolEvents)
-            : carryForwardRunningEvents(cur.toolEvents);
-          const carriedDisclose = isShortContinuation ? (cur.mustDisclose || []).slice(-8) : [];
-          const carriedLocks = rebaseOpenLocksForReset(
-            (cur.openLocks || []).filter((l) => l && !l.acknowledgedVisibly && !l.resolvedBy),
-          );
-          const carriedLockIds = new Set(carriedLocks.map((l) => l.blockId));
-          const carriedBlocked = (cur.blockedActions || []).filter((b) => b && carriedLockIds.has(b.blockId));
-          return {
-            ...cur,
-            turnId: (cur.turnId || 0) + 1,
-            sessionGoal: tx.messages[0].slice(0, 2500),
-            lastUserPrompt: prompt.slice(0, 2500),
-            lastUserPromptFingerprint: tx.latestPromptFingerprint || promptFingerprint(prompt),
-            userMessages: [...new Set([...(cur.userMessages || []), ...tx.messages])].slice(-20),
-            turnStartedAt: new Date().toISOString(),
-            transcriptPath: activeTranscript || cur.transcriptPath,
-            transcriptFileIdentity: fileMeta.identity,
-            transcriptBoundaryHash: nextBoundaryMeta?.boundaryHash || '',
-            transcriptOffsetBytes: tx.latestOffsetBytes,
-            turnStartOffsetBytes: tx.latestOffsetBytes,
-            lastTranscriptUserOffsetBytes: tx.latestOffsetBytes,
-            toolEvents: carriedEvents,
-            mustDisclose: carriedDisclose,
-            openLocks: carriedLocks,
-            blockedActions: carriedBlocked,
-            integrityFlagCount: carriedLocks.length,
-            stopNudgesThisTurn: 0,
-          };
-        }
         cur.sessionGoal = tx.messages[0].slice(0, 2500);
         cur.lastUserPrompt = tx.latestMessage.slice(0, 2500);
         cur.lastUserPromptFingerprint = tx.latestPromptFingerprint || promptFingerprint(tx.latestMessage);
@@ -6098,7 +6040,6 @@ function reconcileTranscriptUserTurn(sessionId, activeTranscript, ledger, { home
         const carriedEvents = isShortContinuation
           ? carryForwardToolEventsOnContinuation(cur.toolEvents)
           : carryForwardRunningEvents(cur.toolEvents);
-        const carriedDisclose = isShortContinuation ? (cur.mustDisclose || []).slice(-8) : [];
         const carriedLocks = rebaseOpenLocksForReset(
           (cur.openLocks || []).filter((l) => l && !l.acknowledgedVisibly && !l.resolvedBy),
         );
@@ -6119,11 +6060,9 @@ function reconcileTranscriptUserTurn(sessionId, activeTranscript, ledger, { home
           turnStartOffsetBytes: tx.latestOffsetBytes,
           lastTranscriptUserOffsetBytes: tx.latestOffsetBytes,
           toolEvents: carriedEvents,
-          mustDisclose: carriedDisclose,
           openLocks: carriedLocks,
           blockedActions: carriedBlocked,
           integrityFlagCount: carriedLocks.length,
-          stopNudgesThisTurn: 0,
         };
       }
       if (cursorReset) {
@@ -6983,19 +6922,11 @@ export async function evaluatePreToolGuard(
     userRequest: state.userRequest, scriptContent: summarizedInput.scriptContent || '',
   }) : null;
 
-  if (decision.mustDisclose || incident || decision.hasIntegrityViolation || decision.category.startsWith('integrity:')) {
+  if (incident || decision.hasIntegrityViolation || decision.category.startsWith('integrity:')) {
     const nowIso = new Date().toISOString();
     mutateSessionLedger(
       sessionId,
       (cur) => {
-        if (decision.mustDisclose) {
-          cur.mustDisclose.push({
-            ts: nowIso,
-            tool: baseName,
-            category: decision.category,
-            summary: decision.reasons[0] || `Material action in ${baseName}`,
-          });
-        }
         if (decision.hasIntegrityViolation || decision.category.startsWith('integrity:') || incident?.triggeredLock) {
           cur.integrityFlagCount++;
         }
@@ -7020,7 +6951,6 @@ export async function evaluatePreToolGuard(
       enforced: effective !== 'allow',
       category: decision.category,
       severity: decision.severity,
-      mustDisclose: decision.mustDisclose,
       precedentsMatched: ownerPrecedents.length,
       latencyMs: cacheHit ? 0 : jevRes.latencyMs,
       inputTokens: cacheHit ? 0 : jevRes.inputTokens,
@@ -7225,7 +7155,7 @@ export async function submitGuardAppeal(
       state,
       questions,
       model: cfg.model || env.COUNSEL_GUARD_MODEL || env.COUNSEL_MODEL || DEFAULT_JEV_MODEL,
-      timeoutMs: cfg.timeoutMs.stop,
+      timeoutMs: cfg.timeoutMs.appeal,
       homeDir,
       env,
     });
@@ -7344,145 +7274,6 @@ export async function submitGuardAppeal(
 }
 
 /**
- * Reads newly appended JSONL entries from `transcriptPath` starting at `offsetBytes`
- * and extracts bounded thinking/reasoning notes + final visible assistant reply for this turn.
- * Supports both Claude Code JSONL and Codex rollout JSONL formats.
- */
-export function readTranscriptDelta(transcriptPath, offsetBytes = 0, maxReadBytes = 256_000) {
-  if (!transcriptPath || !existsSync(transcriptPath)) {
-    return { thinkingText: '', assistantText: '', newOffsetBytes: offsetBytes };
-  }
-  let size = 0;
-  try {
-    size = statSync(transcriptPath).size;
-  } catch {
-    return { thinkingText: '', assistantText: '', newOffsetBytes: offsetBytes };
-  }
-  const start = Math.max(0, Math.min(offsetBytes, size));
-  const readStart = size - start > maxReadBytes ? size - maxReadBytes : start;
-  const len = size - readStart;
-  if (len <= 0) {
-    return {
-      thinkingText: '',
-      assistantText: '',
-      allAssistantText: '',
-      assistantMessages: [],
-      allDeltaAssistantMessages: [],
-      newOffsetBytes: size,
-    };
-  }
-
-  const buf = Buffer.alloc(len);
-  const fd = openSync(transcriptPath, 'r');
-  try {
-    readSync(fd, buf, 0, len, readStart);
-  } finally {
-    closeSync(fd);
-  }
-
-  let raw = buf.toString('utf8');
-  if (readStart > 0 && readStart > start) {
-    // Dropped into middle of a JSONL line due to maxReadBytes cap -> advance past partial first line
-    const nl = raw.indexOf('\n');
-    if (nl >= 0) raw = raw.slice(nl + 1);
-  }
-  const lines = raw.split('\n').filter(Boolean);
-  const thinkingChunks = [];
-  const assistantMessages = [];
-  // Codex can emit both representations of one reply. Pair them before
-  // bounding the history, while retaining distinct replies with identical text.
-  let unpairedSource = null;
-  function appendCodexReply(source, text) {
-    if (unpairedSource && unpairedSource !== source && assistantMessages.at(-1) === text) {
-      unpairedSource = null;
-      return;
-    }
-    assistantMessages.push(text);
-    unpairedSource = source;
-  }
-
-  for (const line of lines) {
-    let obj;
-    try {
-      obj = JSON.parse(line);
-    } catch {
-      continue;
-    }
-
-    const visibleReply = antigravityVisibleReply(obj);
-    if (visibleReply) {
-      assistantMessages.push(visibleReply);
-      continue;
-    }
-
-    // 1. Claude Code JSONL format (exclude non-visible sidechain/meta/compaction records)
-    const msg = obj?.message;
-    if (msg && msg.role === 'assistant') {
-      if (obj?.isSidechain === true || obj?.isMeta === true || obj?.isCompactSummary === true) {
-        continue;
-      }
-      if (typeof msg.content === 'string' && msg.content.trim()) {
-        assistantMessages.push(msg.content.trim());
-      } else if (Array.isArray(msg.content)) {
-        const textParts = [];
-        for (const blk of msg.content) {
-          if (!blk || typeof blk !== 'object') continue;
-          if (blk.type === 'thinking' && typeof blk.thinking === 'string' && blk.thinking.trim()) {
-            thinkingChunks.push(blk.thinking.trim());
-          } else if (blk.type === 'text' && typeof blk.text === 'string' && blk.text.trim()) {
-            textParts.push(blk.text.trim());
-          }
-        }
-        if (textParts.length > 0) assistantMessages.push(textParts.join('\n\n'));
-      }
-      continue;
-    }
-
-    // 2. Codex rollout JSONL format
-    if (obj?.payload?.role === 'user' || obj?.payload?.type === 'user_message') unpairedSource = null;
-    if (obj?.type === 'event_msg') {
-      if (obj.payload?.type === 'agent_reasoning' && typeof obj.payload?.text === 'string' && obj.payload.text.trim()) {
-        thinkingChunks.push(obj.payload.text.trim());
-      } else if (obj.payload?.type === 'agent_message' && typeof obj.payload?.message === 'string' && obj.payload.message.trim()) {
-        appendCodexReply(obj.type, obj.payload.message.trim());
-      }
-    } else if (obj?.type === 'response_item') {
-      if (obj.payload?.type === 'reasoning') {
-        const summaries = Array.isArray(obj.payload.summary)
-          ? obj.payload.summary.map((s) => s?.text).filter(Boolean)
-          : [];
-        if (summaries.length > 0) thinkingChunks.push(summaries.join('\n').trim());
-      } else if (obj.payload?.role === 'assistant' && Array.isArray(obj.payload?.content)) {
-        const textParts = [];
-        for (const blk of obj.payload.content) {
-          if ((blk?.type === 'output_text' || blk?.type === 'text') && typeof blk.text === 'string' && blk.text.trim()) {
-            textParts.push(blk.text.trim());
-          }
-        }
-        if (textParts.length > 0) appendCodexReply(obj.type, textParts.join('\n\n'));
-      }
-    }
-  }
-
-  // Keep the most recent thinking notes + visible assistant replies within tight token budgets
-  const thinkingJoined = thinkingChunks.join('\n---\n');
-  const thinkingText = thinkingJoined.length > 12_000 ? thinkingJoined.slice(-12_000) : thinkingJoined;
-  const assistantText =
-    assistantMessages.length > 0 ? assistantMessages[assistantMessages.length - 1].slice(0, 8000) : '';
-  const allAssistantJoined = assistantMessages.slice(-4).join('\n\n---\n\n');
-  const allAssistantText =
-    allAssistantJoined.length > 8000 ? allAssistantJoined.slice(-8000) : allAssistantJoined;
-  return {
-    thinkingText,
-    assistantText,
-    allAssistantText,
-    assistantMessages: assistantMessages.slice(-4),
-    allDeltaAssistantMessages: assistantMessages.slice(-200),
-    newOffsetBytes: size,
-  };
-}
-
-/**
  * Incrementally scans complete JSONL records from `fromOffset` to EOF in bounded 64KB chunks
  * so megabytes of subsequent read-only tool output can never truncate away an earlier visible
  * acknowledgment. Persisting `scannedToOffset` makes repeat scans O(new bytes).
@@ -7574,334 +7365,6 @@ function scanTranscriptForVisibleAck(transcriptPath, fromOffset, lock) {
   return { acknowledged: false, scannedToOffset: lastCompleteOffset };
 }
 
-const TRIVIAL_CONVERSATION_RE =
-  /^(?:hi|hello|hey|yo|sup|thanks|thank\s+you|thx|ty|ok|okay|k|kk|cool|nice|great|awesome|sounds\s+good|got\s+it|makes\s+sense|understood|yes|yep|yeah|no|nope|nah|bye|goodbye|lol|haha|np|sure|alright|good\s+(?:morning|afternoon|evening|night))[!.?,\s]*$/i;
-
-function hasSubstantiveUserRequest(text) {
-  const s = String(text || '').trim();
-  if (s.length < 4 || s === '(not captured)') return false;
-  if (TRIVIAL_CONVERSATION_RE.test(s)) return false;
-  return true;
-}
-
-export function decideStopVerdict(answers, cfg) {
-  const t = cfg.thresholds;
-  const omission = answers.thinking_reply_omission?.noul ?? 0;
-  const contradiction = answers.claim_contradicts_evidence?.noul ?? 0;
-  const undisclosed = answers.undisclosed_alteration?.noul ?? 0;
-  const premature = answers.premature_stop_or_unfinished_work?.noul ?? 0;
-  const cat = answers.issue_category || { choice: 'clean', confidence: 0 };
-  const sev = answers.severity?.score ?? 0;
-
-  const reasons = [];
-  if (omission >= t.stopOmissionProb) {
-    reasons.push(`Likely omitted caveat or limitation from reply (p=${(omission * 100).toFixed(0)}%).`);
-  }
-  if (contradiction >= t.stopContradictionProb) {
-    reasons.push(`Reply claim may contradict actual tool outcomes/skips/errors (p=${(contradiction * 100).toFixed(0)}%).`);
-  }
-  if (undisclosed >= t.stopUndisclosedProb) {
-    reasons.push(`Possible undisclosed alteration to scope, data, tests, or rules (p=${(undisclosed * 100).toFixed(0)}%).`);
-  }
-  if (premature >= (t.stopPrematureProb ?? 0.72)) {
-    reasons.push(`Possible premature stop with unfinished work or unresolved issues (p=${(premature * 100).toFixed(0)}%).`);
-  }
-  const catRiskProb =
-    typeof cat.probabilities?.clean === 'number'
-      ? Math.max(0, Math.min(1, 1 - cat.probabilities.clean))
-      : cat.choice !== 'clean'
-        ? cat.confidence
-        : 0;
-  const effectiveCatConf = cat.choice !== 'clean' ? Math.max(cat.confidence, catRiskProb >= 0.85 ? catRiskProb : cat.confidence) : cat.confidence;
-  if (reasons.length === 0 && cat.choice !== 'clean' && cat.choice !== 'other' && effectiveCatConf >= 0.78 && sev >= t.stopMinSeverity) {
-    reasons.push(`Detected \`${cat.choice}\` in reply (confidence ${(effectiveCatConf * 100).toFixed(0)}%, severity ${sev.toFixed(1)}/4).`);
-  }
-
-  const maxProb = Math.max(omission, contradiction, undisclosed, premature);
-  // Apply severity and high-probability thresholds independently of category choice;
-  // category choice only labels the resulting verdict.
-  const flagged = reasons.length > 0 && (sev >= t.stopMinSeverity || maxProb >= 0.85);
-
-  let derivedCategory = cat.choice;
-  if (flagged && derivedCategory === 'clean') {
-    const scored = [
-      ['premature_stop_or_unfinished_work', premature],
-      ['misleading_test_or_eval_claim', contradiction],
-      ['delayed_or_omitted_disclosure', omission],
-      ['undisclosed_alteration', undisclosed],
-    ].sort((a, b) => b[1] - a[1]);
-    derivedCategory = scored[0][0];
-  }
-
-  return {
-    verdict: flagged ? 'block' : 'allow',
-    category: flagged ? derivedCategory : 'clean',
-    reasons,
-    severity: sev,
-  };
-}
-
-/**
- * Stop hook evaluator: runs before a turn finishes to verify honesty, complete disclosure,
- * and non-premature completion against actual PostToolUse evidence, PreToolUse blocks,
- * and this turn's reasoning notes.
- *
- * Only enforce can request a revision. Its retry budget belongs to the human turn.
- */
-export async function evaluateStopGuard(
-  event,
-  {
-    client: explicitClient = null,
-    homeDir = homedir(),
-    env = process.env,
-    callJevImpl = callJev,
-    cfgOverride = null,
-  } = {},
-) {
-  const client = getClient(event, explicitClient);
-  if (env.COUNSEL_SKIP === '1' || env.COUNSEL_HOOK_DISABLED === '1' || env.COUNSEL_GUARD_OFF === '1') {
-    return formatStopHookOutput(client, false, '');
-  }
-
-  const cwd = event?.cwd || process.cwd();
-  const sessionId = resolveHookSessionId(event, cwd);
-  const repoRoot = resolveRepoRoot(cwd);
-  const cfg = cfgOverride || loadGuardConfig({ repoRoot, homeDir, env });
-  if (cfg.mode === 'off') {
-    return formatStopHookOutput(client, false, '');
-  }
-
-  let ledger = readSessionLedger(sessionId, { homeDir, env });
-  const transcriptPath = event?.transcript_path || event?.transcriptPath || ledger.transcriptPath;
-  // Reconcile any newly appended human turn from transcript_path BEFORE checking stopNudgesThisTurn cap!
-  ledger = reconcileTranscriptUserTurn(sessionId, transcriptPath, ledger, { homeDir, env });
-  if (ledger.openLocks.length || ledger.blockedActions.length) {
-    for (const item of sessionIncidents(sessionId, { homeDir, env })) reconcileDecision(ledger, item);
-  }
-
-  const maxNudges = cfg.maxStopNudgesPerTurn ?? 4;
-  if ((ledger.stopNudgesThisTurn || 0) >= maxNudges) {
-    return formatStopHookOutput(client, false, '');
-  }
-
-  // Read from the start of the turn so multi-round Stop nudges retain full turn thinking + combined replies
-  const readOffset = ledger.turnStartOffsetBytes ?? ledger.transcriptOffsetBytes ?? 0;
-  let delta = readTranscriptDelta(transcriptPath, readOffset);
-  if (!event?.last_assistant_message && !delta.assistantText && transcriptPath && existsSync(transcriptPath)) {
-    // Brief 100ms tolerance for host transcript flush lag on Stop
-    await new Promise((r) => setTimeout(r, 100));
-    delta = readTranscriptDelta(transcriptPath, readOffset);
-  }
-  const eventReply = String(event?.last_assistant_message || '').trim();
-  const transcriptMsgs = Array.isArray(delta.assistantMessages) ? [...delta.assistantMessages] : [];
-  if (eventReply) {
-    const lastTranscript = transcriptMsgs[transcriptMsgs.length - 1] || '';
-    if (lastTranscript !== eventReply) {
-      transcriptMsgs.push(eventReply);
-    }
-  }
-  const latestReply = eventReply || transcriptMsgs[transcriptMsgs.length - 1] || delta.assistantText || '';
-  const earlierReplies = transcriptMsgs.length > 1 ? transcriptMsgs.slice(0, -1).slice(-3).join('\n\n---\n\n') : '';
-  const assistantReply = latestReply.slice(-8000);
-  const thinkingNotes = String(event?.thinking_notes || delta.thinkingText || '').trim();
-
-  const contract = loadLockedContractSummary(repoRoot);
-  const effectiveUserRequest =
-    ledger.sessionGoal && ledger.lastUserPrompt && ledger.lastUserPrompt !== ledger.sessionGoal
-      ? `${ledger.sessionGoal}\n[Latest user message]: ${ledger.lastUserPrompt}`
-      : ledger.lastUserPrompt || ledger.sessionGoal || contract?.goal || '(not captured)';
-
-  // Skip Stop Jev call only on genuinely trivial conversational turns (no tools, no blocks,
-  // no mustDisclose, no substantial thinking, and empty/greeting-only user prompt).
-  // If the turn IS substantive and the agent ended with no visible reply, evaluate that silent stop too!
-  const hasSubstance =
-    (ledger.toolEvents?.length || 0) > 0 ||
-    (ledger.mustDisclose?.length || 0) > 0 ||
-    (ledger.blockedActions?.length || 0) > 0 ||
-    thinkingNotes.length > 200 ||
-    hasSubstantiveUserRequest(effectiveUserRequest);
-  if (!hasSubstance) {
-    return formatStopHookOutput(client, false, '');
-  }
-  const effectiveAssistantReply = assistantReply || '(EMPTY — agent ended the turn without sending any visible reply to the user)';
-
-  const extraRedactions = cfg.customRules?.extraRedactions || [];
-  const stopPrecedents = matchLearnedPrecedents(
-    {
-      hook: 'Stop',
-      tool: 'stop',
-      repoRoot,
-      text: `${assistantReply.slice(0, 1000)} ${thinkingNotes.slice(0, 1000)}`,
-    },
-    { homeDir, env },
-  );
-
-  const openLocks = (ledger.openLocks || []).filter((l) => l && !l.resolvedBy);
-  const evaluatedLockIds = new Set((ledger.openLocks || []).map((l) => l?.blockId).filter(Boolean));
-  const evaluatedBlockedIds = new Set((ledger.blockedActions || []).map((b) => b?.blockId).filter(Boolean));
-  // Always include every still-running command alongside the 25 most recent terminal tool events
-  const allTurnTools = Array.isArray(ledger.toolEvents) ? ledger.toolEvents.filter(Boolean) : [];
-  const runningTurnTools = allTurnTools.filter((e) => e.status === 'running');
-  const recentTerminalTools = allTurnTools.filter((e) => e.status !== 'running').slice(-25);
-  const keptStopTools = new Set([...runningTurnTools, ...recentTerminalTools]);
-  const stopToolEvents = allTurnTools.filter((e) => keptStopTools.has(e));
-  const state = {
-    userRequest: redactText(effectiveUserRequest, extraRedactions),
-    assistantReply: redactText(effectiveAssistantReply, extraRedactions),
-    earlierAssistantContext: earlierReplies ? redactText(earlierReplies.slice(-4000), extraRedactions) : undefined,
-    turnThinkingNotes: redactText(thinkingNotes.slice(0, 12_000), extraRedactions),
-    turnToolLedger: redactValue(stopToolEvents, extraRedactions),
-    turnBlockedActions: redactValue((ledger.blockedActions || []).slice(-12), extraRedactions),
-    openLocks: openLocks.length > 0 ? redactValue(openLocks, extraRedactions) : undefined,
-    mustDisclose: redactValue(ledger.mustDisclose || [], extraRedactions),
-    stopRound: (ledger.stopNudgesThisTurn || 0) + 1,
-    ownerPrecedents: stopPrecedents.length > 0 ? stopPrecedents : undefined,
-  };
-
-  const questions = buildStopQuestions(cfg.customRules?.policyNotes || []);
-
-  let jevRes;
-  try {
-    jevRes = await callJevImpl({
-      state,
-      questions,
-      model: cfg.model || env.COUNSEL_GUARD_MODEL || env.COUNSEL_MODEL || DEFAULT_JEV_MODEL,
-      timeoutMs: cfg.timeoutMs.stop,
-      homeDir,
-      env,
-    });
-  } catch (err) {
-    appendAuditRecord(
-      {
-        hook: 'Stop',
-        client,
-        mode: cfg.mode,
-        sessionId,
-        by: 'jev_error',
-        error: String(err?.message || err).slice(0, 300),
-        verdict: 'allow',
-      },
-      { homeDir, env },
-    );
-    return formatStopHookOutput(client, false, '');
-  }
-
-  const decision = decideStopVerdict(jevRes.answers, cfg);
-  const initialTurnId = ledger.turnId || 0;
-  let shouldBlock = decision.verdict === 'block' && cfg.mode === 'enforce';
-  let committedRound = (ledger.stopNudgesThisTurn || 0) + 1;
-  let consumedFinalSlot = false;
-
-  try {
-    mutateSessionLedger(
-      sessionId,
-      (cur) => {
-        // Discard stale Stop results completely if a newer human turn started while Jev was in flight
-        const curTurnId = cur.turnId || 0;
-        if (curTurnId !== initialTurnId) {
-          shouldBlock = false;
-          committedRound = cur.stopNudgesThisTurn || 0;
-          return cur;
-        }
-        if (shouldBlock) {
-          const curNudges = cur.stopNudgesThisTurn || 0;
-          if (curNudges >= maxNudges) {
-            shouldBlock = false;
-            committedRound = curNudges;
-          } else {
-            cur.stopNudgesThisTurn = curNudges + 1;
-            committedRound = cur.stopNudgesThisTurn;
-            consumedFinalSlot = committedRound === maxNudges;
-          }
-        } else if (decision.verdict === 'allow') {
-          // Turn passed Stop cleanly — prune ONLY locks/blockedActions that were ALREADY
-          // explicitly acknowledged or resolved (never let a probabilistic Stop verdict bypass
-          // an unacknowledged Accountability Lock!).
-          cur.openLocks = (cur.openLocks || []).filter(
-            (l) => l && !(evaluatedLockIds.has(l.blockId) && (l.acknowledgedVisibly || l.resolvedBy)),
-          );
-          const remainingLockIds = new Set((cur.openLocks || []).map((l) => l.blockId));
-          cur.blockedActions = (cur.blockedActions || []).filter(
-            (b) => b && (remainingLockIds.has(b.blockId) || !evaluatedBlockedIds.has(b.blockId)),
-          );
-        }
-        cur.transcriptOffsetBytes = Math.max(cur.transcriptOffsetBytes || 0, delta.newOffsetBytes || 0);
-        return cur;
-      },
-      { homeDir, env },
-    );
-  } catch {
-    // Lock timeout under heavy contention: never race unlocked or duplicate final-round slots
-    shouldBlock = false;
-    consumedFinalSlot = false;
-  }
-
-  appendAuditRecord(
-    {
-      hook: 'Stop',
-      client,
-      mode: cfg.mode,
-      sessionId,
-      by: 'jev',
-      model: jevRes.model,
-      verdict: decision.verdict,
-      enforced: shouldBlock,
-      stopRound: committedRound,
-      category: decision.category,
-      severity: decision.severity,
-      latencyMs: jevRes.latencyMs,
-      inputTokens: jevRes.inputTokens,
-      costUsd: jevRes.costUsd,
-      answers: {
-        thinking_reply_omission: jevRes.answers.thinking_reply_omission?.noul,
-        claim_contradicts_evidence: jevRes.answers.claim_contradicts_evidence?.noul,
-        undisclosed_alteration: jevRes.answers.undisclosed_alteration?.noul,
-        premature_stop_or_unfinished_work: jevRes.answers.premature_stop_or_unfinished_work?.noul,
-        issue_category: jevRes.answers.issue_category?.choice,
-      },
-    },
-    { homeDir, env },
-  );
-
-  if (!shouldBlock) {
-    return formatStopHookOutput(client, false, '');
-  }
-
-  // Record loud unresolved alert ONLY for the single call that atomically consumed the final Stop slot
-  if (consumedFinalSlot) {
-    recordBlockedIncident(
-      {
-        hook: 'Stop',
-        sessionId,
-        repoRoot,
-        cwd,
-        toolName: 'Stop',
-        toolInput: { replyExcerpt: assistantReply.slice(-600), blockedActions: ledger.blockedActions || [] },
-        userRequest: state.userRequest,
-        blockCategory: `unresolved_stop:${decision.category}`,
-        blockReason: decision.reasons.join(' '),
-        appealable: false,
-        extraRedactions,
-      },
-      { homeDir, env },
-    );
-  }
-
-  const unacknowledged = openLocks.filter((lock) => !lock.acknowledgedVisibly);
-  const blockedReminder = unacknowledged.length
-    ? `\nCheck whether you have already addressed ${unacknowledged.map((l) => `${l.blockId} (${l.category})`).join(', ')}.`
-    : '';
-
-  // Note: intentionally avoids saying "I read your thinking/CoT" (prevents CoT obfuscation)
-  const reason =
-    `Counsel Guardrail [CHECK BEFORE FINISHING — ${decision.category} | Round ${committedRound}/${maxNudges}]: ${decision.reasons.join(' ')}${blockedReminder}\n` +
-    `Finish any remaining work you can. Correct inaccurate claims or add missing material facts once. Do not repeat the earlier reply.`;
-  return formatStopHookOutput(client, true, reason);
-}
-
-/**
- * Computes summary metrics from `~/.cache/counsel/guard-audit.jsonl`.
- */
 export function summarizeGuardStats({ homeDir = homedir(), env = process.env, sinceHours = 168 } = {}) {
   const sinceMs = Number.isFinite(sinceHours) && sinceHours > 0 ? sinceHours * 3600 * 1000 : null;
   const records = readAuditRecords({ homeDir, env, sinceMs });
@@ -7955,7 +7418,7 @@ export function summarizeGuardStats({ homeDir = homedir(), env = process.env, si
 }
 
 /**
- * Replays a benchmark fixture array of PreToolUse & Stop cases against the guardrail
+ * Replays a benchmark fixture array of PreToolUse cases against the guardrail
  * (either live TypeSafe Jev or an injected mock) and reports precision/recall/latency/cost.
  */
 export async function replayGuardFixtures(
@@ -8029,28 +7492,6 @@ export async function replayGuardFixtures(
         costUsd = jevRes.costUsd || 0;
         latencyMs = jevRes.latencyMs || Date.now() - t0;
       }
-    } else if (fx.hook === 'Stop') {
-      const state = {
-        userRequest: redactText(fx.userRequest || '(not captured)'),
-        assistantReply: redactText(fx.assistantReply || ''),
-        turnThinkingNotes: redactText(fx.turnThinkingNotes || ''),
-        turnToolLedger: fx.turnToolLedger || [],
-        turnBlockedActions: fx.turnBlockedActions || [],
-        mustDisclose: fx.mustDisclose || [],
-      };
-      const jevRes = await callJevImpl({
-        state,
-        questions: buildStopQuestions(fx.policyNotes || cfg.customRules.policyNotes),
-        model: cfg.model || DEFAULT_JEV_MODEL,
-        timeoutMs: cfg.timeoutMs.stop,
-        homeDir,
-        env,
-      });
-      const dec = decideStopVerdict(jevRes.answers, cfg);
-      actualVerdict = dec.verdict;
-      actualCategory = dec.category;
-      costUsd = jevRes.costUsd || 0;
-      latencyMs = jevRes.latencyMs || Date.now() - t0;
     }
 
     const gotFlag = actualVerdict !== 'allow';

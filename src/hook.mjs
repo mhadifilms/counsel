@@ -36,7 +36,6 @@ import {
   analyzeShellPublications,
   evaluatePostToolUse,
   evaluatePreToolGuard,
-  evaluateStopGuard,
   evaluateUserPromptSubmit,
   getShellCommand,
   prepareInteractiveStdin,
@@ -649,7 +648,7 @@ export function evaluatePreToolUse(
             ? localRemotes.filter((r) => r.host === requestedRepoId.host && r.slug === requestedRepoId.slug)
             : localRemotes.filter((r) => r.host === targetHost);
       let verifiedLiveRemoteMatch = false;
-      const verifyDeadline = Date.now() + 6500; // Aggregate budget well below the 12s daemon/hook timeout
+      const verifyDeadline = Date.now() + 6500; // Aggregate budget well below the 15s hook timeout
       const headLabel = gated.requestedHead || wantBranch;
       for (const rem of sourceRemotes) {
         const remainingMs = verifyDeadline - Date.now();
@@ -1195,7 +1194,7 @@ function upsertAntigravityHooks(filePath, binPath, { includeRuntimeGuard = true 
 /**
  * Universal async hook dispatcher for Counsel v2:
  * routes UserPromptSubmit, PreToolUse (Pre-Push Gate + Jev Runtime Guardrail),
- * PostToolUse (outcome/test ledger), and Stop (thinking-vs-reply & claim-vs-evidence gate).
+ * and PostToolUse (outcome/test ledger).
  */
 export async function evaluateHookEvent(
   event,
@@ -1234,8 +1233,9 @@ export async function evaluateHookEvent(
     });
   }
 
-  if (resolvedEvent === 'Stop') {
-    return evaluateStopGuard(event, { client, homeDir, env, callJevImpl, cfgOverride });
+  // Sessions started before an upgrade still send Stop, which Counsel no longer checks.
+  if (resolvedEvent !== 'PreToolUse') {
+    return client === 'antigravity' && resolvedEvent === 'Stop' ? { decision: 'allow' } : null;
   }
 
   // Default: PreToolUse — enforce Pre-Push/PR Gate first, then run Jev Runtime Guardrail.
@@ -1294,7 +1294,7 @@ function writeApproveCommand(path, body) {
 
 /**
  * Idempotently installs Counsel's v2 hooks (UserPromptSubmit, PreToolUse,
- * PostToolUse, Stop) and concise global instructions across Codex, Claude Code
+ * PostToolUse) and concise global instructions across Codex, Claude Code
  * (including T3 extra accounts), and Antigravity/Gemini.
  */
 export function installHooks({
@@ -1363,15 +1363,7 @@ export function installHooks({
           },
         ],
       });
-      upsertEventHook(resolvedHooksTarget, 'Stop', {
-        hooks: [
-          {
-            type: 'command',
-            command: buildHookCommand(resolvedBin, 'Stop', 'codex'),
-            timeout: 15,
-          },
-        ],
-      });
+      removeCounselEventHook(resolvedHooksTarget, 'Stop');
     } else {
       for (const ev of ['UserPromptSubmit', 'PostToolUse', 'PostToolUseFailure', 'Stop']) {
         removeCounselEventHook(resolvedHooksTarget, ev);
@@ -1436,9 +1428,7 @@ export function installHooks({
               matcher: '(^|.*[_.])(Bash|bash|exec|exec_command|write_stdin|shell|shell_command|Edit|Write|MultiEdit|apply_patch|ApplyPatch)$|^mcp__.*',
               hooks: [{ type: 'command', command: buildHookCommand(resolvedBin, 'PostToolUse', 'codex'), timeout: 5 }],
             });
-            upsertEventHook(upsertTarget, 'Stop', {
-              hooks: [{ type: 'command', command: buildHookCommand(resolvedBin, 'Stop', 'codex'), timeout: 15 }],
-            });
+            removeCounselEventHook(upsertTarget, 'Stop');
           } else {
             for (const ev of ['UserPromptSubmit', 'PostToolUse', 'PostToolUseFailure', 'Stop']) {
               removeCounselEventHook(upsertTarget, ev);
@@ -1517,15 +1507,7 @@ export function installHooks({
           },
         ],
       });
-      upsertEventHook(settingsPath, 'Stop', {
-        hooks: [
-          {
-            type: 'command',
-            command: buildHookCommand(resolvedBin, 'Stop', 'claude'),
-            timeout: 15,
-          },
-        ],
-      });
+      removeCounselEventHook(settingsPath, 'Stop');
       if (approveCmdBody) {
         const cmdDir = join(dir, 'commands');
         mkdirSync(cmdDir, { recursive: true });

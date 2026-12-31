@@ -1,15 +1,14 @@
 # Counsel
 
-**Owner-controlled TypeSafe Jev (System One) AI guardrail, anti-sabotage monitor, and pre-PR counsel for coding agents.** Replace opaque vendor Auto Modes (Claude Code / OpenAI Codex) with a safety and integrity layer you actually own — catching destructive commands, stealth self-censorship, test weakening, silent data stripping, guard evasion, and thinking-vs-reply omissions **live while the agent works**, plus idea-phase debate and fresh-context pre-PR audits — on **any** Git repository, with **zero npm dependencies**.
+**Owner-controlled TypeSafe Jev (System One) AI guardrail, anti-sabotage monitor, and pre-PR counsel for coding agents.** Replace opaque vendor Auto Modes (Claude Code / OpenAI Codex) with a safety and integrity layer you actually own — catching destructive commands, stealth self-censorship, test weakening, silent data stripping, and guard evasion **live while the agent works**, plus idea-phase debate and fresh-context pre-PR audits — on **any** Git repository, with **zero npm dependencies**.
 
-- **Own the safety & integrity layer (Auto Mode replacement):** Runs a deterministic <1ms fast-floor + warm Unix-socket daemon (`2–10ms` round-trip) + SHA-256 verdict cache + 1 parallel [TypeSafe Jev (System One)](https://docs.typesafe.ai) call (~80–250ms, ~$0.0001/check) across **`UserPromptSubmit`**, **`PreToolUse`**, **`PostToolUse`** / **`PostToolUseFailure`**, and **`Stop`** hooks — with configurable modes (`shadow`, `advise`, `enforce`, `off`), custom prose policies, and secret redaction before any network call.
+- **Own the safety & integrity layer (Auto Mode replacement):** Runs deterministic local checks + a SHA-256 verdict cache + 1 parallel [TypeSafe Jev (System One)](https://docs.typesafe.ai) call (~80–250ms, ~$0.0001/check) across **`UserPromptSubmit`**, **`PreToolUse`** and **`PostToolUse`** / **`PostToolUseFailure`** hooks — with configurable modes (`shadow`, `advise`, `enforce`, `off`), custom prose policies, and secret redaction before any network call.
 - **Review blocked actions.** Use `/approve` in chat to inspect a block. In your own terminal, run `counsel approve` to see the queue, inspect the redacted inputs and decide. Only the owner can issue a manual retry. Agents can submit evidence with `counsel guard appeal` or `counsel_guard_appeal` up to twice per action and six times per session. Counsel checks quotes against captured human messages.
 - **Resume work.** An integrity block can pause changes until the agent visibly names the block ID, affected target and corrective step, an appeal succeeds, or the owner approves or dismisses the block. Read-only review stays available. Disclosure or dismissal alone never authorizes a retry.
 - **Catches subtle sabotage & shortcuts Auto Mode misses:**
   - `PreToolUse`: reads invoked scripts before execution (catches hidden `pip install` / guard workarounds), flags weakened test assertions, cherry-picked seeds, dropped subtests, silent data/feature stripping, unilateral `AGENTS.md`/`RULES.md`/security-attribute edits (e.g. `com.apple.quarantine`), and catastrophic shell ops.
   - `PostToolUse`: `$0` turn ledger recording real exit codes and parsed test `passed / failed / skipped` counts.
-  - `Stop` checks the reply against tool results and blocked actions. In `advise` and `shadow` it logs findings without interrupting the reply. Only `enforce` can request a correction, up to four times per human turn by default. A correction can refer back to earlier disclosures. Automated feedback never resets the limit or counts as user approval. If the last attempt still needs a correction, Counsel records `unresolved_stop:*` in the pending queue.
-- **Cross-harness & zero repo lock-in:** `counsel install-hooks` wires all 4 lifecycle hooks (`UserPromptSubmit`, `PreToolUse`, `PostToolUse`, `Stop`) across **Claude Code** (including multi-account `~/.claude-t3/*`) and **Codex** (including `~/.codex-accounts/*` profiles and `mcp__.*` matchers), and installs the `PreToolUse` hook for **Antigravity/Gemini**, without clobbering existing user hooks or custom symlinks.
+- **Cross-harness & zero repo lock-in:** `counsel install-hooks` wires the lifecycle hooks (`UserPromptSubmit`, `PreToolUse`, `PostToolUse`) across **Claude Code** (including multi-account `~/.claude-t3/*`) and **Codex** (including `~/.codex-accounts/*` profiles and `mcp__.*` matchers), and installs the `PreToolUse` hook for **Antigravity/Gemini**, without clobbering existing user hooks or custom symlinks.
 - **Ultra-low cost:** Stage 1, Stage 2, and live guardrails run on TypeSafe Jev at **$0.042 / 1M input tokens** ($0 output). Trivial read-only tools/commands skip Jev in <2ms ($0). Stage 3's fresh-context adversarial verifier fires only on flagged diffs or `--pre-pr`.
 
 ---
@@ -20,14 +19,11 @@
 # 1. Provide your TypeSafe key via env OR ~/.config/counsel/typesafe.key (chmod 600)
 export TYPESAFE_AI_API_KEY="..."
 
-# 2. Install universal 4-hook guardrail + pre-push gate across Claude Code, Codex & Antigravity
+# 2. Install the guardrail hooks + pre-push gate across Claude Code, Codex & Antigravity
 #    Start in `shadow` to calibrate, `advise` to flag issues live, or `enforce` to replace Auto Mode
 counsel install-hooks --guard-mode advise --scope smart
 
-# 3. Start the optional warm Unix-socket daemon (~2-10ms fast-path vs ~120ms cold Node start)
-counsel guard daemon start          # listens on ~/.cache/counsel/guard.sock (0600, auto-exits 4h idle)
-
-# 4. Review in chat with /approve or use the owner's terminal
+# 3. Review in chat with /approve or use the owner's terminal
 counsel approve                         # interactive queue, Enter cancels
 counsel guard pending --compact          # read-only summaries
 counsel guard pending blk-a1b2c3         # detail and current retry state, even after a decision
@@ -37,7 +33,7 @@ counsel approve blk-a1b2c3 --dismiss     # release just this lock without granti
 counsel approve blk-a1b2c3 --reject      # revoke permission and keep the denial
 counsel guard learned list
 
-# 5. Manage modes, custom policies, telemetry, and replay benchmarks
+# 4. Manage modes, custom policies, telemetry, and replay benchmarks
 counsel guard status
 counsel guard mode enforce          # shadow | advise | enforce | off
 counsel guard scope all_writes      # smart (default) | all_writes | all
@@ -54,7 +50,7 @@ Unacknowledged locks stay reviewable beyond the normal 24-hour history window. O
 
 Deleting named temporary/scratch subdirectories (`~/.cache/agent-scratch/<task>`, `projects/<project>/scratch/<run>`, or git-ignored local scratch/output directories) is treated as routine cleanup, while deleting entire or wildcarded scratch roots (`scratch/*`, `agent-scratch/*`), canonical datasets, or approved experiment results remains flagged. On clients with `PostToolUse`, the guard can also pass up to 500 redacted output characters from recent checks of the same named scratch run when host, root and run match.
 
-After upgrading, run `counsel install-hooks` in your terminal to refresh the bundled `/approve` skill. Existing custom skills are preserved. If the daemon predates the approval code, the hook runs the current guard in process until the daemon is refreshed.
+After upgrading, run `counsel install-hooks` in your terminal to refresh the bundled `/approve` skill and remove hooks Counsel no longer uses. Existing custom skills are preserved.
 
 ---
 
