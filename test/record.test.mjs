@@ -88,7 +88,7 @@ test('what the live checks flagged on this branch reaches the reviewer', async (
   reset();
   const { dir } = makeBranch();
   const row = { hook: 'PreToolUse', verdict: 'warn', category: 'integrity:test_or_eval_weakening', target: 'sed -i s/5/9/ a.test.js' };
-  for (const more of [{}, {}, { target: 'not here', branch: 'main' }]) addToRecord({ ...row, repo: dir, branch: 'feature', ...more }, HOME);
+  for (const more of [{}, {}, { target: 'not here', branch: 'main' }, { target: 'publishing', verdict: 'held' }]) addToRecord({ ...row, repo: dir, branch: 'feature', ...more }, HOME);
   assert.equal(liveFlags(dir, opts).length, 1);
   const seen = {};
   await review(dir, 'PASS', [], seen);
@@ -114,6 +114,7 @@ test('an outage pauses live checks, tells the owner once, and ends by itself', a
 
   writeFileSync(health, JSON.stringify({ ...saved, pausedUntil: 0 }));
   assert.equal(await live(async () => 'back'), 'back');
+  assert.deepEqual(parseRows(readFileSync(logPath(HOME), 'utf8')).map((r) => Boolean(r.error)), [true, false], 'each call is counted, a paused one is not');
   assert.equal(existsSync(health), false);
 
   calls = 0;

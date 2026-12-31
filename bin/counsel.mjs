@@ -135,6 +135,7 @@ function stats(days) {
   return {
     days,
     stopped: count('PreToolUse', (r) => r.verdict === 'deny'),
+    heldBack: count('PreToolUse', (r) => r.verdict === 'held'),
     warned: count('PreToolUse', (r) => r.verdict === 'warn'),
     reminded: count('NextStep'),
     carriedOnAfterReminder: count('NextStep', (r) => r.carriedOn),
@@ -144,7 +145,7 @@ function stats(days) {
     missed: new Set(record.filter((r) => r.hook === 'Miss').map((r) => r.url)).size,
     liveChecks: answered.length,
     liveChecksFailed: calls.length - answered.length,
-    averageMs: answered.length > 0 ? Math.round(answered.reduce((sum, c) => sum + c.ms, 0) / answered.length) : 0,
+    averageMs: answered.length > 0 ? Math.round(answered.reduce((sum, c) => sum + (c.ms || 0), 0) / answered.length) : 0,
     costUsd: Number(((tokens * 0.042) / 1e6).toFixed(4)),
     lastWarnings: record.filter((r) => r.hook === 'PreToolUse').slice(-10).map(({ ts, verdict, category, rule, target }) => ({ ts, verdict, what: category || rule, target })),
   };

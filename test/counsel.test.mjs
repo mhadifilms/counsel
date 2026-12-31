@@ -131,6 +131,13 @@ test('only a clear pass approves', async () => {
   assert.equal(await result({ verdict: 'CHANGES_NEEDED', findings: [{ ...FINDING, severity: 'minor' }] }), 'proceed', 'small remarks do not hold it back');
 });
 
+test('a later review that finds a problem takes the approval back', async () => {
+  const { dir } = makeBranch();
+  assert.equal((await review(dir)).approved, true);
+  assert.equal((await review(dir, { verdict: 'CHANGES_NEEDED', findings: [FINDING] }, { task: 'second look' })).action, 'revise');
+  assert.equal(readApprovedHead(dir), null);
+});
+
 test('the result says what was not reviewed', async () => {
   const { dir, git } = makeBranch();
   put(dir, { 'b.js': 'new' });
@@ -152,7 +159,9 @@ test('a review that starts too late approves nothing', async () => {
   const late = await review(dir, PASS, { base: 'HEAD~1' });
   assert.deepEqual([late.action, late.approved, readApprovedHead(dir)], ['proceed', false, null]);
   assert.match(late.detail, /start the review at origin\/main/);
-  assert.equal((await review(dir, PASS, { base: 'origin/main' })).approved, true);
+  const seen = {};
+  assert.equal((await review(dir, PASS, { base: 'origin/main' }, seen)).approved, true);
+  assert.deepEqual([seen.question.fullAudit, seen.question.priorRounds], [true, []], 'nothing is built on the short one');
 
   const alone = makeRepo();
   alone.commit({ 'a.js': '2' });
@@ -219,11 +228,11 @@ test('the command line explains itself, and counts what Counsel did', async () =
   assert.deepEqual([wrong.status, /Unknown command "guard"/.test(wrong.stderr)], [1, true]);
   assert.equal((await cli(['discover'])).status, 1);
   put(HOME, {
-    '.config/counsel/record.jsonl': `${[['deny'], ['warn']].map(([verdict]) => JSON.stringify({ ts: new Date().toISOString(), hook: 'PreToolUse', verdict })).join('\n')}\n{"ts":"2020-01-01","hook":"PreToolUse","verdict":"deny"}\n`,
+    '.config/counsel/record.jsonl': `${[['deny'], ['warn'], ['held']].map(([verdict]) => JSON.stringify({ ts: new Date().toISOString(), hook: 'PreToolUse', verdict })).join('\n')}\n{"ts":"2020-01-01","hook":"PreToolUse","verdict":"deny"}\n`,
     '.cache/counsel/calls.jsonl': `${JSON.stringify({ ts: new Date().toISOString(), ms: 100, tokens: 1_000_000 })}\n{"cut`,
   });
   const { out } = await cli(['stats']);
-  assert.deepEqual([out.stopped, out.warned, out.liveChecks, out.averageMs, out.costUsd], [1, 1, 1, 100, 0.042]);
+  assert.deepEqual([out.stopped, out.warned, out.heldBack, out.liveChecks, out.averageMs, out.costUsd], [1, 1, 1, 1, 100, 0.042]);
 });
 
 test('the same reviews work as an MCP server, also with arguments older agents still send', async () => {

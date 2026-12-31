@@ -54,7 +54,7 @@ test('when Counsel breaks, work goes on and only publishing waits', async () => 
     assert.equal(await hook(bash('rm x'), 'PreToolUse', { bin }), null, broken);
     assert.equal(await hook({ session_id: 'x', prompt: 'hello' }, 'UserPromptSubmit', { bin }), null, broken);
     assert.equal(await hook({ session_id: 'x', last_assistant_message: 'Want me to fix it?' }, 'Stop', { bin }), null, broken);
-    for (const event of [bash('git push'), bash('gh pr create --fill'), { tool_name: 'mcp__t3-code__pull_request_create', tool_input: {} }]) {
+    for (const event of [bash('git push'), bash('cd x\ngit push origin feature'), bash('npm test\ngh pr new --fill'), { tool_name: 'mcp__t3-code__pull_request_create', tool_input: {} }]) {
       const out = await hook(event, 'PreToolUse', { bin });
       assert.ok(denied(out), `${broken} ${JSON.stringify(event)}`);
       assert.match(out.hookSpecificOutput.permissionDecisionReason, /it broke before it could check[\s\S]*Tell the owner/);

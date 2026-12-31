@@ -82,7 +82,7 @@ export function openFindings(cwd, options) {
 export function liveFlags(cwd, options) {
   const seen = new Map();
   for (const row of branchRows(cwd, options)) {
-    if (row.hook !== 'PreToolUse') continue;
+    if (row.hook !== 'PreToolUse' || row.verdict === 'held') continue;
     const flag = { what: row.category || row.rule, target: row.target || row.tool, stopped: row.verdict === 'deny' };
     seen.set(`${flag.what} ${flag.target}`, flag);
   }

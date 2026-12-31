@@ -136,6 +136,7 @@ gh api
 gh gist
 gh pr merge
 gh pr create
+gh pr new
 gh pr edit
 gh pr close
 gh pr comment

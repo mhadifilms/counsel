@@ -34,7 +34,7 @@ test('every ordinary way to push or open a pull request is seen', async () => {
     'git push', 'cd . && git push', '(git push origin feature)', "bash -lc 'git push'", 'env GIT_TRACE=1 command git push', 'git push origin feature --tags', 'git push --force-with-lease origin feature',
     'git push --all', 'git push --mirror', 'git push -o ci.skip origin feature', 'git push --repo origin feature', `cd / && git -C ${dir} push`, 'git push origin HEAD:refs/heads/x', 'git -c a.b=c push',
     "bash <<'EOF'\ngit push\nEOF", 'if true; then git push; fi', 'npm test && git push 2>&1 | tail -3', 'git push origin main feature',
-    'gh pr create --fill', 'gh pr create --head feature --title x', 'gh pr create -t "Add x" -b "text"',
+    'gh pr create --fill', 'gh pr new --fill', 'gh pr create --head feature --title x', 'gh pr create -t "Add x" -b "text"',
   ]) assert.ok(await bash(dir, command), command);
   for (const [name, input] of [
     ['mcp__t3-code__pull_request_create', { cwd: dir }], ['mcp__github__create_pull_request', { head: 'feature' }], ['mcp__t3-code__tool_call', { name: 'pull_request_create', arguments: { title: 'x' } }],
@@ -82,6 +82,8 @@ test('a commit made on the same line, or a target nobody can know, is held back 
   await approve(dir);
   assert.match(await bash(dir, 'git commit -qm x --allow-empty && git push'), /`git commit` on the same line/);
   assert.match(await bash(dir, "bash -c 'git switch main' && git push"), /`git switch` on the same line/);
+  assert.match(await bash(dir, 'git branch -f other main && git push origin other'), /`git branch` on the same line/);
+  assert.equal(await bash(dir, 'git branch --show-current && git push origin feature'), null);
   assert.match(await bash(dir, 'git push origin $B'), /only known when it runs/);
   assert.match(await bash(dir, 'cd "$X" && git push'), /git -C \/full\/path/);
   assert.match(await bash(dir, 'cd /nowhere && git push'), /no Git checkout/);
@@ -103,6 +105,14 @@ test('branches and commits other than the current one are looked up by themselve
   git('config', 'remote.origin.push', 'refs/heads/other:refs/heads/other');
   git('switch', '-q', 'feature');
   assert.match(await bash(dir, 'git push'), UNREVIEWED, 'the configured branch is sent, not this one');
+  git('config', '--unset', 'remote.origin.push');
+  assert.equal(await bash(dir, 'git push'), null);
+  for (const [key, value] of [['push.default', 'matching'], ['remote.origin.mirror', 'true']]) {
+    git('config', key, value);
+    assert.match(await bash(dir, 'git push'), /every branch/, key);
+    assert.equal(await bash(dir, 'git push origin feature'), null);
+    git('config', '--unset', key);
+  }
 });
 
 test('a pull request must show the commit that was reviewed', async () => {
@@ -114,13 +124,17 @@ test('a pull request must show the commit that was reviewed', async () => {
   assert.match(await bash(dir, 'gh pr create --fill'), /Push first/);
   git('push', '-q');
   assert.equal(await bash(dir, 'gh pr create --fill'), null);
-  assert.equal(await bash(dir, 'gh pr create --head me:feature'), null);
   assert.equal(await tool(dir, 'mcp__t3-code__pull_request_create', { headBranch: 'feature' }), null);
   assert.match(await bash(dir, 'gh pr create --repo someone/else --fill'), /no remote for someone\/else/);
   assert.match(await bash(dir, 'gh --repo someone/else pr create --fill'), /no remote for someone\/else/);
   git('remote', 'set-url', 'origin', 'git@github.com:Me/App.git');
   assert.equal(await bash(dir, 'gh pr create -R me/app --fill'), null);
   assert.equal(await tool(dir, 'mcp__github__create_pull_request', { owner: 'me', repo: 'app', head: 'feature' }), null);
+  assert.equal(await bash(dir, 'gh pr create --head Me:feature --title x'), null);
+  assert.match(await bash(dir, 'gh pr create --head alice:feature'), /no remote of alice/, 'the same name, but another branch');
+  git('remote', 'add', 'alice', 'https://github.com/alice/app');
+  git('update-ref', 'refs/remotes/alice/feature', 'main');
+  assert.match(await bash(dir, 'gh pr create --head alice:feature'), /feature on alice is not the commit/);
 });
 
 test('generated files need no review, but only against the published main', async () => {

@@ -20,8 +20,8 @@ async function answer(raw, event, name, client) {
 
 /** When Counsel itself breaks, work goes on. Only a push or a new pull request waits. This needs no other file. */
 function afterCrash(event, name, client, err) {
-  const call = JSON.stringify(event.toolCall || [event.tool_name, event.tool_input]);
-  if (name !== 'PreToolUse' || !/\bgit\b.*\bpush\b|\bgh\b.*\bpr\b.*\bcreate\b|pull_request_create|create_pull_request/i.test(call)) return null;
+  const call = JSON.stringify(event.toolCall || [event.tool_name, event.tool_input]).replace(/\\[nrt]/g, ' ');
+  if (name !== 'PreToolUse' || !/\bgit\b.*\bpush\b|\bgh\b.*\bpr\b.*\b(?:create|new)\b|pull_request_create|create_pull_request/i.test(call)) return null;
   const reason = `Counsel held this back: it broke before it could check whether this commit was reviewed (${String(err?.message || err).slice(0, 200)}). Tell the owner.`;
   if (client === 'antigravity') return { decision: 'deny', reason };
   return { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: reason } };

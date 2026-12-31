@@ -72,5 +72,5 @@ Run `counsel install` once. Modes, scopes, custom rules, approvals, appeals, loc
 
 ```bash
 npm test                                  # offline
-node test/replay-misses.mjs <repo>        # reviews every known miss again, with real reviewers
+node test/replay-misses.mjs <repo>        # reviews the last ten commits it missed something on again, with real reviewers
 ```

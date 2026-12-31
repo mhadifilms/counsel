@@ -112,10 +112,11 @@ export async function debate({ repo = '.', task = 'default', goal = '', proposal
   const { verdict, summary = '', humanQuestion = '', backend, latencyMs } = review;
   const timestamp = new Date().toISOString();
   const status = { agreed: 'agreed', escalate_human: 'escalated', revise: 'in_progress' }[action];
-  writeJson(file, { task, ...about, status, rounds: [...priorRounds, { round, proposal: about.proposal, rebuttal: rebuttal.trim(), verdict, summary, objections, humanQuestion, backend, timestamp }] });
   if (action === 'agreed') {
     writeJson(contractPath, { task, goal: about.goal, agreedPlan: about.proposal, decisions: about.decisions, targetFiles: about.targetFiles, status: 'agreed', agreedBy: backend, rounds: round, updatedAt: timestamp });
   }
+  // Last, so an agreement is never on file without its contract.
+  writeJson(file, { task, ...about, status, rounds: [...priorRounds, { round, proposal: about.proposal, rebuttal: rebuttal.trim(), verdict, summary, objections, humanQuestion, backend, timestamp }] });
   recordOutcome({ hook: 'Plan', task, round, action, backend, objections: objections.map(({ severity, title }) => ({ severity, title })) }, root);
   return {
     stage: 'debate', task, round, remainingRounds: MAX_ROUNDS - round, action, backend, fallbackFrom: review.fallbackFrom, latencyMs, summary, objections,
@@ -234,12 +235,14 @@ export async function diff({ repo = '.', task = 'default', goal = '', planText =
     round, headSha: head, branch, files, fullAuditSha: fullAudit ? head : last.fullAuditSha, fullAudits: (last?.fullAudits || 0) + (fullAudit ? 1 : 0),
     verdict: review.verdict, summary, findings, rebuttal: rebuttal.trim(), backend, timestamp: new Date().toISOString(),
   };
-  writeJson(roundsPath, [...savedRounds.filter((r) => !priorRounds.includes(r)), ...[...priorRounds, thisRound].slice(-5)]);
+  // What a later review builds on must have seen the whole branch.
+  if (approves) writeJson(roundsPath, [...savedRounds.filter((r) => !priorRounds.includes(r)), ...[...priorRounds, thisRound].slice(-5)]);
   recordOutcome(
     { hook: 'Review', task, prePr: true, action, backend, commit: head, missesCheckedAt, state, findings: findings.map(({ severity, category, file, line, title }) => ({ severity, category, file, line, title })) },
     root,
   );
   const approved = action === 'proceed' && approve(backend);
+  if (action === 'revise' && readApprovedHead(root)?.headSha === head) rmSync(approvalFile(root), { force: true });
   return {
     ...about, round, action, approved,
     detail: action === 'proceed' && !approved ? `Not approved for publishing: start the review at ${reviewBase(root) || 'the first commit (leave base out)'}.` : undefined,

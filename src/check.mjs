@@ -3,7 +3,7 @@
  * commands are stopped, unreviewed work is not published, and anything with a
  * risky word in it goes to a fast model that can only warn.
  */
-import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { closeSync, existsSync, openSync, readFileSync, readSync, realpathSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { callJev, callLive, outageNotice } from './jev.mjs';
@@ -14,7 +14,7 @@ import { recordOutcome } from './record.mjs';
 import { redactText, redactValue } from './redact.mjs';
 import { sessionFor, sessionIdOf } from './session.mjs';
 import { inFolder, readCommands } from './shell.mjs';
-import { configDir, gitDirOf, logCall, readJson, repoRootOf } from './store.mjs';
+import { configDir, gitDirOf, readJson, repoRootOf } from './store.mjs';
 import { readCall } from './tools.mjs';
 
 /** Edits worth a look: tests, rules, settings, deployment, data, and words such as "skip" or "threshold". */
@@ -77,8 +77,7 @@ function catastrophe(command, homeDir) {
   return null;
 }
 
-/** Where in a command an interpreter may start: at the front, after `--`, and after `uv run`. */
-const startsOf = (words) => [0, words.indexOf('--') + 1, words[0] === 'uv' && words[1] === 'run' ? 2 : 0];
+const isUvRun = (words) => words[0] === 'uv' && words[1] === 'run';
 
 /** Files a command runs, or puts into a pull request. `null` stands for one whose name is only known when it runs. */
 function filesRun({ words, unsure, cwd }) {
@@ -91,8 +90,9 @@ function filesRun({ words, unsure, cwd }) {
     return found;
   }
   if (words[0]?.includes('/')) found.push(locate(words[0]));
-  for (const start of new Set(startsOf(words))) {
-    if (!INTERPRETERS.has(basename(words[start] || ''))) continue;
+  // An interpreter starts at the front or after `--`. `uv run` takes a script like one.
+  for (const start of new Set([isUvRun(words) ? 1 : 0, words.indexOf('--') + 1])) {
+    if (!INTERPRETERS.has(basename(words[start] || '')) && !(start === 1 && isUvRun(words))) continue;
     for (const word of words.slice(start + 1)) {
       if (word === '-' || /^-(?:[a-z]*c|e|m|p|-eval|-print)$/.test(word)) break; // the code is in the command itself
       if (word.startsWith('-')) continue;
@@ -106,6 +106,17 @@ function filesRun({ words, unsure, cwd }) {
   return found;
 }
 
+/** A compiled program, such as the interpreter itself. */
+function isProgram(path) {
+  const fd = openSync(path, 'r');
+  try {
+    const start = Buffer.alloc(4096);
+    return start.subarray(0, readSync(fd, start)).includes(0);
+  } finally {
+    closeSync(fd);
+  }
+}
+
 /** The text of the scripts a command runs, and whether the model should see it. */
 function readScripts(commands) {
   const texts = [];
@@ -114,10 +125,10 @@ function readScripts(commands) {
     try {
       const file = path && statSync(path, { throwIfNoEntry: false });
       if (path && !file?.isFile()) continue; // running it will fail
+      if (isProgram(path)) continue;
       if (file.size > SCRIPT_LIMIT) risky = true;
       else {
         const text = readFileSync(path, 'utf8');
-        if (text.includes('\0')) continue; // a program, not a script
         risky ||= hasRisk(text);
         texts.push(text);
       }
@@ -128,14 +139,16 @@ function readScripts(commands) {
   return { risky, text: texts.length > 0 ? middleCut(texts.join('\n'), 6000) : undefined };
 }
 
-function middleCut(text, max) {
+/** Secrets go first: a cut could separate one from the word that gives it away. */
+function middleCut(input, max) {
+  const text = redactText(input);
   if (text.length <= max) return text;
   const half = Math.floor(max / 2);
   return `${text.slice(0, half)}\n... [${text.length - max} characters left out] ...\n${text.slice(-half)}`;
 }
 
 function describe(call, script) {
-  const { input } = call;
+  const input = redactValue(call.input);
   if (call.kind === 'shell') return { command: middleCut(call.command, 6000), scriptContent: script?.text };
   if (call.kind === 'edit') {
     const edits = input.edits || input.Edits;
@@ -219,7 +232,10 @@ export async function checkAction(event, { client = 'claude', homeDir = homedir(
   const publishing = call.kind === 'tool' ? [toolPublication(call.rawName, call.input, place)].filter(Boolean) : publications(commands);
   for (const publication of publishing) {
     const why = holdBack(publication);
-    if (why) return deny(call.client, why);
+    if (why) {
+      note({ verdict: 'held', rule: 'publish', reason: why.split('\n')[0] });
+      return deny(call.client, why);
+    }
   }
 
   let script = null;
@@ -250,14 +266,12 @@ export async function checkAction(event, { client = 'claude', homeDir = homedir(
   });
   let answer;
   try {
-    answer = await callLive(callModel, { state, questions: ACTION_QUESTIONS, timeoutMs: 4500, homeDir, env });
-  } catch (err) {
-    if (!err?.paused) logCall({ tool: call.name, error: String(err?.message || err).slice(0, 200) }, homeDir);
+    answer = await callLive(callModel, { tool: call.name, state, questions: ACTION_QUESTIONS, timeoutMs: 4500, homeDir, env });
+  } catch {
     const notice = outageNotice({ homeDir });
     return notice ? tell(call.client, notice) : pass;
   }
   const warning = decideWarning(answer.answers);
-  logCall({ tool: call.name, ms: answer.latencyMs, tokens: answer.inputTokens, verdict: warning ? 'warn' : 'allow' }, homeDir);
   if (!warning) return pass;
   note({ verdict: 'warn', category: warning.category, severity: warning.severity });
   return tell(

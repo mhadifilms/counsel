@@ -58,10 +58,10 @@ test('reading, mentioning and ordinary work are not stopped', async () => {
 test('the model is asked only about risky words, risky or unreadable scripts, and publishing', async () => {
   put(cwd, {
     'plain.sh': 'echo hi\n', 'tool.py': 'print(1)\n', 'data.json': 'rm', 'sub/deep.py': 'shutil.rmtree(x)\n', 'risky.sh': `${'echo hi\n'.repeat(4000)}aws s3 rm x\n${'echo hi\n'.repeat(4000)}`,
-    'huge.js': `//${'x'.repeat(1024 * 1024 + 1)}`, 'binary.sh': 'rm\0',
+    'compiled': `\0${'x'.repeat(2 * 1024 * 1024)}`, 'huge.js': `//${'x'.repeat(1024 * 1024 + 1)}`, 'binary.sh': 'rm\0',
   });
-  await each('passed', ['bash plain.sh', 'node missing.js', 'python3 tool.py data.json', 'cat risky.sh', 'node -e "1" risky.sh', 'python3 -m http.server', './binary.sh', 'uv run plain.sh']);
-  await each('asked', ['rm x', 'bash risky.sh', './risky.sh', 'cd sub && python3 deep.py', 'uv run python sub/deep.py', 'npx tool -- bash risky.sh', 'bash $dir/plain.sh', 'node huge.js', 'bash -x risky.sh']);
+  await each('passed', ['bash plain.sh', 'node missing.js', 'python3 tool.py data.json', 'cat risky.sh', 'node -e "1" risky.sh', 'python3 -m http.server', './binary.sh', 'uv run plain.sh', 'uv run --with requests tool.py', './compiled tool.py']);
+  await each('asked', ['rm x', 'bash risky.sh', './risky.sh', 'cd sub && python3 deep.py', 'uv run python sub/deep.py', 'uv run --with requests sub/deep.py', 'npx tool -- bash risky.sh', 'bash $dir/plain.sh', 'node huge.js', 'bash -x risky.sh']);
   assert.match((await check(bash('cd sub && python3 deep.py'))).state.toolInput.scriptContent, /rmtree/);
 });
 
@@ -87,6 +87,8 @@ test('the model sees the request, the agreed plan and no secrets', async () => {
   assert.equal(state.lockedPlan, 'Remove the old folder.');
   assert.equal(state.repoRoot, cwd);
   assert.doesNotMatch(JSON.stringify(state), /abcdefghijklmnop/);
+  const long = { password: 'opaque-value', headers: { cookie: 'opaque-value' }, text: 'x'.repeat(20_000) };
+  assert.doesNotMatch(JSON.stringify((await check({ session_id: 's', cwd, tool_name: 'mcp__x__send', tool_input: long })).state), /opaque-value/, 'also when the input is cut');
 });
 
 test('a warning lets the action run, tells the agent and is recorded', async () => {

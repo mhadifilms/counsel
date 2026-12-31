@@ -11,7 +11,7 @@ import { git, isNoisePath, resolveDefaultBaseRef } from './discover.mjs';
 import { gitCall } from './shell.mjs';
 
 const CLI = fileURLToPath(new URL('../bin/counsel.mjs', import.meta.url));
-const MOVES_HEAD = new Set('commit switch checkout reset merge rebase cherry-pick revert pull am'.split(' '));
+const MOVES_BRANCH = new Set('commit switch checkout reset merge rebase cherry-pick revert pull am update-ref'.split(' '));
 const PROTECTED = /^(?:main|master|dev|prod|production)$/;
 const PUSH_VALUE_FLAGS = /^(?:-o|--push-option|--receive-pack|--exec|--repo)$/;
 const PR_VALUE_FLAGS = /^(?:-[aBbFHlmprRtT]|--(?:assignee|base|body|body-file|head|label|milestone|project|repo|reviewer|template|title|recover))$/;
@@ -44,7 +44,7 @@ function readPush({ args, dir }, unsure) {
 function readPullRequest({ words, unsure, cwd }) {
   const at = words.indexOf('pr');
   // The repository may be named before the subcommand.
-  if (!/(?:^|\/)gh$/.test(words[0] || '') || words[at + 1] !== 'create' || (at > 1 && !/^(?:-R|--repo)/.test(words[1]))) return null;
+  if (!/(?:^|\/)gh$/.test(words[0] || '') || !/^(?:create|new)$/.test(words[at + 1] || '') || (at > 1 && !/^(?:-R|--repo)/.test(words[1]))) return null;
   const pr = { what: 'gh pr create', dir: cwd, pr: true };
   for (let i = 1; i < words.length; i += 1) {
     const [, flag, joined] = /^(--?[\w-]+)(?:=([\s\S]*))?$/.exec(words[i]) || [];
@@ -65,7 +65,7 @@ export function publications(commands) {
   let after = null;
   for (const command of commands) {
     const call = gitCall(command);
-    if (call && MOVES_HEAD.has(call.name)) after = call.name;
+    if (call && (MOVES_BRANCH.has(call.name) || (call.name === 'branch' && call.args.some((a) => /^-(?:[fmMcC]|-(?:force|move|copy)$)/.test(a))))) after = call.name;
     const publication = call?.name === 'push' ? readPush(call, command.unsure) : readPullRequest(command);
     if (publication) found.push({ ...publication, after });
   }
@@ -89,6 +89,10 @@ export function toolPublication(toolName, input, cwd) {
     repo: /^[\w.-]+\/[\w.-]+$/.test(named || '') ? named : undefined,
   };
 }
+
+/** Without a branch name, some Git settings send every branch. */
+const sendsAll = (root, { pr, refs }, remote) =>
+  !pr && refs.length === 0 && (ask(root, 'config', '--get', 'push.default') === 'matching' || ask(root, 'config', '--type=bool', '--get', `remote.${remote}.mirror`) === 'true');
 
 /** What a push sends: [{ ref, to, force }]. */
 function pushedRefs(root, { refs, remote, force }, branch) {
@@ -119,19 +123,27 @@ export function holdBack(pub) {
   if (!pub.dir) return stop('it is not clear which repository this is. Name the folder: git -C /full/path push.');
   const root = existsSync(pub.dir) && ask(pub.dir, 'rev-parse', '--show-toplevel');
   if (!root) return stop(`no Git checkout was found at ${pub.dir}. Run it from the checkout that was reviewed.`);
-  if (pub.after) return stop(`\`git ${pub.after}\` on the same line changes the commit first. Finish that, have the new commit reviewed, then publish it with its own command.`);
-  if (pub.all || pub.refs?.includes(':')) return stop('it sends every branch. Push one reviewed branch at a time.');
-  if (pub.unsure) return stop('the branch name is only known when it runs. Write the name out.');
-
   const branch = ask(root, 'rev-parse', '--abbrev-ref', 'HEAD');
   const setting = (...names) => names.map((name) => ask(root, 'config', '--get', name)).find(Boolean);
-  const remote = pub.remote || setting(`branch.${branch}.pushRemote`, 'remote.pushDefault', `branch.${branch}.remote`) || 'origin';
+  let remote = pub.remote || setting(`branch.${branch}.pushRemote`, 'remote.pushDefault', `branch.${branch}.remote`) || 'origin';
+  if (pub.after) return stop(`\`git ${pub.after}\` on the same line changes the commit first. Finish that, have the new commit reviewed, then publish it with its own command.`);
+  if (pub.all || pub.refs?.includes(':') || sendsAll(root, pub, remote)) return stop('it sends every branch. Push one reviewed branch at a time.');
+  if (pub.unsure) return stop('the branch name is only known when it runs. Write the name out.');
+
   const onRemote = (name) => commitOf(root, `refs/remotes/${remote}/${name}`);
   let sends;
   if (pub.pr) {
-    const urls = ask(root, 'config', '--get-regexp', '^remote\\..*\\.(push)?url$').split('\n').map((l) => `/${samePlace(l.split(' ')[1] || '')}`);
-    if (pub.repo && !urls.some((url) => url.endsWith(`/${samePlace(pub.repo)}`))) return stop(`${root} has no remote for ${pub.repo}. Open it from a checkout of that repository.`);
-    const head = pub.head?.split(':').pop() || branch;
+    const remotes = ask(root, 'config', '--get-regexp', '^remote\\..*\\.(push)?url$').split('\n').map((line) => {
+      const [key, url = ''] = line.split(' ');
+      return { name: key.split('.').slice(1, -1).join('.'), url: `/${samePlace(url)}` };
+    });
+    if (pub.repo && !remotes.some(({ url }) => url.endsWith(`/${samePlace(pub.repo)}`))) return stop(`${root} has no remote for ${pub.repo}. Open it from a checkout of that repository.`);
+    const [, owner, head] = /^(?:([^:]*):)?(.*)$/.exec(pub.head || branch);
+    if (owner) {
+      const fork = remotes.find(({ url }) => url.split('/').at(-2) === owner.toLowerCase());
+      if (!fork) return stop(`${root} has no remote of ${owner}, so what ${pub.head} holds is not known. Open it from a checkout that has it.`);
+      remote = fork.name;
+    }
     const sha = commitOf(root, head) || onRemote(head);
     if (sha && onRemote(head) && onRemote(head) !== sha) return stop(`${head} on ${remote} is not the commit you have here. Push first, then open the pull request.`);
     sends = [{ ref: head, sha }];

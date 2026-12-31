@@ -60,7 +60,7 @@ export function chooseFollowUp(answers, step) {
 function hasRunningWork(event, ledger) {
   const live = (list) => Array.isArray(list) && list.some((t) => !/^(?:completed|failed|killed|stopped|cancelled)$/i.test(String(t?.status || '')));
   if (live(event?.background_tasks) || (Array.isArray(event?.session_crons) && event.session_crons.length > 0)) return true;
-  // A command whose end was never seen would stay "running" forever, so an old one stops counting after an hour.
+  // A command whose end was never seen would stay "running" forever. One from an earlier turn stops counting after an hour.
   const since = Math.min(Date.parse(ledger.turnStartedAt || '') || 0, Date.now() - 3_600_000);
   return ledger.toolEvents.some((e) => e?.status === 'running' && Date.parse(e.ts || '') >= since);
 }
@@ -69,6 +69,7 @@ async function askWhatIsOpen({ reply, step, ledger, callModel, homeDir, env }) {
   const clean = (text) => redactText(String(text));
   try {
     const res = await callLive(callModel, {
+      tool: 'stop',
       state: { ownerMessages: ledger.userMessages.slice(-4).map((m) => clean(m).slice(0, 900)), reply: clean(reply).slice(-2500) },
       questions: NEXT_STEP_QUESTIONS,
       timeoutMs: 4000,

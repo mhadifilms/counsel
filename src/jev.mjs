@@ -7,7 +7,7 @@ import { existsSync, readFileSync, rmSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { gzipSync } from 'node:zlib';
-import { cacheDir, configDir, readJson, withLock, writeJson } from './store.mjs';
+import { cacheDir, configDir, logCall, readJson, withLock, writeJson } from './store.mjs';
 
 const URL = 'https://api.typesafe.ai/v1/systemone';
 
@@ -176,10 +176,12 @@ export async function callLive(call, options) {
   }
   try {
     const result = await call(options);
+    logCall({ tool: options.tool, ms: result?.latencyMs, tokens: result?.inputTokens }, options.homeDir);
     // Clear only the trouble this call knew about, not a pause another one set meanwhile.
     if (health) changeHealth(file, (now) => (now?.at === health.at ? null : now));
     return result;
   } catch (err) {
+    logCall({ tool: options.tool, error: String(err?.message || err).slice(0, 200) }, options.homeDir);
     const refused = REFUSED.has(err?.status);
     if (refused || err?.retryable) {
       changeHealth(file, (now) => {
