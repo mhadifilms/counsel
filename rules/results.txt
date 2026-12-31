@@ -1,12 +1,14 @@
 # Output that reports a check or a command still running. Same format as risk.txt.
+pass
 passed
+fail
 failed
+success
+failure
 failures
 failing
 skipped
 passing
-*# pass
-*# fail
 *error ts*
 traceback
 elifecycle

@@ -63,6 +63,8 @@ test('settings the filter does not understand send events to the guard', () => {
   assert.equal(skips(event, homeDir), true);
   assert.equal(skips(event, homeDir, 'PreToolUse', { COUNSEL_GUARD_MODE: 'enforce' }), false);
   assert.equal(skips(event, homeDir, 'UserPromptSubmit'), false);
+  assert.equal(skips({ ...event, tool_response: { exit_code: 0 } }, homeDir, 'PostToolUse'), true);
+  assert.equal(skips({ ...event, tool_response: { exit_code: 1 } }, homeDir, 'PostToolUse'), false);
   for (const change of [
     { tool_name: 'Edit' }, { tool_name: 'mcp__x__Bash' }, { session_id: '../x' }, { session_id: undefined }, { cwd: 'x' },
     { tool_input: { command: ['ls'] } }, { tool_input: { command: 'ls', workdir: '/x' } }, { toolCall: { name: 'x' } },
@@ -107,11 +109,13 @@ test('the hook process records checks and stays silent on harmless reads', () =>
   after('ls -la', 'a\nb');
   assert.equal(events().length, 0);
   after('tail run.log', '9 skipped');
+  after('gh pr checks 12', 'build\tfail');
+  after('gh pr checks 12', 'no checks', 'PostToolUseFailure');
   after('./scripts/check-types', 'error', 'PostToolUseFailure');
   after('./scripts/check-types', 'ok');
   after('tail run.log', 'summary\n3 passed');
   assert.deepEqual(events().map((e) => [e.target, e.isError]), [
-    ['tail run.log', false], ['./scripts/check-types', true], ['./scripts/check-types', false], ['tail run.log', false],
+    ['tail run.log', false], ['gh pr checks 12', false], ['gh pr checks 12', true], ['./scripts/check-types', true], ['./scripts/check-types', false], ['tail run.log', false],
   ]);
   assert.match(run(bash('ls; rm -r' + 'f ~/'), 'PreToolUse').stdout, /deny/);
   assert.equal(run(bash('git status'), 'PreToolUse').stdout, '');

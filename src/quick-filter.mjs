@@ -2,9 +2,6 @@
  * Decides, without loading the guard, whether a hook event can be skipped.
  * It skips only what it can prove harmless. Everything else goes to the guard,
  * so an unknown command, tool or setting costs time and never costs safety.
- *
- * `native/counsel-filter` implements the same rules. Keep both in step:
- * `test/quick-filter.test.mjs` compares them.
  */
 import { readFileSync, existsSync } from 'node:fs';
 import { dirname, join, isAbsolute } from 'node:path';
@@ -220,9 +217,9 @@ export function canSkip(raw, event, eventName, { homeDir = homedir(), env = proc
     if (event.tool_input.workdir || event.tool_input.cwd) return false;
     if (!plainSettings(event.cwd, String(event.session_id || ''), { homeDir, env })) return false;
     if (eventName === 'PreToolUse') return !hasRisk(command) && isHarmlessShell(command);
-    if (eventName !== 'PostToolUse' && eventName !== 'PostToolUseFailure') return false;
-    const output = raw.slice(raw.indexOf('"tool_input"')).replace(/\\n/g, '\n').replace(/\\"/g, '"');
-    return isHarmlessShell(command) && !matches('results.txt', output);
+    if (eventName !== 'PostToolUse') return false; // a failure is always recorded
+    const output = raw.slice(raw.indexOf('"tool_input"')).replace(/\\[nrt]/g, '\n').replace(/\\"/g, '"');
+    return isHarmlessShell(command) && !matches('results.txt', output) && !/"exit_?code":\s*[^0\s]|"is_?error":\s*true/i.test(output);
   } catch {
     return false;
   }
