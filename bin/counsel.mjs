@@ -17,10 +17,14 @@ const USAGE = `counsel ${version}
   counsel uninstall               Turn it off again
   counsel discover "<idea>"       Existing code that may already do this
   counsel debate --goal "..." --proposal "..."   Have the plan challenged before the code is written
-  counsel diff                    Review what this branch commits. Optional, nothing waits for it
+  counsel diff                    Have what this branch commits reviewed. Nothing waits for it
   counsel stats [--days 7]        What Counsel did, and what it cost
   counsel misses                  What other review bots found on commits Counsel had passed
   counsel mcp                     The same reviews as an MCP server
+
+Debate and diff start no model. They print a question for one sub-agent of yours that has
+not seen your chat. Pass its reply to the same command:
+  --answer <json or file>
 
 Options for discover, debate and diff:
   --repo <path>       The checkout (default: this folder)
@@ -28,7 +32,6 @@ Options for discover, debate and diff:
   --files a,b         Files the plan touches (discover, debate)
   --decision "who: what they decided"   Can be repeated (debate, diff)
   --rebuttal "..."    Answer to earlier objections or findings
-  --verifier auto|claude|codex          Who reviews (default: auto)
   --base <branch>     Where the branch starts (diff, default: found by itself)
   --goal, --plan      Only needed for diff when no plan was agreed
   --reset             Start the debate over
@@ -38,7 +41,7 @@ Exit code: 0 go ahead, 2 something to do first, 1 error.`;
 const text = (description) => ({ type: 'string', description });
 const REPO = text('Absolute path of the checkout.');
 const TASK = text('Branch name. Use the same one for the debate and the review of the code.');
-const VERIFIER = { type: 'string', enum: ['auto', 'claude', 'codex'] };
+const ANSWER = text('Only in the second call: the reply of your sub-agent, unchanged. Leave everything else out except repo and task.');
 const FILES = { type: 'array', items: { type: 'string' }, description: 'Files you expect to change.' };
 const DECISIONS = {
   type: 'array',
@@ -56,14 +59,14 @@ const TOOLS = [
   {
     name: 'counsel_debate',
     description:
-      'Has a second model that has not seen this chat challenge your plan before you write code. It reads the repository. Change the proposal or answer each objection with evidence, with the same task, until action is "agreed" (3 rounds at most). The agreed goal and plan are then used to review the code.',
+      'Has your plan challenged before you write code, by one sub-agent of yours that has not seen this chat. The first call returns action "ask_reviewer" with the prompt for it. Pass its reply back as `answer`. Then change the proposal or answer each objection with evidence, with the same task, until action is "agreed" (3 rounds at most). The agreed goal and plan are then used to review the code.',
     inputSchema: {
       type: 'object',
       properties: {
         goal: text("The owner's request in their own words. Needed in the first round."),
         proposal: text('Your concrete plan: files, approach, edge cases.'),
         rebuttal: text('From round 2: your answer to each objection id, with evidence.'),
-        decisions: DECISIONS, targetFiles: FILES, verifier: VERIFIER,
+        answer: ANSWER, decisions: DECISIONS, targetFiles: FILES,
         reset: { type: 'boolean', description: 'Start over at round 1.' },
         task: TASK, repo: REPO,
       },
@@ -73,7 +76,7 @@ const TOOLS = [
   {
     name: 'counsel_diff',
     description:
-      'Has a second model that has not seen this chat review everything this branch commits, against the goal and the agreed plan. Commit first. Optional: a push or a pull request does not wait for it, so run it while CI runs. When action is "revise", fix the findings before the merge. Also set a long tool timeout: a review takes one to four minutes.',
+      'Has everything this branch commits reviewed against the goal and the agreed plan, by one sub-agent of yours that has not seen this chat. Commit first, and call it before you open the pull request. The first call returns action "ask_reviewer" with the prompt for it. Pass its reply back as `answer`. When action is "revise", fix the findings. No push or pull request is held back for it.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -82,7 +85,7 @@ const TOOLS = [
         rebuttal: text('Why an earlier finding is wrong, with evidence.'),
         decisions: DECISIONS,
         base: text('Where the branch starts, for example origin/main. Leave it out to have it found.'),
-        verifier: VERIFIER, task: TASK, repo: REPO,
+        answer: ANSWER, task: TASK, repo: REPO,
       },
     },
     run: ({ plan, ...args }) => diff({ ...args, planText: plan }),
@@ -158,12 +161,13 @@ function readFlags(args) {
     args,
     allowPositionals: true,
     options: {
-      repo: string, task: string, files: string, goal: string, proposal: string, plan: string, rebuttal: string, verifier: string,
+      repo: string, task: string, files: string, goal: string, proposal: string, plan: string, rebuttal: string, answer: string,
       base: string, mode: string, range: string, days: string, decision: { type: 'string', multiple: true }, reset: { type: 'boolean' },
       'pre-pr': { type: 'boolean' }, // every review is one now
     },
   });
   const { files, decision, plan, days, 'pre-pr': _, ...rest } = values;
+  if (rest.answer && !rest.answer.includes('{')) rest.answer = readFileSync(rest.answer, 'utf8');
   return { positionals, days: Number(days || 7), options: given({ ...rest, planText: plan, decisions: decision, targetFiles: files?.split(',').map((f) => f.trim()).filter(Boolean) }) };
 }
 

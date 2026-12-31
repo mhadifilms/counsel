@@ -6,10 +6,10 @@ import { test } from 'node:test';
 import { readSession } from '../src/session.mjs';
 import { folder, HOME, makeBranch, opts, run } from './helpers.mjs';
 
-const hook = async (event, name, { bin = resolve('bin'), file = 'counsel-hook.mjs', env = {} } = {}) => {
+const hook = async (event, name, { bin = resolve('bin'), file = 'counsel-hook.mjs' } = {}) => {
   const program = file.endsWith('.sh') ? 'sh' : process.execPath;
   const input = typeof event === 'string' ? event : JSON.stringify(event);
-  const { status, stdout, stderr } = await run(program, [join(bin, file), '--event', name, '--client', 'claude'], { input, env: { PATH: process.env.PATH, HOME, ...env } });
+  const { status, stdout, stderr } = await run(program, [join(bin, file), '--event', name, '--client', 'claude'], { input, env: { PATH: process.env.PATH, HOME } });
   assert.deepEqual([status, stderr], [0, '']);
   return stdout ? JSON.parse(stdout) : null;
 };
@@ -38,10 +38,6 @@ test('one chat, from the request to the result', async () => {
 
 test('events Counsel does not know, and damaged ones, pass', async () => {
   for (const [event, name] of [['', 'PreToolUse'], ['{"tool', 'PreToolUse'], ['{}', 'PreToolUse'], ['{}', 'SessionEnd'], ['[]', 'Stop']]) assert.equal(await hook(event, name), null, `${name} ${event}`);
-});
-
-test('Counsel\'s own reviewers are not checked', async () => {
-  for (const file of ['counsel-hook.sh', 'counsel-hook.mjs']) assert.equal(await hook(bash('git push'), 'PreToolUse', { file, env: { COUNSEL_REVIEWER: '1' } }), null, file);
 });
 
 test('when Counsel breaks, work goes on', async () => {

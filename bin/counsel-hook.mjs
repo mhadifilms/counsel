@@ -19,8 +19,6 @@ async function answer(raw, event, name, client) {
 }
 
 async function main() {
-  // Counsel's own reviewers run in the same clients. They are not checked or reminded.
-  if (process.env.COUNSEL_REVIEWER) return;
   // Reuse compiled code between hooks. Without a folder Node would use the system temp folder.
   nodeModule.enableCompileCache?.(join(homedir(), '.cache', 'counsel', 'compiled'));
   const flag = (name) => process.argv[process.argv.indexOf(name) + 1 || process.argv.length];

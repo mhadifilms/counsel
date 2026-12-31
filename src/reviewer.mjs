@@ -1,144 +1,14 @@
 /**
- * The reviewers: a fresh Claude Code or Codex process that can only read. It has
- * seen none of the chat, so it judges the plan or the code on what is there.
+ * What a reviewer is asked, and what it answers. The agent hands the question to one
+ * sub-agent of its own that has seen none of the chat, so Counsel starts no model itself.
  */
-import { spawn, spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { mkdirSync, readFileSync, rmSync } from 'node:fs';
+import { mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { homedir } from 'node:os';
 import { join } from 'node:path';
-import { cacheDir } from './store.mjs';
+import { configDir, readJson, writeJson } from './store.mjs';
 
-const TIMEOUT_MS = 240_000;
 const MAX_DIFF_CHARS = 120_000;
-
-const REVIEW_SCHEMA = {
-  type: 'object',
-  additionalProperties: false,
-  required: ['verdict', 'summary', 'findings'],
-  properties: {
-    verdict: { type: 'string', enum: ['PASS', 'CHANGES_NEEDED'] },
-    summary: { type: 'string' },
-    findings: {
-      type: 'array',
-      items: {
-        type: 'object',
-        additionalProperties: false,
-        required: ['severity', 'category', 'file', 'line', 'title', 'trigger', 'wrongOutcome', 'minimalFix'],
-        properties: {
-          severity: { type: 'string', enum: ['blocker', 'major', 'minor'] },
-          category: {
-            type: 'string',
-            enum: ['bug', 'security', 'cross_file', 'reuse', 'intent', 'over_engineering', 'docs'],
-          },
-          file: { type: 'string' },
-          line: { type: 'integer', minimum: 1 },
-          title: { type: 'string' },
-          trigger: { type: 'string' },
-          wrongOutcome: { type: 'string' },
-          minimalFix: { type: 'string' },
-        },
-      },
-    },
-  },
-};
-
-const PLAN_SCHEMA = {
-  type: 'object',
-  additionalProperties: false,
-  required: ['verdict', 'summary', 'objections', 'humanQuestion'],
-  properties: {
-    verdict: { type: 'string', enum: ['AGREED', 'CHALLENGE', 'ESCALATE_HUMAN'] },
-    summary: { type: 'string' },
-    objections: {
-      type: 'array',
-      items: {
-        type: 'object',
-        additionalProperties: false,
-        required: ['id', 'severity', 'category', 'file', 'line', 'title', 'concern', 'suggestedAlternative'],
-        properties: {
-          id: { type: 'string' },
-          severity: { type: 'string', enum: ['blocker', 'major'] },
-          category: {
-            type: 'string',
-            enum: ['wrong_goal', 'reuse_existing', 'flawed_design', 'over_engineering', 'decision_conflict'],
-          },
-          file: { type: 'string' },
-          line: { type: 'integer', minimum: 0 },
-          title: { type: 'string' },
-          concern: { type: 'string' },
-          suggestedAlternative: { type: 'string' },
-        },
-      },
-    },
-    humanQuestion: { type: 'string' },
-  },
-};
-
-/**
- * Extracts the meaningful tail of a CLI/HTTP failure instead of keeping only
- * the command line or startup banner from the start of stderr/stdout.
- */
-function extractErrorSummary(err, maxChars = 320) {
-  if (!err) return 'unknown error';
-  const rawChunks = [err.stderr, err.stdout, err.message]
-    .filter((s) => typeof s === 'string' && s.trim())
-    .map((s) => s.trim());
-
-  // Try to unwrap Claude JSON error envelopes if present in stdout/stderr
-  for (const chunk of rawChunks) {
-    try {
-      const obj = JSON.parse(chunk);
-      if (obj?.is_error && (obj.result || obj.api_error)) {
-        const tag = obj.api_error || obj.api_error_type || 'error';
-        return `Claude API error (${tag}): ${String(obj.result || '').trim()}`.slice(0, maxChars);
-      }
-    } catch {
-      // not JSON
-    }
-  }
-
-  // Look for explicit error lines (prioritizing the last error line)
-  const combined = rawChunks.join('\n');
-  const lines = combined
-    .split('\n')
-    .map((l) => l.trim())
-    .filter(Boolean);
-  const errorLines = lines.filter((l) =>
-    /^(error|fatal|please set|unauthorized|forbidden|429|usage limit|rate_limit|command timed out)/i.test(l) ||
-    /(usage_limit_reached|rate_limit_error|hit your .* limit|api_error|auth method)/i.test(l),
-  );
-  if (errorLines.length > 0) {
-    const tail = errorLines.slice(-2).join(' | ');
-    return tail.length > maxChars ? tail.slice(-maxChars) : tail;
-  }
-
-  // Otherwise return the tail of the non-banner output
-  const tailText = lines.slice(-4).join(' | ') || String(err);
-  return tailText.length > maxChars ? `...${tailText.slice(-(maxChars - 3))}` : tailText;
-}
-
-/** Runs a program without blocking the MCP server. Hooks inside it see COUNSEL_REVIEWER and stay out of the way. */
-function run(cmd, args, { cwd, input }) {
-  return new Promise((done, fail) => {
-    const child = spawn(cmd, args, { cwd, env: { ...process.env, COUNSEL_REVIEWER: '1' } });
-    const out = { stdout: '', stderr: '' };
-    let timedOut = false;
-    const timer = setTimeout(() => {
-      timedOut = true;
-      child.kill('SIGTERM');
-      setTimeout(() => child.kill('SIGKILL'), 3000).unref();
-    }, TIMEOUT_MS);
-    for (const name of ['stdout', 'stderr']) child[name].setEncoding('utf8').on('data', (chunk) => (out[name] += chunk));
-    child.on('error', fail);
-    child.on('close', (code) => {
-      clearTimeout(timer);
-      if (code === 0 && !timedOut) done(out);
-      else fail(Object.assign(new Error(timedOut ? `Command timed out after ${TIMEOUT_MS}ms (${cmd})` : `${cmd} exited with code ${code}`), out));
-    });
-    child.stdin.on('error', () => {}); // It ended before reading everything. Its exit code says why.
-    child.stdin.end(input);
-  });
-}
 
 /** Asked of every plan and every pre-PR review. */
 const COMMONLY_MISSED = [
@@ -442,95 +312,63 @@ export function buildPlanPrompt({
   return sections.join('\n\n');
 }
 
-function parseStructuredOutput(rawText, requiredField) {
-  const trimmed = String(rawText || '').trim();
-  if (!trimmed) throw new Error('Reviewer returned empty output');
+const KINDS = {
+  review: {
+    verdicts: ['PASS', 'CHANGES_NEEDED'],
+    list: 'findings',
+    shape: '"verdict":"PASS"|"CHANGES_NEEDED","summary":"...","findings":[{"severity":"blocker"|"major"|"minor","category":"bug"|"security"|"cross_file"|"reuse"|"intent"|"over_engineering"|"docs","file":"path","line":1,"title":"...","trigger":"...","wrongOutcome":"...","minimalFix":"..."}]',
+  },
+  plan: {
+    verdicts: ['AGREED', 'CHALLENGE', 'ESCALATE_HUMAN'],
+    list: 'objections',
+    shape: '"verdict":"AGREED"|"CHALLENGE"|"ESCALATE_HUMAN","summary":"...","objections":[{"id":"obj-1","severity":"blocker"|"major","category":"wrong_goal"|"reuse_existing"|"flawed_design"|"over_engineering"|"decision_conflict","file":"optional/path","line":0,"title":"...","concern":"...","suggestedAlternative":"..."}],"humanQuestion":""',
+  },
+};
 
-  const isMatch = (obj) => obj && typeof obj === 'object' && typeof obj.verdict === 'string' && Array.isArray(obj[requiredField]);
+const waiting = (dir, kind) => join(dir, `${kind}-waiting.json`);
 
-  // 1. Direct JSON (including Claude `--output-format json` wrapper)
-  try {
-    const obj = JSON.parse(trimmed);
-    if (obj && typeof obj === 'object') {
-      if (isMatch(obj.structured_output)) return obj.structured_output;
-      if (typeof obj.result === 'string') return parseStructuredOutput(obj.result, requiredField);
-      if (isMatch(obj)) return obj;
-    }
-  } catch {
-    // fall through to fenced/brace extraction
-  }
-
-  // 2. JSON fenced block
-  const fence = /```(?:json)?\s*(\{[\s\S]*?\})\s*```/i.exec(trimmed);
-  if (fence) {
-    const obj = JSON.parse(fence[1]);
-    if (isMatch(obj)) return obj;
-  }
-
-  // 3. Outer JSON object containing verdict
-  const start = trimmed.indexOf('{');
-  const end = trimmed.lastIndexOf('}');
-  if (start !== -1 && end > start) {
-    const obj = JSON.parse(trimmed.slice(start, end + 1));
-    if (isMatch(obj)) return obj;
-  }
-
-  throw new Error(`Could not parse structured reviewer JSON from output: ${trimmed.slice(0, 260)}`);
-}
-
-const REVIEW_HINT =
-  '{"verdict":"PASS"|"CHANGES_NEEDED","summary":"...","findings":[{"severity":"blocker"|"major"|"minor","category":"bug"|"security"|"cross_file"|"reuse"|"intent"|"over_engineering"|"docs","file":"path","line":1,"title":"...","trigger":"...","wrongOutcome":"...","minimalFix":"..."}]}';
-const PLAN_HINT =
-  '{"verdict":"AGREED"|"CHALLENGE"|"ESCALATE_HUMAN","summary":"...","objections":[{"id":"obj-1","severity":"blocker"|"major","category":"wrong_goal"|"reuse_existing"|"flawed_design"|"over_engineering"|"decision_conflict","file":"optional/path","line":0,"title":"...","concern":"...","suggestedAlternative":"..."}],"humanQuestion":""}';
-
-async function askClaude({ repoRoot, prompt, schema, field }) {
-  const args = ['-p', '--no-session-persistence', '--output-format', 'json', '--tools', 'Read,Grep,Glob', '--disable-slash-commands', '--strict-mcp-config'];
-  args.push('--mcp-config', '{"mcpServers":{}}', '--effort', 'medium', '--json-schema', JSON.stringify(schema));
-  const { stdout } = await run('claude', args, { cwd: repoRoot, input: prompt });
-  const envelope = JSON.parse(stdout);
-  if (envelope.is_error) throw new Error(`Claude API error (${envelope.api_error || envelope.api_error_type || 'error'}): ${envelope.result || ''}`);
-  return parseStructuredOutput(stdout, field);
-}
-
-async function askCodex({ repoRoot, prompt, hint, field }) {
-  const dir = join(cacheDir(), 'verifier-tmp');
+/** Writes the question down, keeps `about` until the answer comes, and tells the agent what to do with it. */
+export function handOver(dir, kind, question, about, { tool, homeDir = homedir() }) {
   mkdirSync(dir, { recursive: true, mode: 0o700 });
-  const answer = join(dir, `${randomUUID()}.json`);
-  const args = ['exec', '--sandbox', 'read-only', '--ephemeral', '--ignore-user-config', '--skip-git-repo-check'];
-  args.push('-c', 'model_reasoning_effort="medium"', '--output-last-message', answer, '-');
-  try {
-    await run('codex', args, {
-      cwd: repoRoot,
-      input: `${prompt}\n\nReturn ONLY a single raw JSON object (no prose or markdown outside the JSON) matching:\n${hint}`,
-    });
-    return parseStructuredOutput(readFileSync(answer, 'utf8'), field);
-  } finally {
-    rmSync(answer, { force: true });
-  }
+  const id = randomUUID().slice(0, 8);
+  const file = join(dir, `${kind}.md`);
+  const rules = `## Your Answer\nOnly read. Change nothing, start no other agents and do not call Counsel. Reply with ONLY one raw JSON object, no text around it, in this shape:\n{"id":"${id}",${KINDS[kind].shape}}`;
+  writeFileSync(file, `${question}\n\n${rules}\n`, { mode: 0o600 });
+  writeJson(waiting(dir, kind), { id, ...about });
+  const model = readJson(join(configDir(homeDir), 'config.json'))?.reviewModel;
+  return {
+    action: 'ask_reviewer',
+    detail: `Start one sub-agent that has seen nothing of this chat, ${model ? `on the model "${model}", or on this chat's own model if that one is not available here` : "on this chat's own model (set no other)"}. Give it \`prompt\` word for word and add nothing, also not your own opinion. Then call ${tool} again with the same repo and task, and its reply as \`answer\`. If you cannot start one, go on and tell the owner that nobody checked this.`,
+    prompt: `In the checkout ${about.root}, read the file ${file} to the end and do what it says.`,
+  };
 }
 
-const REVIEWERS = { claude: askClaude, codex: askCodex };
-
-/** Asks the chosen reviewer, or with 'auto' the first installed one that answers. */
-async function ask(verifier, question) {
-  const installed = (name) => spawnSync('which', [name], { stdio: 'ignore' }).status === 0;
-  if (verifier !== 'auto' && !REVIEWERS[verifier]) return { executed: false, backend: verifier, error: `Unknown reviewer "${verifier}". Use auto, claude or codex.` };
-  const chain = verifier === 'auto' ? Object.keys(REVIEWERS).filter(installed) : [verifier];
-  const errors = [];
-  for (const backend of chain) {
-    const started = Date.now();
+/** The first complete JSON object in a reply, also with text around it. */
+function jsonIn(reply) {
+  if (typeof reply !== 'string') return reply;
+  const end = reply.lastIndexOf('}') + 1;
+  for (let start = reply.indexOf('{'); start >= 0 && start < end; start = reply.indexOf('{', start + 1)) {
     try {
-      const answer = await REVIEWERS[backend](question);
-      return { executed: true, backend, latencyMs: Date.now() - started, fallbackFrom: errors.length > 0 ? errors : undefined, ...answer };
-    } catch (err) {
-      errors.push({ backend, error: extractErrorSummary(err) });
+      return JSON.parse(reply.slice(start, end));
+    } catch {
+      // A brace in the text before it.
     }
   }
-  return { executed: false, backend: chain.at(-1) || 'none', error: errors.map((e) => `${e.backend}: ${e.error}`).join(' | ') || 'Install Claude Code or Codex: Counsel uses one of them as the reviewer.' };
+  return null;
 }
 
-export const reviewDiff = ({ repoRoot, verifier, ...about }) =>
-  ask(verifier, { repoRoot, prompt: buildReviewPrompt(about), schema: REVIEW_SCHEMA, hint: REVIEW_HINT, field: 'findings' });
+/** Joins a reviewer's reply to the question it belongs to. Anything unclear is an error, never a pass. */
+export function takeAnswer(dir, kind, reply) {
+  const about = readJson(waiting(dir, kind));
+  if (!about) throw new Error('Nothing is waiting for an answer here. Call this again without `answer` to start, with the same repo and task.');
+  const { verdicts, list } = KINDS[kind];
+  const answer = jsonIn(reply);
+  if (!verdicts.includes(answer?.verdict) || !Array.isArray(answer[list]) || !answer[list].every((item) => item && typeof item === 'object')) {
+    throw new Error(`This is not an answer Counsel can use, so nothing was reviewed. Ask the sub-agent for only the JSON object with "verdict" (${verdicts.join(', ')}) and "${list}", a list of objects.`);
+  }
+  if (answer.id !== about.id) throw new Error(`This answers another question ("${answer.id}"). The one that is waiting is "${about.id}": ${join(dir, `${kind}.md`)}`);
+  return { about, answer: { summary: '', ...answer } };
+}
 
-export const reviewPlan = ({ repoRoot, verifier, ...about }) =>
-  ask(verifier, { repoRoot, prompt: buildPlanPrompt(about), schema: PLAN_SCHEMA, hint: PLAN_HINT, field: 'objections' });
+/** Called once the answer is saved, so that the same one never counts twice. */
+export const settle = (dir, kind) => rmSync(waiting(dir, kind), { force: true });
