@@ -8,10 +8,11 @@
  * - Strictly validates every answer shape, range, and probability distribution.
  */
 
-import { createHash } from 'node:crypto';
-import { existsSync, readFileSync } from 'node:fs';
+import { createHash, randomUUID } from 'node:crypto';
+import { existsSync, readFileSync, rmSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
+import { getCounselCacheDir, withFileLock, writeJsonAtomic } from './guard-config.mjs';
 
 export const JEV_API_URL = process.env.JEV_API_URL || 'https://api.typesafe.ai/v1/systemone';
 export const DEFAULT_JEV_MODEL = 'jev-latest';
@@ -20,11 +21,12 @@ export const LONG_CONTEXT_BYTE_THRESHOLD = 75_000;
 export const MAX_REQUEST_BYTES = 750_000;
 
 export class JevError extends Error {
-  constructor(message, { status = null, retryable = false } = {}) {
+  constructor(message, { status = null, retryable = false, paused = false } = {}) {
     super(message);
     this.name = 'JevError';
     this.status = status;
     this.retryable = retryable;
+    this.paused = paused;
   }
 }
 
@@ -221,4 +223,79 @@ export async function callJev({
     payloadBytes: bytes,
     longContext,
   };
+}
+
+const REFUSED = new Set([401, 402, 403]);
+const healthPath = (homeDir, env) => join(getCounselCacheDir(homeDir, env), 'health.json');
+
+function readHealth(file) {
+  try {
+    return JSON.parse(readFileSync(file, 'utf8'));
+  } catch {
+    return null;
+  }
+}
+
+/** Many hooks fail at the same moment, so each change starts from what is on disk now. */
+function changeHealth(file, change) {
+  try {
+    withFileLock(`${file}.lock`, () => {
+      const before = readHealth(file);
+      const after = change(before);
+      if (after === null) rmSync(file, { force: true });
+      else if (after !== before) writeJsonAtomic(file, after);
+    }, 500);
+  } catch {
+    // Not noting it only means the next check is tried too.
+  }
+}
+
+/**
+ * One live check. While the service is down, checks fail at once instead of making the
+ * agent wait: 10 minutes after a refused key or empty credit, 30 seconds after three
+ * failures in a row, then the next check tests whether it is back.
+ */
+export async function callLive(call, options) {
+  const { homeDir = homedir(), env = process.env } = options;
+  const file = healthPath(homeDir, env);
+  const health = readHealth(file);
+  if (health?.pausedUntil > Date.now()) {
+    throw new JevError(`TypeSafe is unavailable: ${health.reason}`, { status: health.status, paused: true });
+  }
+  try {
+    const result = await call(options);
+    // Clear only the trouble this call knew about, not a pause another one set meanwhile.
+    if (health) changeHealth(file, (now) => (now?.at === health.at ? null : now));
+    return result;
+  } catch (err) {
+    const refused = REFUSED.has(err?.status);
+    if (refused || err?.retryable) {
+      changeHealth(file, (now) => {
+        const failures = (now?.failures || 0) + 1;
+        const pausedUntil = Date.now() + (refused ? 600_000 : failures >= 3 ? 30_000 : 0);
+        // A slow timeout must not shorten or hide a refusal that came in first.
+        if (now?.pausedUntil > pausedUntil) return { ...now, failures };
+        return { at: randomUUID(), failures, status: err.status, reason: String(err.message).slice(0, 200), pausedUntil, toldAt: now?.toldAt || 0 };
+      });
+    }
+    throw err;
+  }
+}
+
+/** Text for the agent to pass on, at most once in 6 hours, when only the owner can fix the outage. */
+export function outageNotice({ homeDir = homedir(), env = process.env } = {}) {
+  const file = healthPath(homeDir, env);
+  let health = null;
+  if (existsSync(file)) {
+    changeHealth(file, (now) => {
+      if (!REFUSED.has(now?.status) || now.pausedUntil <= Date.now() || Date.now() - now.toldAt < 6 * 3_600_000) return now;
+      health = now;
+      return { ...now, toldAt: Date.now() };
+    });
+  }
+  if (!health) return '';
+  return (
+    `Counsel's live checks are off: TypeSafe refused them (HTTP ${health.status}, usually an expired key or no credit left). ` +
+    'Fixed rules, the push gate and reviews still work. Tell the owner this in your next reply.'
+  );
 }

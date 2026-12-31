@@ -13,7 +13,8 @@ import {
   switchedOff,
   workspaceCwd,
 } from './guard-config.mjs';
-import { callJev } from './jev.mjs';
+import { callJev, callLive, outageNotice } from './jev.mjs';
+import { openFindings, recordOutcome } from './record.mjs';
 import { redactText } from './redact.mjs';
 
 const OFFER_RE =
@@ -72,24 +73,10 @@ function hasRunningWork(event, ledger) {
   return ledger.toolEvents.some((e) => e?.status === 'running' && Date.parse(e.ts || '') >= since);
 }
 
-export async function suggestNextStep(event, { homeDir = homedir(), env = process.env, callJevImpl = callJev } = {}) {
-  const reply = event?.last_assistant_message;
-  if (switchedOff(env) || event?.stop_hook_active || typeof reply !== 'string') return null;
-  const step = findOpenStep(reply);
-  if (!step) return null;
-
-  const cfg = loadGuardConfig({ repoRoot: resolveRepoRoot(workspaceCwd(event)), homeDir, env });
-  if (cfg.mode !== 'advise' && cfg.mode !== 'enforce') return null;
-  const sessionId = resolveHookSessionId(event);
-  const ledger = readSessionLedger(sessionId, { homeDir, env });
-  const mayRemind = (now) =>
-    now.turnOrigin === 'owner' && now.turnId === ledger.turnId && now.nudgedTurnId !== now.turnId && !hasRunningWork(event, now);
-  if (!mayRemind(ledger)) return null;
-
+async function askWhatIsOpen({ reply, step, ledger, cfg, callJevImpl, homeDir, env }) {
   const clean = (text) => redactText(String(text), cfg.customRules?.extraRedactions || []);
-  let quote;
   try {
-    const res = await callJevImpl({
+    const res = await callLive(callJevImpl, {
       state: { ownerMessages: ledger.userMessages.slice(-4).map((m) => clean(m).slice(0, 900)), reply: clean(reply).slice(-2500) },
       questions: NEXT_STEP_QUESTIONS,
       model: cfg.model,
@@ -97,11 +84,55 @@ export async function suggestNextStep(event, { homeDir = homedir(), env = proces
       homeDir,
       env,
     });
-    quote = chooseFollowUp(res.answers, step);
+    return chooseFollowUp(res.answers, step);
   } catch {
     return null; // A missed suggestion costs nothing.
   }
-  if (!quote) return null;
+}
+
+/** The turn after a reminder shows whether it helped: did the agent run or change anything? */
+export function recordAnswer(sessionId, ledger, cwd, options) {
+  if (!ledger.reminder) return;
+  const { at, about } = ledger.reminder;
+  let carriedOn;
+  mutateSessionLedger(
+    sessionId,
+    (prev) => {
+      // Another hook may have answered this one, or a new turn may already have its own.
+      if (prev.reminder?.at !== at) return prev;
+      carriedOn = prev.nudgedTurnId === prev.turnId && prev.toolEvents.some((e) => e?.ts > at);
+      return { ...prev, reminder: null };
+    },
+    options,
+  );
+  if (carriedOn !== undefined) recordOutcome({ hook: 'NextStep', sessionId, about, remindedAt: at, carriedOn }, cwd, options);
+}
+
+export async function suggestNextStep(event, { homeDir = homedir(), env = process.env, callJevImpl = callJev } = {}) {
+  const reply = event?.last_assistant_message;
+  if (switchedOff(env) || typeof reply !== 'string') return null;
+  const cwd = workspaceCwd(event);
+
+  const cfg = loadGuardConfig({ repoRoot: resolveRepoRoot(cwd), homeDir, env });
+  if (cfg.mode !== 'advise' && cfg.mode !== 'enforce') return null;
+  const sessionId = resolveHookSessionId(event);
+  const ledger = readSessionLedger(sessionId, { homeDir, env });
+  if (event.stop_hook_active) {
+    recordAnswer(sessionId, ledger, cwd, { homeDir, env });
+    return null;
+  }
+  const mayRemind = (now) =>
+    now.turnOrigin === 'owner' && now.turnId === ledger.turnId && now.nudgedTurnId !== now.turnId && !hasRunningWork(event, now);
+  if (!mayRemind(ledger)) return null;
+
+  // A review that still stands needs no guess.
+  const findings = openFindings(cwd, { homeDir, env });
+  const step = findings.length > 0 ? null : findOpenStep(reply);
+  const quote = step && (await askWhatIsOpen({ reply, step, ledger, cfg, callJevImpl, homeDir, env }));
+  if (!quote && findings.length === 0) {
+    const notice = outageNotice({ homeDir, env });
+    return notice ? { decision: 'block', reason: `${notice} Send your last reply again with this added.` } : null;
+  }
 
   // The session may have moved on while the model answered, and two hooks can end one turn at once.
   let first = false;
@@ -109,11 +140,20 @@ export async function suggestNextStep(event, { homeDir = homedir(), env = proces
     sessionId,
     (prev) => {
       first = mayRemind(prev);
-      return first ? { ...prev, nudgedTurnId: prev.turnId } : prev;
+      return first ? { ...prev, nudgedTurnId: prev.turnId, reminder: { at: new Date().toISOString(), about: quote ? 'open step' : 'review findings' } } : prev;
     },
     { homeDir, env },
   );
   if (!first) return null;
+  if (!quote) {
+    const list = findings.slice(0, 4).map((f) => `"${f.title}" (${f.file}:${f.line})`).join('; ');
+    return {
+      decision: 'block',
+      reason:
+        `Counsel: the last review of this branch found problems, and nothing has changed since: ${list}\n` +
+        'Fix them now, or say why each one is wrong. If the owner told you to stop here, send your last reply again unchanged.',
+    };
+  }
   const last = ledger.userMessages.at(-1) || '';
   const asked = last.length < 40 && ledger.sessionGoal && ledger.sessionGoal !== last ? `${ledger.sessionGoal.slice(0, 200)} … ${last}` : last.slice(0, 240);
   return {

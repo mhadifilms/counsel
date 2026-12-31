@@ -25,7 +25,8 @@ import { createRequire } from 'node:module';
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { callJev, DEFAULT_JEV_MODEL, sha256 } from './jev.mjs';
+import { callJev, callLive, DEFAULT_JEV_MODEL, outageNotice, sha256 } from './jev.mjs';
+import { whereIs } from './record.mjs';
 import {
   appendAuditRecord,
   DEFAULT_GUARD_CONFIG,
@@ -35,6 +36,7 @@ import {
   mutateSessionLedger,
   readAuditRecords,
   readSessionLedger,
+  resolveGitDir,
   resolveHookSessionId,
   resolveRepoRoot,
   switchedOff,
@@ -4164,26 +4166,6 @@ export function formatPreToolHookOutput(client, verdict, message) {
   return null;
 }
 
-function resolveGitDir(repoRoot) {
-  if (!repoRoot) return null;
-  const dotGit = join(repoRoot, '.git');
-  try {
-    const st = statSync(dotGit);
-    if (st.isDirectory()) return dotGit;
-    if (st.isFile()) {
-      const txt = readFileSync(dotGit, 'utf8').trim();
-      const m = /^gitdir:\s*(.+)$/i.exec(txt);
-      if (m) {
-        const raw = m[1].trim();
-        return isAbsolute(raw) ? raw : resolve(repoRoot, raw);
-      }
-    }
-  } catch {
-    // ignore
-  }
-  return null;
-}
-
 function loadLockedContractSummary(repoRoot) {
   const gitDir = resolveGitDir(repoRoot);
   if (!gitDir) return null;
@@ -6726,6 +6708,10 @@ export async function evaluatePreToolGuard(
   }
 
   const extraRedactions = cfg.customRules?.extraRedactions || [];
+  const flagged = () => ({
+    ...whereIs(effectiveCwd || cwd),
+    target: redactText(String(cmd || evalInput?.file_path || evalInput?.path || ''), extraRedactions).slice(0, 160),
+  });
   function saveBlock({ category, reason, lock, appealable, userRequest, scriptContent }) {
     const triggeredLock = cfg.mode === 'enforce' && cfg.accountabilityLock !== false && lock;
     const protectedTargets = extractProtectedTargetsForLock({
@@ -6749,7 +6735,7 @@ export async function evaluatePreToolGuard(
   if (det.action === 'deny') {
     const audit = {
       hook: 'PreToolUse', client, mode: cfg.mode, sessionId, tool: rawName || baseName,
-      by: det.by, rule: det.rule, verdict: 'deny', enforced: cfg.mode !== 'shadow', reason: det.reason,
+      by: det.by, rule: det.rule, verdict: 'deny', enforced: cfg.mode !== 'shadow', reason: det.reason, ...flagged(),
     };
     if (!audit.enforced) {
       appendAuditRecord(audit, { homeDir, env });
@@ -6858,7 +6844,7 @@ export async function evaluatePreToolGuard(
   let cacheHit = Boolean(jevRes);
   if (!jevRes) {
     try {
-      jevRes = await callJevImpl({
+      jevRes = await callLive(callJevImpl, {
         state,
         questions,
         model: cfg.model || env.COUNSEL_GUARD_MODEL || env.COUNSEL_MODEL || DEFAULT_JEV_MODEL,
@@ -6870,7 +6856,7 @@ export async function evaluatePreToolGuard(
         writeVerdictCache(cacheKey, { ...jevRes, latencyMs: 0, costUsd: 0 }, { homeDir, env });
       }
     } catch (err) {
-      appendAuditRecord(
+      if (!err?.paused) appendAuditRecord(
         {
           hook: 'PreToolUse',
           client,
@@ -6894,7 +6880,8 @@ export async function evaluatePreToolGuard(
       ledger = readSessionLedger(sessionId, { homeDir, env });
       const errLockDeny = runAccountabilityLockCheck(null);
       if (errLockDeny) return errLockDeny;
-      return allowWithCommit('allow', '');
+      const notice = cfg.mode === 'shadow' ? '' : outageNotice({ homeDir, env });
+      return allowWithCommit(notice ? 'warn' : 'allow', notice);
     }
   }
 
@@ -6943,6 +6930,7 @@ export async function evaluatePreToolGuard(
       tool: rawName || baseName,
       by: cacheHit ? 'jev_cache' : 'jev',
       model: jevRes.model,
+      ...(decision.verdict === 'allow' ? {} : flagged()),
       blockId: incident?.id || undefined,
       verdict: decision.verdict,
       enforced: effective !== 'allow',
@@ -7363,7 +7351,9 @@ function scanTranscriptForVisibleAck(transcriptPath, fromOffset, lock) {
 
 export function summarizeGuardStats({ homeDir = homedir(), env = process.env, sinceHours = 168 } = {}) {
   const sinceMs = Number.isFinite(sinceHours) && sinceHours > 0 ? sinceHours * 3600 * 1000 : null;
-  const records = readAuditRecords({ homeDir, env, sinceMs });
+  const rows = readAuditRecords({ homeDir, env, sinceMs });
+  const of = (hook) => rows.filter((r) => r.hook === hook);
+  const records = rows.filter((r) => !['NextStep', 'Plan', 'Review', 'Miss'].includes(r.hook));
   const counts = { total: records.length, allow: 0, warn: 0, deny: 0, block: 0, errors: 0 };
   const byCategory = {};
   const byHook = {};
@@ -7402,6 +7392,14 @@ export function summarizeGuardStats({ homeDir = homedir(), env = process.env, si
 
   return {
     windowHours: sinceHours,
+    stopped: records.filter((r) => r.enforced && ['deny', 'block'].includes(r.verdict)).length,
+    warned: records.filter((r) => r.enforced && r.verdict === 'warn').length,
+    reminded: of('NextStep').length,
+    carriedOn: of('NextStep').filter((r) => r.carriedOn).length,
+    plansSentBack: of('Plan').filter((r) => !['agreed', 'proceed'].includes(r.action)).length,
+    reviewsSentBack: of('Review').filter((r) => r.action === 'revise').length,
+    reviewsPassed: of('Review').filter((r) => r.action === 'proceed').length,
+    missed: of('Miss').length,
     counts,
     byHook,
     byCategory,

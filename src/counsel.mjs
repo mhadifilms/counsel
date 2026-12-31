@@ -41,6 +41,7 @@ import {
   git,
   resolveDefaultBaseRef,
 } from './discover.mjs';
+import { liveFlags, recordOutcome, workState } from './record.mjs';
 import { buildDiffQuestions, buildPlanQuestions, QUESTION_VERSION } from './questions.mjs';
 import { runPlanDebateReviewer, runScopedVerifier } from './verifier.mjs';
 
@@ -610,6 +611,7 @@ export async function plan({
       timestamp: result.timestamp,
     })}\n`,
   );
+  recordOutcome({ hook: 'Plan', task, action: result.action, backend: 'jev', objections: result.findings.map(({ check, category, guidance }) => ({ check, category, guidance })) }, root);
   return result;
 }
 
@@ -816,6 +818,7 @@ export async function debate({
         timestamp: new Date().toISOString(),
       })}\n`,
     );
+    recordOutcome({ hook: 'Plan', task, round: 1, action: 'agreed', backend: 'jev-fast-pass', objections: [] }, root);
     return {
       stage: 'debate',
       task,
@@ -942,6 +945,11 @@ export async function debate({
     })}\n`,
   );
 
+  recordOutcome(
+    { hook: 'Plan', task, round, action, backend: review.backend, objections: roundEntry.objections.map(({ severity, title }) => ({ severity, title })) },
+    root,
+  );
+
   return {
     stage: 'debate',
     task,
@@ -1005,6 +1013,7 @@ export async function diff({
     includeUntracked: effectiveIncludeUntracked,
   });
   const root = collected.repoRoot;
+  const reviewedState = workState(root);
 
   // When running prePr audit on a clean working tree (agent already committed),
   // automatically audit the full branch diff against the default base (or upstream @{u})
@@ -1238,6 +1247,7 @@ export async function diff({
       prePr: Boolean(prePr),
       rebuttal: rebuttal.trim(),
       priorRounds: priorPrePrRounds,
+      liveFlags: liveFlags(root),
       backend: verifier,
       model: verifierModel,
       effort: verifierEffort,
@@ -1346,6 +1356,22 @@ export async function diff({
       timestamp: result.timestamp,
     })}\n`,
   );
+
+  if (verification?.executed) {
+    recordOutcome(
+      {
+        hook: 'Review',
+        task,
+        prePr: Boolean(prePr),
+        action: finalAction,
+        backend: verification.backend,
+        commit: currentHeadSha,
+        state: reviewedState,
+        findings: (verification.findings || []).map(({ severity, category, file, line, title }) => ({ severity, category, file, line, title })),
+      },
+      root,
+    );
+  }
 
   if (finalAction === 'proceed' && reviewedCommittedHead && prePr && verification?.executed && verification.verdict === 'PASS') {
     stampApprovedHead(root, {
