@@ -93,7 +93,10 @@ test('findings left standing are pushed at the end of the turn, until the code c
   await send('UserPromptSubmit', dir, { prompt: 'thanks, now write the release text' });
   assert.equal(await send('Stop', dir, { ...done, last_assistant_message: 'Written.' }), null, 'one reminder per review');
   await review(dir, 'CHANGES_NEEDED', [FINDING]);
-  assert.equal(openFindings(dir, opts).length, 1);
+  assert.match((await send('Stop', dir, done)).reason, /Loses the last row/);
+  await review(dir, 'CHANGES_NEEDED', [{ ...FINDING, title: 'Another one' }]);
+  await send('Stop', dir, { ...done, stop_hook_active: true });
+  assert.equal(openFindings(dir, opts)[0]?.title, 'Another one', 'a newer review is not hidden by the answer to an older reminder');
 
   writeFileSync(join(dir, 'a.js'), 'export const a = 3;\n');
   assert.deepEqual(openFindings(dir, opts), [], 'an uncommitted fix counts as a change');

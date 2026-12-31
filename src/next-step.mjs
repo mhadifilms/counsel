@@ -105,7 +105,7 @@ export function recordAnswer(sessionId, ledger, cwd, options) {
     },
     options,
   );
-  if (carriedOn !== undefined) recordOutcome({ hook: 'NextStep', sessionId, about, carriedOn }, cwd, options);
+  if (carriedOn !== undefined) recordOutcome({ hook: 'NextStep', sessionId, about, remindedAt: at, carriedOn }, cwd, options);
 }
 
 export async function suggestNextStep(event, { homeDir = homedir(), env = process.env, callJevImpl = callJev } = {}) {
