@@ -47,8 +47,11 @@ test('an alias for push is a push', async () => {
   const { dir, git } = makeBranch();
   git('config', 'alias.st', 'status');
   git('config', 'alias.ship', 'push');
+  git('config', 'alias.publish', 'ship');
+  git('config', 'alias.loop', 'loop');
+  assert.equal(await bash(dir, 'git loop'), null);
   git('config', 'alias.out', '!git push origin feature');
-  for (const command of ['git ship origin feature', `git -C ${dir} ship`, 'git out', 'git -c alias.x=push x origin feature']) assert.match(await bash(dir, command), UNREVIEWED, command);
+  for (const command of ['git ship origin feature', `git -C ${dir} ship`, 'git out', 'git publish origin feature', 'git -c alias.x=push x origin feature', 'git -c alias.x=y -c alias.y=push x origin feature']) assert.match(await bash(dir, command), UNREVIEWED, command);
   await approve(dir);
   assert.equal(await bash(dir, 'git st && git ship origin feature'), null);
 });
@@ -170,11 +173,11 @@ test('a pull request must show the commit that was reviewed', async () => {
   assert.equal(await bash(dir, 'gh pr create --head Me:feature --title x'), null);
   assert.match(await bash(dir, 'gh pr create --head alice:feature'), /no remote of alice/, 'the same name, but another branch');
   git('remote', 'add', 'alice', 'https://github.com/alice/app');
-  assert.match(await bash(dir, 'gh pr create --head alice:feature'), /git fetch alice first/);
-  assert.match(await bash(dir, 'gh pr create -R alice/app -H feature --fill'), /git fetch alice first/, 'its branch is not this one');
-  assert.match(await tool(dir, 'mcp__github__create_pull_request', { repository_full_name: 'me/app', head_repo: 'alice/app', head: 'feature' }), /git fetch alice first/);
+  assert.match(await bash(dir, 'gh pr create --head alice:feature'), /git fetch alice feature:/);
+  assert.match(await bash(dir, 'gh pr create -R alice/app -H feature --fill'), /git fetch alice feature:/, 'its branch is not this one');
+  assert.match(await tool(dir, 'mcp__github__create_pull_request', { repository_full_name: 'me/app', head_repo: 'alice/app', head: 'feature' }), /git fetch alice feature:/);
   git('remote', 'add', 'copy', 'https://github.com/me/app-copy');
-  assert.match(await tool(dir, 'mcp__github__create_pull_request', { repository_full_name: 'me/app', head_repo: 'me/app-copy', head: 'feature' }), /git fetch copy first/, 'the whole name counts, not only the owner');
+  assert.match(await tool(dir, 'mcp__github__create_pull_request', { repository_full_name: 'me/app', head_repo: 'me/app-copy', head: 'feature' }), /git fetch copy feature:/, 'the whole name counts, not only the owner');
   git('update-ref', 'refs/remotes/alice/feature', 'main');
   assert.match(await bash(dir, 'gh pr create --head alice:feature'), /feature on alice is not the commit/);
   assert.match(await tool(dir, 'mcp__github__create_pull_request', { owner: 'alice', repo: 'app', head: 'feature', base: 'main' }), /feature on alice is not the commit/, 'the branch of the repository that is named');
@@ -215,6 +218,26 @@ test('a review that started from an older branch does not hide work of main that
   assert.match(await bash(dir, 'git push origin feature'), /base="origin\/main"/);
   await approve(dir);
   assert.equal(await bash(dir, 'git push origin feature'), null);
+});
+
+test('a stacked pull request needs no second review, also when both branches change the same file', async () => {
+  const { dir, git, commit } = makeBranch();
+  git('push', '-q', 'origin', 'feature');
+  git('switch', '-qc', 'second');
+  commit({ 'a.js': 'export const a = 3;\n' });
+  await approve(dir);
+  git('push', '-q', '-u', 'origin', 'second');
+  assert.equal(await bash(dir, 'gh pr create --base feature --fill'), null);
+  assert.equal(await bash(dir, 'gh pr create --base main --head second --fill'), null);
+  git('update-ref', '-d', 'refs/remotes/origin/second');
+  for (const why of [await bash(dir, 'gh pr create --head second --fill'), await tool(dir, 'mcp__github__create_pull_request', { head: 'second' })]) {
+    const fetch = /git fetch (\S+ \S+)$/.exec(why);
+    assert.ok(fetch, why);
+    git('fetch', '-q', ...fetch[1].split(' '));
+    assert.equal(await bash(dir, 'gh pr create --head second --fill'), null, 'the advice helps, also in a clone of one branch');
+    git('update-ref', '-d', 'refs/remotes/origin/second');
+  }
+  assert.equal(await tool(dir, 'mcp__t3-code__pull_request_create', { head: 'second' }), null, 'it pushes the branch itself');
 });
 
 test('generated files need no review, but only against the published main', async () => {

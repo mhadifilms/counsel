@@ -75,13 +75,17 @@ const GIT_KNOWN = new Set(('add apply bisect blame cat-file clean clone describe
   'rm shortlog show show-ref sparse-checkout stash status submodule tag worktree config branch').split(' ').concat([...MOVES_BRANCH]));
 
 /** What a Git command stands for when its name is an alias. */
-function withoutAlias(command, call) {
-  if (!call?.name || GIT_KNOWN.has(call.name)) return [command];
+function withoutAlias(command, depth = 0) {
+  const call = gitCall(command);
+  if (!call?.name || GIT_KNOWN.has(call.name) || depth > 5) return [command];
   const key = `alias.${call.name}`;
   const alias = call.settings.find((s) => s.startsWith(`${key}=`))?.slice(key.length + 1) ?? (call.dir && existsSync(call.dir) ? ask(call.dir, 'config', '--get', key) : '');
   if (!alias) return [command];
   const [first, ...more] = readCommands(alias.startsWith('!') ? alias.slice(1) : `git ${alias}`, call.dir);
-  return first ? [{ ...first, words: [...first.words, ...call.args], unsure: [...first.unsure, ...command.unsure] }, ...more] : [command];
+  if (!first) return [command];
+  // An alias can stand for another one, also one that was set on this line.
+  const words = [first.words[0], ...(alias.startsWith('!') ? [] : call.settings.flatMap((s) => ['-c', s])), ...first.words.slice(1), ...call.args];
+  return [{ ...first, words, unsure: [...first.unsure, ...command.unsure] }, ...more].flatMap((c) => withoutAlias(c, depth + 1));
 }
 
 /** The pushes and new pull requests in a list of shell commands. */
@@ -90,7 +94,7 @@ export function publications(commands) {
   let after = null;
   let fetched = false;
   let pushed = false;
-  for (const command of commands.flatMap((c) => withoutAlias(c, gitCall(c)))) {
+  for (const command of commands.flatMap((c) => withoutAlias(c))) {
     const call = gitCall(command);
     if (call && changesWhatIsSent(call)) after = call.name;
     const publication = call?.name === 'push' ? readPush(call, command.unsure) : readPullRequest(command);
@@ -115,6 +119,8 @@ export function toolPublication(toolName, input, cwd) {
     what: name,
     dir: folder || cwd,
     pr: true,
+    // GitHub's own tool uses the branch as it is there. The one of T3 Code pushes it first.
+    byHand: /create_pull_request$/i.test(name),
     head,
     headRepo: head && first('head_repo', 'head_repository', 'source_repo'),
     base: first('base_branch', 'baseBranch', 'base', 'target_branch'),
@@ -148,9 +154,11 @@ function onlyGenerated(root, sha, base) {
 }
 
 /** Whether a review from `reviewed` to `sha` also saw what is new since `start`. It did not when a file differs between the two starts: the branch may have put the old one back. */
-function sawAll(root, reviewed, start, sha) {
+function sawAll(root, reviewed, start, sha, stacked) {
   if (ask(root, 'cat-file', '-t', reviewed) === 'tree') return true; // from the very beginning
   if (ask(root, 'rev-list', '--count', `${start}..${reviewed}`) !== '0') return false;
+  // A stacked branch was reviewed from the default one, with everything below it.
+  if (stacked) return true;
   const files = (from, to) => git(root, ['diff', '--no-renames', '--name-only', from, to, '--']).split('\n').filter(Boolean);
   try {
     const moved = new Set(files(reviewed, start));
@@ -193,10 +201,10 @@ export function holdBack(pub) {
       if (!fork) return stop(`${root} has no remote of ${from}, so what ${pub.head} holds is not known. Open it from a checkout that has it.`);
       remote = fork.name;
     }
-    // gh does not push a branch that is named, so without a push before it on this line it must be there already.
+    // A branch that is named is not pushed by gh, so without a push before it on this line it must be there already.
     const mustBeThere = from || (named && pub.head && named.name !== remote) || (pub.byHand && pub.head && !pub.pushed);
     if (!from && named && pub.head) remote = named.name;
-    if (mustBeThere && !onRemote(head)) return stop(`what ${pub.head} holds on ${remote} is not known here. Push it, or run git fetch ${remote} first.`);
+    if (mustBeThere && !onRemote(head)) return stop(`what ${pub.head} holds on ${remote} is not known here. Push it if you have not, then run git fetch ${remote} ${head}:refs/remotes/${remote}/${head}`);
     const sha = commitOf(root, head) || onRemote(head);
     if (sha && onRemote(head) && onRemote(head) !== sha) return stop(`${head} on ${remote} is not the commit you have here. Push first, then open the pull request.`);
     sends = [{ ref: head, sha }];
@@ -225,7 +233,7 @@ export function holdBack(pub) {
     if (base?.startsWith('origin/') && onlyGenerated(root, sha, base)) continue;
     if (approved?.headSha === sha && approved.action === 'proceed' && approved.prePr === true) {
       const start = base && ask(root, 'merge-base', base, sha);
-      if (!start || start === approved.reviewedBaseSha || sawAll(root, approved.reviewedBaseSha, start, sha)) continue;
+      if (!start || start === approved.reviewedBaseSha || sawAll(root, approved.reviewedBaseSha, start, sha, base !== defaultBase)) continue;
       return stop(`the review started somewhere else, and against ${base} there is more to see. Call counsel_diff(repo="${root}", task="${branch}", base="${base}") first.`);
     }
     return stop(
