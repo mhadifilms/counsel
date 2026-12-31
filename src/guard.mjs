@@ -7392,11 +7392,11 @@ export function summarizeGuardStats({ homeDir = homedir(), env = process.env, si
 
   return {
     windowHours: sinceHours,
-    stopped: counts.deny + counts.block,
-    warned: counts.warn,
+    stopped: records.filter((r) => r.enforced && ['deny', 'block'].includes(r.verdict)).length,
+    warned: records.filter((r) => r.enforced && r.verdict === 'warn').length,
     reminded: of('NextStep').length,
     carriedOn: of('NextStep').filter((r) => r.carriedOn).length,
-    plansSentBack: of('Plan').filter((r) => r.action === 'revise').length,
+    plansSentBack: of('Plan').filter((r) => !['agreed', 'proceed'].includes(r.action)).length,
     reviewsSentBack: of('Review').filter((r) => r.action === 'revise').length,
     reviewsPassed: of('Review').filter((r) => r.action === 'proceed').length,
     missed: of('Miss').length,

@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -48,18 +48,19 @@ const send = (eventName, cwd, extra = {}) =>
 test('each row lands in one place, secrets are removed, and all of it is counted', () => {
   reset();
   for (let i = 0; i < 6000; i += 1) appendAuditRecord({ hook: 'PreToolUse', verdict: 'allow', latencyMs: 10 }, opts);
-  appendAuditRecord({ hook: 'PreToolUse', verdict: 'warn', category: 'x', target: 'curl -H "Authorization: Bearer abcdefghijklmnopqrstuvwxyz"' }, opts);
+  appendAuditRecord({ hook: 'PreToolUse', verdict: 'warn', enforced: true, category: 'x', target: 'curl -H "Authorization: Bearer abcdefghijklmnopqrstuvwxyz"' }, opts);
   appendAuditRecord({ hook: 'PreToolUse', verdict: 'deny', by: 'jev_error' }, opts);
+  appendAuditRecord({ hook: 'PreToolUse', verdict: 'deny', enforced: false }, opts);
   appendAuditRecord({ hook: 'NextStep', carriedOn: true }, opts);
   const record = readFileSync(getRecordPath(HOME, {}), 'utf8');
-  assert.equal(record.trim().split('\n').length, 2);
+  assert.equal(record.trim().split('\n').length, 3);
   assert.doesNotMatch(record, /abcdefghijklmnop/);
   assert.equal(statSync(getRecordPath(HOME, {})).mode & 0o777, 0o600);
   assert.equal(readFileSync(getAuditLogPath(HOME, {}), 'utf8').trim().split('\n').length, 6001);
-  assert.equal(readAuditRecords(opts).length, 6003);
+  assert.equal(readAuditRecords(opts).length, 6004);
   const stats = summarizeGuardStats(opts);
   assert.equal(stats.counts.allow, 6000);
-  assert.deepEqual([stats.warned, stats.stopped, stats.reminded, stats.carriedOn], [1, 1, 1, 1]);
+  assert.deepEqual([stats.warned, stats.stopped, stats.reminded, stats.carriedOn], [1, 0, 1, 1], 'a shadow denial stopped nothing');
   assert.equal(hasCounselStateTamper(`rm ${getRecordPath(HOME, {})}`, { homeDir: HOME }), true, 'agents may not edit it');
 });
 
@@ -79,15 +80,14 @@ test('findings left standing are pushed at the end of the turn, until the code c
   assert.equal(openFindings(dir, opts).length, 1);
 
   await send('UserPromptSubmit', dir, { prompt: 'get this branch ready for a pull request' });
-  const done = { last_assistant_message: 'All set, the branch is ready.', jev: async () => assert.fail('no model needed') };
-  const explained = { ...done, last_assistant_message: 'The review finding about the last row is wrong because the loop is inclusive.' };
+  const done = { last_assistant_message: 'All set, the branch is ready for review.', jev: async () => assert.fail('no model needed') };
+  const explained = { ...done, last_assistant_message: 'a.js is right as it is, because the loop is inclusive.' };
   assert.equal(await send('Stop', dir, explained), null, 'the agent already answers it');
   const out = await send('Stop', dir, done);
   assert.match(out.reason, /"Loses the last row" \(a\.js:1\)/);
   assert.doesNotMatch(out.reason, /Small thing/);
 
   await send('PostToolUse', dir, { tool_name: 'Edit', tool_input: { file_path: join(dir, 'a.js') }, tool_response: 'ok' });
-  assert.equal(await send('Stop', dir, { ...done, stop_hook_active: true }), null);
   await send('Stop', dir, { ...done, stop_hook_active: true });
   const reminders = readAuditRecords(opts).filter((r) => r.hook === 'NextStep');
   assert.deepEqual(reminders.map((r) => [r.about, r.carriedOn, r.branch]), [['review findings', true, 'feature']]);
@@ -97,6 +97,20 @@ test('findings left standing are pushed at the end of the turn, until the code c
   git('commit', '-qam', 'fix');
   await review(dir, 'PASS', []);
   assert.deepEqual(openFindings(dir, opts), []);
+  const fresh = join(dir, 'new.js');
+  writeFileSync(fresh, 'one');
+  const reviewUncommitted = (duringReview) =>
+    diff({
+      repo: dir, task: 'wip', goal: 'g', forceVerify: true, verifier: 'claude',
+      evaluate: async () => { duringReview?.(); throw new Error('offline'); },
+      runVerifier: async () => ({ executed: true, backend: 'claude', verdict: 'CHANGES_NEEDED', summary: '', findings: [FINDING] }),
+    });
+  await reviewUncommitted(() => writeFileSync(fresh, 'two'));
+  assert.deepEqual(openFindings(dir, opts), [], 'the review read the code before that fix');
+  await reviewUncommitted();
+  assert.equal(openFindings(dir, opts).length, 1);
+  writeFileSync(fresh, 'fixed');
+  assert.deepEqual(openFindings(dir, opts), [], 'a fix in a file Git does not track yet counts too');
   git('switch', '-qc', 'elsewhere');
   assert.deepEqual(openFindings(dir, opts), [], 'another branch has its own reviews');
 });
@@ -142,6 +156,16 @@ test('an outage pauses live checks, tells the owner once, and ends by itself', a
   assert.equal(existsSync(health), false, 'a bad request says nothing about the service');
 });
 
+test('an outage first met at the end of a turn is passed on too', async () => {
+  reset();
+  saveGlobalGuardConfig({ mode: 'advise' }, opts);
+  const jev = async () => { throw new JevError('HTTP 402', { status: 402 }); };
+  await send('UserPromptSubmit', HOME, { prompt: 'the export is broken, sort it out' });
+  const end = { last_assistant_message: 'It drops a row. Want me to fix it?', jev };
+  assert.match((await send('Stop', HOME, end)).reason, /Tell the owner[\s\S]*with this added/);
+  assert.equal(await send('Stop', HOME, end), null);
+});
+
 test('during an outage the agent hears it once, and a strict setup still blocks', async () => {
   reset();
   saveGlobalGuardConfig({ mode: 'advise' }, opts);
@@ -151,4 +175,31 @@ test('during an outage the agent hears it once, and a strict setup still blocks'
   assert.equal(await send('PreToolUse', HOME, risky), null);
   saveGlobalGuardConfig({ mode: 'enforce', failClosed: true }, opts);
   assert.equal((await send('PreToolUse', HOME, risky)).hookSpecificOutput.permissionDecision, 'deny');
+});
+
+test('hooks running at the same moment lose nothing and repeat nothing', async () => {
+  reset();
+  saveGlobalGuardConfig({ mode: 'advise' }, opts);
+  await send('UserPromptSubmit', HOME, { prompt: 'the export is broken, sort it out' });
+  assert.ok(await send('Stop', HOME, { last_assistant_message: 'It drops a row. Want me to fix it?' }));
+
+  const src = resolve('src');
+  const together = (code) => {
+    const at = Date.now() + 1500;
+    const script = `
+      import { callLive, JevError } from '${src}/jev.mjs';
+      import { evaluateHookEvent } from '${src}/hook.mjs';
+      const opts = { homeDir: ${JSON.stringify(HOME)}, env: {} };
+      const start = () => { while (Date.now() < ${at}); };
+      ${code}`;
+    return Promise.all(Array.from({ length: 12 }, () => new Promise((done, fail) => {
+      spawn(process.execPath, ['--input-type=module', '-e', script], { stdio: 'inherit' }).on('exit', (exit) => (exit ? fail(new Error(`exit ${exit}`)) : done()));
+    })));
+  };
+  await Promise.all([
+    together("await callLive(async () => { start(); throw new JevError('HTTP 503', { status: 503, retryable: true }); }, opts).catch(() => {});"),
+    together(`start(); await evaluateHookEvent({ session_id: 's1', cwd: opts.homeDir, stop_hook_active: true, last_assistant_message: 'Fixed.' }, { eventName: 'Stop', client: 'claude', ...opts });`),
+  ]);
+  assert.equal(JSON.parse(readFileSync(join(HOME, '.cache', 'counsel', 'health.json'), 'utf8')).failures, 12);
+  assert.equal(readAuditRecords(opts).filter((r) => r.hook === 'NextStep').length, 1);
 });

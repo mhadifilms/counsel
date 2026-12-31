@@ -7,6 +7,7 @@ import { join, resolve } from 'node:path';
 import { validateJevResponse } from '../src/jev.mjs';
 import { buildDiffContextGraph, findReuseCandidates } from '../src/discover.mjs';
 import { budget, debate, diff, discover, getContract, plan, readApprovedHead, routeDiffAnswers, routePlanAnswers } from '../src/counsel.mjs';
+import { readAuditRecords } from '../src/guard-config.mjs';
 import { analyzeShellCommand, evaluatePreToolUse, installHooks } from '../src/hook.mjs';
 import { buildDiffQuestions, buildPlanQuestions } from '../src/questions.mjs';
 import { buildPlanDebatePrompt, buildVerifierPrompt, extractErrorSummary, resolveModelForBackend } from '../src/verifier.mjs';
@@ -234,6 +235,10 @@ test('End-to-end cache, budget, selective verifier integration, and MCP JSON-RPC
   assert.equal(p2.cached, true);
   assert.equal(p2.chargedCalls, 0);
   assert.equal(calls, 1);
+  const quick = await debate({ repo: dir, task: 'csv-2', goal: 'Add header option', proposal: 'Add header flag to export_csv', forceDebate: false, evaluate: mockEval });
+  assert.equal(quick.fastPassed, true);
+  const plans = readAuditRecords().filter((r) => r.hook === 'Plan' && r.repo === dir);
+  assert.deepEqual(plans.map((r) => [r.task, r.action]), [['csv-1', 'proceed'], ['csv-2', 'agreed']], 'one row per check, none for a cached answer');
 
   // 3. Diff triggers selective verifier ONLY when flagged
   writeFileSync(join(dir, 'export.py'), 'def export_csv(rows, header=None):\n    return ",".join(rows)\n');

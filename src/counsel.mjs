@@ -611,6 +611,7 @@ export async function plan({
       timestamp: result.timestamp,
     })}\n`,
   );
+  recordOutcome({ hook: 'Plan', task, action: result.action, backend: 'jev', objections: result.findings.map(({ severity, title }) => ({ severity, title })) }, root);
   return result;
 }
 
@@ -817,6 +818,7 @@ export async function debate({
         timestamp: new Date().toISOString(),
       })}\n`,
     );
+    recordOutcome({ hook: 'Plan', task, round: 1, action: 'agreed', backend: 'jev-fast-pass', objections: [] }, root);
     return {
       stage: 'debate',
       task,
@@ -1011,6 +1013,7 @@ export async function diff({
     includeUntracked: effectiveIncludeUntracked,
   });
   const root = collected.repoRoot;
+  const reviewedState = workState(root);
 
   // When running prePr audit on a clean working tree (agent already committed),
   // automatically audit the full branch diff against the default base (or upstream @{u})
@@ -1227,7 +1230,6 @@ export async function diff({
 
   let verification = null;
   let finalAction = routing.action;
-  const reviewedState = workState(root);
 
   if (wantVerify && verifier !== 'none') {
     verification = await runVerifier({

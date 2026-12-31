@@ -4,6 +4,7 @@
  * The agent knows the whole chat, so it decides whether to carry on.
  */
 import { homedir } from 'node:os';
+import { basename } from 'node:path';
 import {
   loadGuardConfig,
   mutateSessionLedger,
@@ -13,7 +14,7 @@ import {
   switchedOff,
   workspaceCwd,
 } from './guard-config.mjs';
-import { callJev, callLive } from './jev.mjs';
+import { callJev, callLive, outageNotice } from './jev.mjs';
 import { openFindings, recordOutcome } from './record.mjs';
 import { redactText } from './redact.mjs';
 
@@ -92,10 +93,19 @@ async function askWhatIsOpen({ reply, step, ledger, cfg, callJevImpl, homeDir, e
 
 /** The turn after a reminder shows whether it helped: did the agent run or change anything? */
 function recordAnswer(sessionId, ledger, cwd, options) {
-  if (!ledger.reminder || ledger.nudgedTurnId !== ledger.turnId) return;
-  const { at, about } = ledger.reminder;
-  recordOutcome({ hook: 'NextStep', sessionId, about, carriedOn: ledger.toolEvents.some((e) => e?.ts > at) }, cwd, options);
-  mutateSessionLedger(sessionId, (prev) => ({ ...prev, reminder: null }), options);
+  if (!ledger.reminder) return;
+  let answered = null;
+  mutateSessionLedger(
+    sessionId,
+    (prev) => {
+      if (prev.nudgedTurnId === prev.turnId) answered = prev.reminder;
+      return { ...prev, reminder: null };
+    },
+    options,
+  );
+  if (!answered) return;
+  const carriedOn = ledger.toolEvents.some((e) => e?.ts > answered.at);
+  recordOutcome({ hook: 'NextStep', sessionId, about: answered.about, carriedOn }, cwd, options);
 }
 
 export async function suggestNextStep(event, { homeDir = homedir(), env = process.env, callJevImpl = callJev } = {}) {
@@ -115,11 +125,14 @@ export async function suggestNextStep(event, { homeDir = homedir(), env = proces
     now.turnOrigin === 'owner' && now.turnId === ledger.turnId && now.nudgedTurnId !== now.turnId && !hasRunningWork(event, now);
   if (!mayRemind(ledger)) return null;
 
-  // A review that still stands needs no guess, unless the agent already answers it.
-  const findings = /\b(?:counsel|findings?|review(?:er)?)\b/i.test(reply) ? [] : openFindings(cwd, { homeDir, env });
+  // A review that still stands needs no guess. Naming the file counts as answering its finding.
+  const findings = openFindings(cwd, { homeDir, env }).filter((f) => !reply.includes(basename(String(f.file))));
   const step = findings.length > 0 ? null : findOpenStep(reply);
   const quote = step && (await askWhatIsOpen({ reply, step, ledger, cfg, callJevImpl, homeDir, env }));
-  if (!quote && findings.length === 0) return null;
+  if (!quote && findings.length === 0) {
+    const notice = outageNotice({ homeDir, env });
+    return notice ? { decision: 'block', reason: `${notice} Send your last reply again with this added.` } : null;
+  }
 
   // The session may have moved on while the model answered, and two hooks can end one turn at once.
   let first = false;

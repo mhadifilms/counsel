@@ -3,7 +3,7 @@
  * reminded an agent of, agreed in a plan, found in a review, and missed.
  * Rows are matched by repository and branch, so each part can use what another saw.
  */
-import { closeSync, existsSync, fstatSync, openSync, readFileSync, readSync } from 'node:fs';
+import { closeSync, existsSync, fstatSync, openSync, readFileSync, readSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { git } from './discover.mjs';
@@ -30,7 +30,11 @@ export function whereIs(cwd) {
 /** Fingerprint of everything in the checkout that a review can judge. */
 export function workState(root) {
   const read = (...args) => git(root, args, { allowFail: true, timeoutMs: 3000 });
-  return sha256([read('rev-parse', 'HEAD'), read('diff', '--no-ext-diff', 'HEAD'), read('ls-files', '-o', '--exclude-standard')].join('\0'));
+  const untracked = read('ls-files', '-o', '-z', '--exclude-standard').split('\0').filter(Boolean).map((path) => {
+    const st = statSync(join(root, path), { throwIfNoEntry: false });
+    return `${path} ${st?.size} ${st?.mtimeMs}`;
+  });
+  return sha256([read('rev-parse', 'HEAD'), read('diff', '--no-ext-diff', 'HEAD'), ...untracked].join('\0'));
 }
 
 /** Recent rows about this branch, oldest first. Reads only the end of the file, so a hook stays fast. */
@@ -76,7 +80,7 @@ export function liveFlags(cwd, options) {
   const seen = new Map();
   for (const row of branchRows(cwd, options)) {
     if (row.hook !== 'PreToolUse' || row.by === 'accountability_lock') continue;
-    const flag = { what: row.category || row.rule, target: row.target || row.tool, stopped: row.verdict === 'deny' };
+    const flag = { what: row.category || row.rule, target: row.target || row.tool, stopped: row.verdict === 'deny' && row.enforced === true };
     seen.set(`${flag.what} ${flag.target}`, flag);
   }
   return [...seen.values()].slice(-8);
