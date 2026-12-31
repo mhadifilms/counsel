@@ -1,6 +1,6 @@
 /**
- * What Counsel missed: problems other review bots found on commits Counsel had
- * already passed. Each pre-PR review collects them and shows them to the reviewer.
+ * What Counsel missed: problems other review bots found on commits Counsel passed.
+ * Each review collects them and shows them to the reviewer.
  */
 import { execFile } from 'node:child_process';
 import { homedir } from 'node:os';
@@ -38,7 +38,10 @@ export function knownMisses(cwd, options = {}) {
   return [...new Map(rows.map((r) => [r.url, r])).values()].sort((a, b) => (a.foundAt < b.foundAt ? -1 : 1));
 }
 
-/** Asks GitHub for comments since the last successful check, or since the first passed review, and records new misses. */
+/**
+ * Asks GitHub for comments since the last successful check, or since the first passed review, and records new misses.
+ * Both read the pull request at the same time, so a bot can comment before Counsel passes that commit: hence a day more.
+ */
 export async function collectMisses(cwd, { fromStart = false, homeDir = homedir(), signal, fetchPage = askGitHub } = {}) {
   const options = { homeDir };
   const rows = repoRows(cwd, { ...options, all: true });
@@ -46,13 +49,13 @@ export async function collectMisses(cwd, { fromStart = false, homeDir = homedir(
   const checkedAt = new Date().toISOString();
   if (passed.size === 0) return { passed: 0, checkedAt };
   const lastCheck = fromStart ? null : rows.findLast((r) => r.missesCheckedAt)?.missesCheckedAt;
-  const since = lastCheck || [...passed.values()].sort()[0];
+  const since = new Date(Date.parse(lastCheck || [...passed.values()].sort()[0]) - 86_400_000).toISOString();
   const seen = new Set(knownMisses(cwd, options).map((r) => r.url));
   try {
     for (let page = 1; ; page += 1) {
       const comments = await fetchPage(cwd, page, since, signal);
       for (const c of comments) {
-        const counts = c.user?.type === 'Bot' && !c.in_reply_to_id && Date.parse(c.created_at) > Date.parse(passed.get(c.original_commit_id));
+        const counts = c.user?.type === 'Bot' && !c.in_reply_to_id && passed.has(c.original_commit_id);
         if (!counts || seen.has(c.html_url)) continue;
         seen.add(c.html_url);
         const saved = recordOutcome({ hook: 'Miss', commit: c.original_commit_id, file: c.path, line: c.original_line, title: titleOf(c.body), url: c.html_url, foundAt: c.created_at }, cwd, options);

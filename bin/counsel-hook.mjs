@@ -18,15 +18,6 @@ async function answer(raw, event, name, client) {
   return null;
 }
 
-/** When Counsel itself breaks, work goes on. Only a push or a new pull request waits. This needs no other file. */
-function afterCrash(event, name, client, err) {
-  const call = JSON.stringify(event.toolCall || [event.tool_name, event.tool_input]).replace(/\\[nrt]/g, ' ');
-  if (name !== 'PreToolUse' || !/\bgit\b.*\bpush\b|\bgh\b.*\bpr\b.*\b(?:create|new)\b|pull_request_create|create_pull_request/i.test(call)) return null;
-  const reason = `Counsel held this back: it broke before it could check whether this commit was reviewed (${String(err?.message || err).slice(0, 200)}). Tell the owner.`;
-  if (client === 'antigravity') return { decision: 'deny', reason };
-  return { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: reason } };
-}
-
 async function main() {
   // Counsel's own reviewers run in the same clients. They are not checked or reminded.
   if (process.env.COUNSEL_REVIEWER) return;
@@ -44,13 +35,8 @@ async function main() {
   }
   const name = flag('--event') || event.hook_event_name;
   const client = event.toolCall ? 'antigravity' : flag('--client') || 'claude';
-  let out;
-  try {
-    out = await answer(raw, event, name, client);
-  } catch (err) {
-    out = afterCrash(event, name, client, err);
-  }
+  const out = await answer(raw, event, name, client);
   if (out) process.stdout.write(`${JSON.stringify(out)}\n`);
 }
 
-main().catch(() => {}); // Broken output would confuse the client more than none.
+main().catch(() => {}); // When Counsel itself breaks, work goes on. Broken output would confuse the client more than none.

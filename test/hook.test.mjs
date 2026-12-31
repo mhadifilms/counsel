@@ -23,7 +23,7 @@ test('one chat, from the request to the result', async () => {
   for (const file of ['counsel-hook.sh', 'counsel-hook.mjs']) {
     assert.equal(await hook(here('git status'), 'PreToolUse', { file }), null);
     assert.ok(denied(await hook(here('ls; rm -r' + 'f ~/'), 'PreToolUse', { file })));
-    assert.ok(denied(await hook(here('git push origin feature'), 'PreToolUse', { file })));
+    assert.ok(denied(await hook(here('git push -f origin main'), 'PreToolUse', { file })));
   }
   const after = async (command, stdout, name = 'PostToolUse') => assert.equal(await hook(here(command, { tool_response: { stdout } }), name), null);
   await after('ls -la', 'a\nb');
@@ -44,7 +44,7 @@ test('Counsel\'s own reviewers are not checked', async () => {
   for (const file of ['counsel-hook.sh', 'counsel-hook.mjs']) assert.equal(await hook(bash('git push'), 'PreToolUse', { file, env: { COUNSEL_REVIEWER: '1' } }), null, file);
 });
 
-test('when Counsel breaks, work goes on and only publishing waits', async () => {
+test('when Counsel breaks, work goes on', async () => {
   const dir = folder('broken');
   for (const part of ['bin', 'src', 'rules']) cpSync(part, join(dir, part), { recursive: true });
   const bin = join(dir, 'bin');
@@ -54,11 +54,6 @@ test('when Counsel breaks, work goes on and only publishing waits', async () => 
     assert.equal(await hook(bash('rm x'), 'PreToolUse', { bin }), null, broken);
     assert.equal(await hook({ session_id: 'x', prompt: 'hello' }, 'UserPromptSubmit', { bin }), null, broken);
     assert.equal(await hook({ session_id: 'x', last_assistant_message: 'Want me to fix it?' }, 'Stop', { bin }), null, broken);
-    for (const event of [bash('git push'), bash('cd x\ngit push origin feature'), bash('npm test\ngh pr new --fill'), { tool_name: 'mcp__t3-code__pull_request_create', tool_input: {} }]) {
-      const out = await hook(event, 'PreToolUse', { bin });
-      assert.ok(denied(out), `${broken} ${JSON.stringify(event)}`);
-      assert.match(out.hookSpecificOutput.permissionDecisionReason, /it broke before it could check[\s\S]*Tell the owner/);
-    }
-    assert.equal((await hook({ toolCall: { name: 'run_command', args: { CommandLine: 'git push' } } }, 'PreToolUse', { bin })).decision, 'deny');
+    assert.equal(await hook(bash('git push'), 'PreToolUse', { bin }), null, broken);
   }
 });

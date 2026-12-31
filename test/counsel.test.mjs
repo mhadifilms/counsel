@@ -3,7 +3,7 @@ import { chmodSync, existsSync, readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { test } from 'node:test';
 import { gunzipSync } from 'node:zlib';
-import { debate, diff, discover, readApprovedHead } from '../src/counsel.mjs';
+import { debate, diff, discover } from '../src/counsel.mjs';
 import { buildDiffContextGraph, findReuseCandidates } from '../src/discover.mjs';
 import { callJev, validateJevResponse } from '../src/jev.mjs';
 import { buildPlanPrompt, buildReviewPrompt } from '../src/verifier.mjs';
@@ -101,41 +101,29 @@ test('a debate ends with the owner after three rounds, and a missing reviewer ne
   await assert.rejects(debate({ repo: '/', goal: 'g', proposal: 'p' }), /Not a Git repository/);
 });
 
-test('a review gets the agreed goal and plan, and approves exactly the commit it read', async () => {
-  const { dir, git, head } = makeBranch();
+test('a review gets the agreed goal and plan, and what was said before', async () => {
+  const { dir, head } = makeBranch();
   await debate({ repo: dir, task: 'feature', goal: 'Return 2', proposal: 'Change a', decisions: [{ source: 'Owner', text: 'Keep the name' }], runReviewer: reviewer({ verdict: 'AGREED' }) });
   const seen = {};
   const sentBack = await review(dir, { verdict: 'CHANGES_NEEDED', findings: [FINDING] }, { goal: '' }, seen);
-  assert.deepEqual([sentBack.action, sentBack.approved, sentBack.contractUsed, readApprovedHead(dir)], ['revise', false, true, null]);
+  assert.deepEqual([sentBack.action, sentBack.contractUsed], ['revise', true]);
   const { originalGoal, planText, decisions, diff: read } = seen.question;
   assert.deepEqual([originalGoal, planText, decisions.length], ['Return 2', 'Change a', 1]);
   assert.match(read, /\+export const a = 2/);
 
   const passed = await review(dir, PASS, { goal: '', rebuttal: 'not a bug' }, seen);
-  assert.deepEqual([passed.action, passed.approved, passed.round, passed.reviewed], ['proceed', true, 2, `origin/main...${head.slice(0, 8)}`]);
+  assert.deepEqual([passed.action, passed.detail, passed.round, passed.reviewed], ['proceed', undefined, 2, `origin/main...${head.slice(0, 8)}`]);
   assert.deepEqual([seen.question.priorRounds.length, seen.question.rebuttal], [1, 'not a bug']);
-  assert.equal(readApprovedHead(dir).headSha, git('rev-parse', 'HEAD'));
 });
 
-test('only a clear pass approves', async () => {
+test('only a clear pass is a pass', async () => {
   const { dir } = makeBranch();
-  const result = async (answer) => {
-    const { action, approved } = await review(dir, answer);
-    assert.equal(Boolean(approved), Boolean(readApprovedHead(dir)));
-    return action;
-  };
+  const result = async (answer) => (await review(dir, answer)).action;
   assert.equal(await result({ executed: false, error: 'usage limit' }), 'verify_failed');
   assert.equal(await result({ verdict: 'CHANGES_NEEDED', findings: [] }), 'revise', 'it says no without saying why');
   assert.equal(await result({ verdict: 'CHANGES_NEEDED', findings: null }), 'revise');
   assert.equal(await result({ verdict: 'ERROR' }), 'verify_failed');
-  assert.equal(await result({ verdict: 'CHANGES_NEEDED', findings: [{ ...FINDING, severity: 'minor' }] }), 'proceed', 'small remarks do not hold it back');
-});
-
-test('a later review that finds a problem takes the approval back', async () => {
-  const { dir } = makeBranch();
-  assert.equal((await review(dir)).approved, true);
-  assert.equal((await review(dir, { verdict: 'CHANGES_NEEDED', findings: [FINDING] }, { task: 'second look' })).action, 'revise');
-  assert.equal(readApprovedHead(dir), null);
+  assert.equal(await result({ verdict: 'CHANGES_NEEDED', findings: [{ ...FINDING, severity: 'minor' }] }), 'proceed', 'small remarks are no reason to send it back');
 });
 
 test('the result says what was not reviewed', async () => {
@@ -145,7 +133,7 @@ test('the result says what was not reviewed', async () => {
   const result = await review(dir, PASS, { mode: 'working' }, seen);
   assert.match(result.uncommitted, /Commit them first/);
   assert.doesNotMatch(seen.question.diff, /b\.js/);
-  assert.equal(result.approved, true, 'the commit itself was read in full');
+  assert.equal(result.detail, undefined, 'the commit itself was read in full');
   git('switch', '-q', 'main');
   assert.deepEqual([(await review(dir)).action, (await review(dir)).detail], ['empty', 'Uncommitted changes were not reviewed. Commit them first.']);
   await assert.rejects(review(dir, PASS, { range: 'HEAD~1..HEAD' }), /pass base/);
@@ -153,29 +141,30 @@ test('the result says what was not reviewed', async () => {
   await assert.rejects(review(dir, PASS, { base: 'nothing' }), /"nothing" is not a commit/);
 });
 
-test('a review that starts too late approves nothing', async () => {
+test('a review that starts too late says so', async () => {
   const { dir, commit } = makeBranch();
   commit({ 'a.js': 'export const a = 3;\n' });
   const late = await review(dir, PASS, { base: 'HEAD~1' });
-  assert.deepEqual([late.action, late.approved, readApprovedHead(dir)], ['proceed', false, null]);
-  assert.match(late.detail, /start the review at origin\/main/);
+  assert.match(late.detail, /only a part of the branch[\s\S]*start at origin\/main/);
   const seen = {};
-  assert.equal((await review(dir, PASS, { base: 'origin/main' }, seen)).approved, true);
+  assert.equal((await review(dir, PASS, { base: 'origin/main' }, seen)).detail, undefined);
   assert.deepEqual([seen.question.fullAudit, seen.question.priorRounds], [true, []], 'nothing is built on the short one');
 
   const alone = makeRepo();
   alone.commit({ 'a.js': '2' });
   alone.commit({ 'a.js': '3' });
-  assert.equal((await review(alone.dir, PASS, { base: 'HEAD~1' })).approved, false, 'nothing was ever published, so all of it is new');
-  assert.equal((await review(alone.dir)).approved, true);
+  assert.match((await review(alone.dir, PASS, { base: 'HEAD~1' })).detail, /start at the first commit/, 'nothing was ever published, so all of it is new');
+  const all = await review(alone.dir, PASS, {}, seen);
+  assert.deepEqual([all.detail, all.reviewed.split('...')[0]], [undefined, 'everything']);
+  assert.match(seen.question.diff, /export const a = 1|\+3/, 'the first commit is read too');
 });
 
-test('only generated files: approved without a reviewer', async () => {
+test('only generated files: no reviewer is needed', async () => {
   const { dir, git, commit } = makeRepo({ remote: true });
   git('switch', '-qc', 'lock');
   commit({ 'package-lock.json': '{"a":1}' });
   const result = await diff({ repo: dir, runReviewer: async () => assert.fail('nothing to read') });
-  assert.deepEqual([result.action, result.approved], ['proceed', true]);
+  assert.equal(result.action, 'proceed');
 });
 
 test('the reviewer is told how to look, and how to re-check', () => {
@@ -214,7 +203,7 @@ test('the command line runs a real reviewer process, and moves to the next one w
   });
   const passed = await cli(['diff', '--repo', dir, '--task', 'feature', '--goal', 'g', '--pre-pr'], { path });
   assert.equal(passed.status, 0, passed.stderr);
-  assert.deepEqual([passed.out.action, passed.out.approved, passed.out.backend], ['proceed', true, 'codex']);
+  assert.deepEqual([passed.out.action, passed.out.backend], ['proceed', 'codex']);
   assert.match(passed.out.fallbackFrom[0].error, /usage_limit_reached.*Weekly limit/);
 
   const failed = await cli(['diff', '--repo', dir, '--verifier', 'claude'], { path });
@@ -228,11 +217,11 @@ test('the command line explains itself, and counts what Counsel did', async () =
   assert.deepEqual([wrong.status, /Unknown command "guard"/.test(wrong.stderr)], [1, true]);
   assert.equal((await cli(['discover'])).status, 1);
   put(HOME, {
-    '.config/counsel/record.jsonl': `${[['deny'], ['warn'], ['held']].map(([verdict]) => JSON.stringify({ ts: new Date().toISOString(), hook: 'PreToolUse', verdict })).join('\n')}\n{"ts":"2020-01-01","hook":"PreToolUse","verdict":"deny"}\n`,
+    '.config/counsel/record.jsonl': `${['deny', 'warn'].map((verdict) => JSON.stringify({ ts: new Date().toISOString(), hook: 'PreToolUse', verdict })).join('\n')}\n{"ts":"2020-01-01","hook":"PreToolUse","verdict":"deny"}\n`,
     '.cache/counsel/calls.jsonl': `${JSON.stringify({ ts: new Date().toISOString(), ms: 100, tokens: 1_000_000 })}\n{"cut`,
   });
   const { out } = await cli(['stats']);
-  assert.deepEqual([out.stopped, out.warned, out.heldBack, out.liveChecks, out.averageMs, out.costUsd], [1, 1, 1, 1, 100, 0.042]);
+  assert.deepEqual([out.stopped, out.warned, out.liveChecks, out.averageMs, out.costUsd], [1, 1, 1, 100, 0.042]);
 });
 
 test('the same reviews work as an MCP server, also with arguments older agents still send', async () => {

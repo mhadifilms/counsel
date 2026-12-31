@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } 
 import { join, resolve } from 'node:path';
 import { test } from 'node:test';
 import { checkAction } from '../src/check.mjs';
-import { diff, readApprovedHead } from '../src/counsel.mjs';
+import { diff } from '../src/counsel.mjs';
 import { callLive, JevError, outageNotice } from '../src/jev.mjs';
 import { collectMisses, knownMisses } from '../src/misses.mjs';
 import { recordAnswer, suggestNextStep } from '../src/next-step.mjs';
@@ -200,7 +200,7 @@ test('bugs other reviewers found on passed commits are recorded once and shown t
       comment(1),
       comment(2, { in_reply_to_id: 7 }),
       comment(3, { original_commit_id: 'f'.repeat(40) }),
-      comment(4, { created_at: '2020-01-01' }),
+      comment(4, { created_at: '2020-01-01', body: '**Read before Counsel had passed it**' }),
       comment(5, { created_at: '2100-01-01', body: '## Counts twice' }),
     ];
   };
@@ -211,14 +211,15 @@ test('bugs other reviewers found on passed commits are recorded once and shown t
   await review(dir, 'PASS', []);
   await Promise.all([collect(), collect()]);
   const titles = () => knownMisses(dir, opts).map((m) => m.title);
-  assert.deepEqual(titles(), ['Counts twice', 'Old rows stop opening'], 'oldest first, and only what came after the pass');
+  assert.deepEqual(titles(), ['Read before Counsel had passed it', 'Counts twice', 'Old rows stop opening'], 'oldest first, whoever read the commit first');
   assert.match((await collect({ fetchPage: async () => { throw new Error('no network'); } })).error, /could not be read: no network/);
 
   const checked = '2099-01-01T00:00:00.000Z';
   addToRecord({ hook: 'Review', repo: dir, missesCheckedAt: checked }, HOME);
   asked.length = 0;
   await collect();
-  assert.deepEqual(asked, [[1, checked], [2, checked]], 'continues from the last check');
+  const dayBefore = '2098-12-31T00:00:00.000Z';
+  assert.deepEqual(asked, [[1, dayBefore], [2, dayBefore]], 'continues a day before the last check');
 
   const waits = (_cwd, _page, _since, signal) => new Promise((_, fail) => signal.addEventListener('abort', () => fail(new Error('cut off'))));
   const stop = new AbortController();
@@ -267,7 +268,8 @@ test('no commit is hidden from the next review', async () => {
   const reviewed = commit({ 'a.js': 'export const a = 8;\n' });
   const during = async (question) => (git('commit', '-q', '--allow-empty', '-m', 'made during the review'), reviewer({ verdict: 'PASS' })(question));
   await review(dir, '', [], {}, { runReviewer: during });
-  assert.equal(JSON.parse(readFileSync(join(dir, '.git', 'counsel', 'approved-head.json'), 'utf8')).headSha, reviewed);
+  assert.equal(JSON.parse(readFileSync(join(dir, '.git', 'counsel', 'feature', 'prepr-rounds.json'), 'utf8')).at(-1).headSha, reviewed);
+  assert.equal(rows().filter((r) => r.hook === 'Review').at(-1).commit, reviewed);
 });
 
 test('the first fixes get a second full audit, and later small ones only a re-check', async () => {
@@ -329,20 +331,11 @@ test('a re-check becomes a full audit again once the branch has changed a lot', 
   assert.equal(await next(0), false, 'once');
 });
 
-test('a review without an answer is no baseline, and a rejection ends the approval before anything else', async () => {
+test('a review without an answer is no baseline', async () => {
   reset();
-  const { dir, commit } = makeBranch();
+  const { dir } = makeBranch();
   const seen = {};
   assert.equal((await review(dir, 'UNCLEAR', [])).action, 'verify_failed');
   await review(dir, 'PASS', [], seen);
   assert.deepEqual([seen.question.fullAudit, seen.question.priorRounds.length], [true, 0]);
-
-  commit({ 'a.js': 'export const a = 3;\n' });
-  const rounds = join(dir, '.git/counsel/feature/prepr-rounds.json');
-  await review(dir, 'PASS', []);
-  assert.ok(readApprovedHead(dir));
-  rmSync(rounds);
-  mkdirSync(rounds); // Saving the rejection fails here.
-  await assert.rejects(review(dir, 'CHANGES_NEEDED', [FINDING]));
-  assert.equal(readApprovedHead(dir), null);
 });
