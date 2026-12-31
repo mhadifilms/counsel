@@ -33,7 +33,9 @@
     "src/",
     "skills/",
     "examples/",
+    "test/blocked-commands.json",
     "test/guard.fixtures.json",
+    "test/quick-filter.test.mjs",
     "README.md",
     "LICENSE"
   ],

@@ -7,7 +7,7 @@ cd "$(dirname "$0")"
 version=0.0.28
 archive=blood-$version-linux-x86_64.tar.gz
 sum=6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b
-id=$(sha256sum main.blood | cut -c1-12)
+id=$(cat main.blood ../src/quick-filter.mjs | sha256sum | cut -c1-12)
 
 mkdir -p build/tools build/source
 trap 'rm -rf build' EXIT

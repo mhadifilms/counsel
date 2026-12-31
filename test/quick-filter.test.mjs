@@ -83,15 +83,18 @@ test('the native filter decides the same, also on damaged commands and odd outpu
     }
     skips(bash(command), homeDir);
   }
-  for (const input of ['', '{', '[]', '{"tool_name":"Bash","tool_name":"Edit"}']) {
+  for (const input of ['', '{', '[]', '{"tool_name":"Bash","tool_name":"Edit"}',
+    // A Kelvin sign is a k in lower case, so this says kill.
+    JSON.stringify(bash('echo \u212Aill')), JSON.stringify(bash('echo \u212Aill')).replace('\u212A', '\\u212A')]) {
+    assert.ok(!input.includes('ill') || !canSkip(input, JSON.parse(input), 'PreToolUse', { homeDir, env: {} }));
     assert.equal(spawnSync(NATIVE, ['PreToolUse', 'rules'], { input, env: { HOME: homeDir } }).status, 0, input);
   }
 });
 
 test('the shell wrapper skips only on proof from the filter built from this source', () => {
   const wrapper = readFileSync('bin/counsel-hook.sh', 'utf8');
-  const id = createHash('sha256').update(readFileSync('native/main.blood')).digest('hex').slice(0, 12);
-  assert.ok(wrapper.includes(`quick-filter-${id}\n`), `after a change to main.blood, put ${id} in bin/counsel-hook.sh`);
+  const id = createHash('sha256').update(readFileSync('native/main.blood')).update(readFileSync('src/quick-filter.mjs')).digest('hex').slice(0, 12);
+  assert.ok(wrapper.includes(`quick-filter-${id}\n`), `after a change to either filter, put ${id} in bin/counsel-hook.sh and build again`);
 
   const dir = tempHome();
   for (const folder of ['bin', 'native', 'rules']) mkdirSync(join(dir, folder));

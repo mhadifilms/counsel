@@ -75,9 +75,8 @@ priv fn can_skip(raw: [u8], event_name: str, rules_dir: str) -> bool
 {
     let before = event_name == "PreToolUse"
     if !before && event_name != "PostToolUse" { return false }
-    // Two letters outside ASCII become plain ones in lower case. Too rare to handle here.
-    if contains(raw, "\u{212A}") || contains(raw, "\u{130}") { return false }
     let ev = read_event(raw)?
+    if odd_letters(raw) || odd_letters(ev.command) { return false }
     if !ev.is_bash || !ev.has_command { return false }
     if !harmless(ev.command) { return false }
     if !plain_settings(ev.cwd, ev.session)? { return false }
@@ -103,6 +102,9 @@ priv fn can_skip(raw: [u8], event_name: str, rules_dir: str) -> bool
     }
     !matches(rules_dir, "results.txt", output.view_of())? && !reports_failure(output.view_of())
 }
+
+/// Two letters outside ASCII become plain ones in lower case. Too rare to handle here.
+priv fn odd_letters(t: [u8]) -> bool { contains(t, "\u{212A}") || contains(t, "\u{130}") }
 
 // ---- small helpers over bytes ----
 
