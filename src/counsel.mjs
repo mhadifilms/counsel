@@ -145,10 +145,10 @@ function coversBranch(root, from, base) {
   return /^refs\/(?:heads|remotes)\//.test(full) && full !== ask(root, 'symbolic-ref', '--quiet', 'HEAD');
 }
 
-/** Lines changed in these files since a commit. A commit that no longer exists counts as everything changed. */
-function changedLines(root, sha, files) {
+/** Lines changed in these files between two commits. A commit that no longer exists counts as everything changed. */
+function changedLines(root, sha, files, until = 'HEAD') {
   try {
-    const out = git(root, ['--literal-pathspecs', 'diff', '--numstat', sha, 'HEAD', '--', ...files]);
+    const out = git(root, ['--literal-pathspecs', 'diff', '--numstat', sha, until, '--', ...files]);
     return out.split('\n').reduce((sum, line) => sum + (Number.parseInt(line, 10) || 0) + (Number(line.split('\t')[1]) || 0), 0);
   } catch {
     return Infinity;
@@ -197,8 +197,9 @@ export async function diff({ repo = '.', task = 'default', goal = '', planText =
   const incrementalDiff = moved && commitOf(root, last.headSha) ? git(root, ['--literal-pathspecs', 'diff', last.headSha, head, '--', ...files], { allowFail: true }) : '';
   // One full review misses about half of what a second fresh look finds, so the first round of fixes gets one too.
   const secondLook = moved && last.fullAudits === 1 && last.verdict !== 'PASS';
-  // From another starting point, the branch shows other changes than the ones the saved reviews saw.
-  const fullAudit = !last?.fullAuditSha || secondLook || last.from !== from || changedLines(root, last.fullAuditSha, files) > FULL_AUDIT_AFTER_LINES;
+  // When the starting point moved under a file of this branch, a re-check could miss that a merge dropped work of others: the file itself did not change.
+  const startMoved = last && changedLines(root, last.from, context.sourceFiles, from) > 0;
+  const fullAudit = !last?.fullAuditSha || secondLook || startMoved || changedLines(root, last.fullAuditSha, files) > FULL_AUDIT_AFTER_LINES;
 
   // GitHub answers while the reviewer reads and is cut off after that, so it never adds waiting time. The next review sees what is new.
   const reviewing = new AbortController();

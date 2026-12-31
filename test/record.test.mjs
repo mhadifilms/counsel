@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } 
 import { join, resolve } from 'node:path';
 import { test } from 'node:test';
 import { checkAction } from '../src/check.mjs';
-import { diff } from '../src/counsel.mjs';
+import { diff, readApprovedHead } from '../src/counsel.mjs';
 import { callLive, JevError, outageNotice } from '../src/jev.mjs';
 import { collectMisses, knownMisses } from '../src/misses.mjs';
 import { recordAnswer, suggestNextStep } from '../src/next-step.mjs';
@@ -298,12 +298,43 @@ test('a re-check becomes a full audit again once the branch has changed a lot', 
   assert.equal(await next(0), false, 'same commit again');
   assert.equal(await next(215), false, 'counted from the last full audit');
 
+  // A round is only saved when it saw everything since the published main.
+  const publish = () => git('update-ref', 'refs/remotes/origin/main', 'main');
   git('switch', '-q', 'main');
   writeFileSync(join(dir, 'other.js'), 'export const other = 1;\n'.repeat(500));
   git('add', '.');
   git('commit', '-qm', 'work by others');
+  publish();
   git('switch', '-q', 'feature');
   git('merge', '-q', '--no-edit', 'main');
   assert.equal(await next(0), false, 'merged work by others is not this branch');
   assert.doesNotMatch(seen.question.incrementalDiff, /other/);
+
+  git('switch', '-q', 'main');
+  writeFileSync(join(dir, 'small.js'), 'export const small = 1;\n');
+  git('add', '.');
+  git('commit', '-qm', 'a small file by others');
+  publish();
+  git('switch', '-q', 'feature');
+  git('merge', '-q', '--no-edit', '-s', 'ours', 'main');
+  assert.equal(await next(0), true, 'the merge drops that file, and no re-check of the edits would show it');
+  assert.equal(await next(0), false, 'once');
+});
+
+test('a review without an answer is no baseline, and a rejection ends the approval before anything else', async () => {
+  reset();
+  const { dir, commit } = makeBranch();
+  const seen = {};
+  assert.equal((await review(dir, 'UNCLEAR', [])).action, 'verify_failed');
+  await review(dir, 'PASS', [], seen);
+  assert.deepEqual([seen.question.fullAudit, seen.question.priorRounds.length], [true, 0]);
+
+  commit({ 'a.js': 'export const a = 3;\n' });
+  const rounds = join(dir, '.git/counsel/feature/prepr-rounds.json');
+  await review(dir, 'PASS', []);
+  assert.ok(readApprovedHead(dir));
+  rmSync(rounds);
+  mkdirSync(rounds); // Saving the rejection fails here.
+  await assert.rejects(review(dir, 'CHANGES_NEEDED', [FINDING]));
+  assert.equal(readApprovedHead(dir), null);
 });

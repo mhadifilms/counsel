@@ -3,7 +3,7 @@ import { existsSync, lstatSync, mkdirSync, readFileSync, readlinkSync, symlinkSy
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { install, uninstall } from '../src/install.mjs';
-import { folder, put } from './helpers.mjs';
+import { folder, put, run } from './helpers.mjs';
 
 const AGY = '.t3/userdata/providers/antigravity/one/config';
 const OTHER = { type: 'command', command: 'python3 slack.py' };
@@ -104,10 +104,11 @@ test('an older version is replaced, with its approve command and its settings', 
   assert.equal(read('.claude/CLAUDE.md'), 'Top\n\nBottom\n');
 });
 
-test('a settings file that cannot be read is left alone, and the rest still works', () => {
+test('a settings file that cannot be read is left alone, and the rest still works', async () => {
   const { homeDir, read, json } = makeHome({ '.claude/settings.json': '{ "model": ' });
   const { problems } = install({ homeDir });
   assert.match(problems.join(), /\.claude\/settings\.json is not valid JSON/);
+  assert.equal((await run(process.execPath, ['bin/counsel.mjs', 'install'], { env: { ...process.env, HOME: homeDir } })).status, 1, 'the command says it did not all work');
   assert.equal(read('.claude/settings.json'), '{ "model": ');
   assert.ok(json('.codex/hooks.json').hooks.Stop);
 });
