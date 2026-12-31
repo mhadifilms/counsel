@@ -9,8 +9,9 @@ import { appendAuditRecord, getAuditLogPath, getRecordPath, mutateSessionLedger,
 import { hasCounselStateTamper, summarizeGuardStats } from '../src/guard.mjs';
 import { evaluateHookEvent } from '../src/hook.mjs';
 import { callLive, JevError, outageNotice } from '../src/jev.mjs';
+import { collectMisses, knownMisses } from '../src/misses.mjs';
 import { recordAnswer } from '../src/next-step.mjs';
-import { liveFlags, openFindings, whereIs } from '../src/record.mjs';
+import { liveFlags, openFindings, recordOutcome, whereIs } from '../src/record.mjs';
 import { buildVerifierPrompt } from '../src/verifier.mjs';
 
 // Reviews write to the record in the home folder, so this file gets its own.
@@ -221,4 +222,171 @@ test('an ending from an older turn leaves the newer reminder alone', async () =>
   recordAnswer('s1', { reminder: old }, HOME, opts);
   assert.equal(readSessionLedger('s1', opts).reminder.at, '2026-01-02T00:00:00.000Z');
   assert.equal(existsSync(getRecordPath(HOME, {})), false);
+});
+
+test('bugs other reviewers found on passed commits are recorded once and shown to the next review', async () => {
+  reset();
+  const { dir, git } = makeRepo('misses');
+  const asked = [];
+  const comment = (n, over = {}) => ({
+    user: { type: 'Bot' }, in_reply_to_id: null, original_commit_id: git('rev-parse', 'HEAD').toString().trim(), path: 'a.js', original_line: 1,
+    body: '<img alt="P1"> **Old rows stop opening**\n\nRows saved before this change…', html_url: `https://example.com/${n}`, created_at: '2100-01-02', ...over,
+  });
+  const fetchPage = async (_cwd, page, since) => {
+    asked.push([page, since]);
+    if (page === 1) return Array.from({ length: 100 }, (_, i) => comment(`user-${i}`, { user: { type: 'User' } }));
+    return [
+      comment(1),
+      comment(2, { in_reply_to_id: 7 }),
+      comment(3, { original_commit_id: 'f'.repeat(40) }),
+      comment(4, { created_at: '2020-01-01' }),
+      comment(5, { created_at: '2100-01-01', body: '## Counts twice' }),
+    ];
+  };
+  const collect = (extra) => collectMisses(dir, { ...opts, fetchPage, ...extra });
+  assert.equal((await collect()).passed, 0);
+  assert.equal(asked.length, 0, 'nothing passed yet, so nothing to ask GitHub');
+
+  await review(dir, 'PASS', []);
+  await Promise.all([collect(), collect()]);
+  const titles = () => knownMisses(dir, opts).map((m) => m.title);
+  assert.deepEqual(titles(), ['Counts twice', 'Old rows stop opening'], 'oldest first, and only what came after the pass');
+  assert.equal(summarizeGuardStats(opts).missed, 2, 'found by two reviews at once, still one miss each');
+  assert.match((await collect({ fetchPage: async () => { throw new Error('no network'); } })).error, /could not be read: no network/);
+
+  const checked = '2099-01-01T00:00:00.000Z';
+  appendAuditRecord({ hook: 'Review', repo: dir, missesCheckedAt: checked }, opts);
+  asked.length = 0;
+  await collect();
+  assert.deepEqual(asked, [[1, checked], [2, checked]], 'continues from the last check');
+
+  const waits = (_cwd, _page, _since, signal) => new Promise((_, fail) => signal.addEventListener('abort', () => fail(new Error('cut off'))));
+  const stop = new AbortController();
+  setTimeout(() => stop.abort(), 20);
+  assert.match((await collect({ fetchPage: waits, signal: stop.signal })).error, /cut off/, 'cut off is not checked');
+  const blocked = { homeDir: join(HOME, 'blocked'), env: {} };
+  mkdirSync(join(blocked.homeDir, '.config', 'counsel', 'record.jsonl'), { recursive: true });
+  assert.equal(recordOutcome({ hook: 'Miss' }, dir, blocked), false, 'a row that was not saved says so');
+
+  const seen = {};
+  await review(dir, 'PASS', [], seen);
+  assert.match(buildVerifierPrompt({ ...seen.args, priorRounds: [] }), /Missed Here Before[\s\S]*- a\.js: Old rows stop opening/);
+});
+
+test('a review of uncommitted edits, or of another branch, does not count as a full audit of this one', async () => {
+  reset();
+  const { dir, git } = makeRepo('scope');
+  const seen = {};
+  const run = (extra = {}) =>
+    diff({
+      repo: dir, task: 'feature', goal: 'g', prePr: true, verifier: 'claude', ...extra,
+      evaluate: async () => { throw new Error('offline'); },
+      runVerifier: async (args) => { Object.assign(seen, args); return { executed: true, backend: 'claude', verdict: 'PASS', summary: '', findings: [] }; },
+    });
+  writeFileSync(join(dir, 'a.js'), 'export const a = 5;\n');
+  await run();
+  assert.equal(readAuditRecords(opts).at(-1).commit, null, 'the commit itself was not reviewed');
+  git('commit', '-qam', 'edit');
+  await run({ base: 'main' });
+  assert.equal(seen.fullAudit, true);
+
+  writeFileSync(join(dir, 'big.js'), 'export const big = 1;\n'.repeat(250));
+  git('add', '.');
+  git('commit', '-qm', 'big');
+  await run({ base: 'main' });
+  git('rm', '-q', 'big.js');
+  writeFileSync(join(dir, 'a.js'), 'export const a = 6;\n');
+  git('commit', '-qam', 'take it out again');
+  await run({ base: 'main' });
+  assert.equal(seen.fullAudit, true, 'a removed file is a big change too');
+  assert.match(seen.incrementalDiff, /big\.js/);
+
+  git('switch', '-qc', 'second', 'main');
+  writeFileSync(join(dir, 'a.js'), 'export const a = 7;\n');
+  git('commit', '-qam', 'other work');
+  await run({ base: 'main' });
+  assert.deepEqual([seen.fullAudit, seen.priorRounds.length], [true, 0]);
+});
+
+test('reviewing uncommitted edits between two reviews hides no commit from the next one', async () => {
+  reset();
+  const { dir, git } = makeRepo('between');
+  const seen = {};
+  const run = (extra = {}, during = () => {}) =>
+    diff({
+      repo: dir, task: 'feature', goal: 'g', prePr: true, verifier: 'claude', ...extra,
+      evaluate: async () => { throw new Error('offline'); },
+      runVerifier: async (args) => { Object.assign(seen, args); during(); return { executed: true, backend: 'claude', verdict: 'PASS', summary: '', findings: [] }; },
+    });
+  const head = () => git('rev-parse', 'HEAD').toString().trim();
+  await run({ base: 'main' });
+  const first = head();
+  writeFileSync(join(dir, 'é [id].js'), 'export const unseen = 1;\n');
+  git('add', '.');
+  git('commit', '-qm', 'nobody reviewed this yet');
+  writeFileSync(join(dir, 'a.js'), 'export const a = 8;\n');
+  await run();
+  assert.equal(seen.fullAudit, true);
+  git('commit', '-qam', 'edit');
+  await run({ base: 'main' });
+  assert.equal(seen.prevRoundHeadSha, first);
+  assert.match(seen.incrementalDiff, /é \[id\]\.js[\s\S]*unseen/);
+
+  const reviewed = head();
+  await run({ base: 'main' }, () => git('commit', '-q', '--allow-empty', '-m', 'made during the review'));
+  assert.equal(JSON.parse(readFileSync(join(dir, '.git', 'counsel', 'approved-head.json'), 'utf8')).headSha, reviewed);
+
+  git('switch', '-qc', 'other', 'main');
+  writeFileSync(join(dir, 'a.js'), 'export const a = 9;\n');
+  git('commit', '-qam', 'other work');
+  await run({ base: 'main' });
+  git('switch', '-q', 'feature');
+  await run({ base: 'main' });
+  assert.equal(seen.priorRounds.length, 4, 'work on another branch erases nothing here');
+});
+
+test('the first fixes get a second full audit, and later small ones only a re-check', async () => {
+  reset();
+  const { dir, git } = makeRepo('second');
+  const kinds = [];
+  for (const verdict of ['CHANGES_NEEDED', 'CHANGES_NEEDED', 'CHANGES_NEEDED', 'PASS']) {
+    const seen = {};
+    // The second review argues about the same commit, so nothing new needs reading.
+    if (kinds.length !== 1) {
+      writeFileSync(join(dir, 'a.js'), `export const a = ${10 + kinds.length};\n`);
+      git('commit', '-qam', 'edit');
+    }
+    await review(dir, verdict, verdict === 'PASS' ? [] : [FINDING], seen);
+    kinds.push(seen.args.fullAudit);
+  }
+  assert.deepEqual(kinds, [true, false, true, false]);
+});
+
+test('a re-check becomes a full audit again once the branch has changed a lot', async () => {
+  reset();
+  const { dir, git } = makeRepo('grown');
+  const seen = {};
+  const next = async (lines) => {
+    if (lines) {
+      writeFileSync(join(dir, 'a.js'), Array.from({ length: lines }, (_, i) => `export const v${i} = ${i};`).join('\n'));
+      git('commit', '-qam', `${lines} lines`);
+    }
+    await review(dir, 'PASS', [], seen);
+    return buildVerifierPrompt(seen.args).startsWith('# Pre-PR Fresh-Context Audit');
+  };
+  assert.equal(await next(0), true);
+  assert.equal(await next(150), false);
+  assert.equal(await next(210), true, 'small steps add up');
+  assert.match(buildVerifierPrompt(seen.args), /audit the whole diff again with fresh eyes/);
+  assert.equal(await next(0), false, 'same commit again');
+  assert.equal(await next(215), false, 'counted from the last full audit');
+
+  git('switch', '-q', 'main');
+  writeFileSync(join(dir, 'other.js'), 'export const other = 1;\n'.repeat(500));
+  git('add', '.');
+  git('commit', '-qm', 'work by others');
+  git('switch', '-q', 'feature');
+  git('merge', '-q', '--no-edit', 'main');
+  assert.equal(await next(0), false, 'merged work by others is not this branch');
+  assert.doesNotMatch(seen.args.incrementalDiff, /other/);
 });

@@ -12,14 +12,20 @@ import { sha256 } from './jev.mjs';
 
 const TAIL_BYTES = 1024 * 1024;
 
+/** The Git folder a checkout shares with all its worktrees. */
+export function resolveCommonDir(cwd) {
+  const gitDir = resolveGitDir(resolveRepoRoot(cwd));
+  if (!gitDir) return null;
+  const file = join(gitDir, 'commondir');
+  return existsSync(file) ? resolve(gitDir, readFileSync(file, 'utf8').trim()) : gitDir;
+}
+
 /** Repository and branch of a folder, read from Git's own files so a hook starts no process. */
 export function whereIs(cwd) {
-  const root = resolveRepoRoot(cwd);
-  const gitDir = resolveGitDir(root);
-  if (!gitDir) return null;
   try {
-    const commonFile = join(gitDir, 'commondir');
-    const common = existsSync(commonFile) ? resolve(gitDir, readFileSync(commonFile, 'utf8').trim()) : gitDir;
+    const gitDir = resolveGitDir(resolveRepoRoot(cwd));
+    const common = resolveCommonDir(cwd);
+    if (!common) return null;
     const head = readFileSync(join(gitDir, 'HEAD'), 'utf8').trim();
     return { repo: basename(common) === '.git' ? dirname(common) : common, branch: head.replace(/^ref: refs\/heads\//, '') };
   } catch {
@@ -37,15 +43,15 @@ export function workState(root) {
   return sha256([read('rev-parse', 'HEAD'), read('diff', '--no-ext-diff', 'HEAD'), ...untracked].join('\0'));
 }
 
-/** Recent rows about this branch, oldest first. Reads only the end of the file, so a hook stays fast. */
-export function branchRows(cwd, { homeDir = homedir(), env = process.env } = {}) {
+/** Rows about this repository, oldest first. Unless asked for all, reads only the end of the file, so a hook stays fast. */
+export function repoRows(cwd, { homeDir = homedir(), env = process.env, all = false } = {}) {
   const here = whereIs(cwd);
   const file = getRecordPath(homeDir, env);
   if (!here || !existsSync(file)) return [];
   const fd = openSync(file, 'r');
   try {
     const { size } = fstatSync(fd);
-    const buf = Buffer.alloc(Math.min(size, TAIL_BYTES));
+    const buf = Buffer.alloc(all ? size : Math.min(size, TAIL_BYTES));
     readSync(fd, buf, 0, buf.length, size - buf.length);
     return buf
       .toString('utf8')
@@ -53,7 +59,7 @@ export function branchRows(cwd, { homeDir = homedir(), env = process.env } = {})
       .flatMap((line) => {
         try {
           const row = JSON.parse(line);
-          return row.repo === here.repo && row.branch === here.branch ? [row] : [];
+          return row.repo === here.repo ? [row] : [];
         } catch {
           return [];
         }
@@ -63,8 +69,13 @@ export function branchRows(cwd, { homeDir = homedir(), env = process.env } = {})
   }
 }
 
+function branchRows(cwd, options) {
+  const branch = whereIs(cwd)?.branch;
+  return repoRows(cwd, options).filter((row) => row.branch === branch);
+}
+
 export function recordOutcome(row, cwd, options) {
-  appendAuditRecord({ ...row, ...whereIs(cwd) }, options);
+  return appendAuditRecord({ ...row, ...whereIs(cwd) }, options);
 }
 
 /** Serious findings of the latest review, while the code is still exactly what was reviewed and nobody was reminded yet. */

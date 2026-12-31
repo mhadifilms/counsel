@@ -38,6 +38,7 @@ import {
   writeJsonAtomic,
 } from '../src/guard-config.mjs';
 import { resolveApiKey } from '../src/jev.mjs';
+import { collectMisses, knownMisses } from '../src/misses.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const PKG_ROOT = resolve(__dirname, '..');
@@ -67,6 +68,7 @@ Usage:
   counsel diff [--pre-pr] [--mode working|staged] [--base origin/main] [--range A..B] [--goal "..."] [--plan "..."]
                [--rebuttal "..."] [--decision "src: text"] [--brief path.json] [--verifier auto|claude|codex|gemini|openai|none]
                [--interactive] [--deep] [--include-untracked] [--no-untracked] [--receipt] [--task id] [--repo .]
+  counsel misses [--repo .]     Problems other review bots found on commits Counsel had passed
   counsel budget [--task id] [--repo .]
   counsel mcp [--repo .] [--verifier auto|claude|codex|gemini|openai|none]
 
@@ -524,6 +526,17 @@ counsel install-hooks
 
   if (cmd === 'approve' || (cmd === 'guard' && rest[0] === 'approve')) {
     return approve(cmd === 'guard' ? rest.slice(1) : rest);
+  }
+
+  if (cmd === 'misses') {
+    const { values } = parseArgs({ args: rest, options: { repo: { type: 'string' } } });
+    const repo = resolve(values.repo || '.');
+    const { passed, error } = await collectMisses(repo, { fromStart: true });
+    const misses = knownMisses(repo);
+    const commits = new Set(misses.map((m) => m.commit)).size;
+    console.log(JSON.stringify({ error, passedCommits: passed, commitsWithMisses: commits, misses: misses.map(({ title, file, line, url }) => ({ title, file, line, url })) }, null, 2));
+    if (error) process.exitCode = 1;
+    return;
   }
 
   if (cmd === 'guard') {

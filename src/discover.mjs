@@ -87,7 +87,8 @@ export function git(
   { allowFail = false, maxBuffer = 32 * 1024 * 1024, timeoutMs = undefined, env = undefined } = {},
 ) {
   try {
-    return execFileSync('git', args, {
+    // Without this, Git writes a name like "é.js" as escaped bytes that match no file.
+    return execFileSync('git', ['-c', 'core.quotePath=false', ...args], {
       cwd: repoRoot,
       encoding: 'utf8',
       maxBuffer,

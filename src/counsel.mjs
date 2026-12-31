@@ -41,13 +41,16 @@ import {
   git,
   resolveDefaultBaseRef,
 } from './discover.mjs';
-import { liveFlags, recordOutcome, workState } from './record.mjs';
+import { collectMisses, knownMisses } from './misses.mjs';
+import { liveFlags, recordOutcome, whereIs, workState } from './record.mjs';
 import { buildDiffQuestions, buildPlanQuestions, QUESTION_VERSION } from './questions.mjs';
 import { runPlanDebateReviewer, runScopedVerifier } from './verifier.mjs';
 
 export const DEFAULT_MAX_CALLS_PER_TASK = 12;
 export const DEFAULT_MAX_DEBATE_ROUNDS = 3;
 const MAX_DIFF_STATE_CHARS = 180_000;
+/** More edits than this since the last full audit, and a re-check of only the edits is no longer enough. */
+const FULL_AUDIT_AFTER_LINES = 200;
 
 function hasJevApiKey() {
   return Boolean((process.env.TYPESAFE_AI_API_KEY || process.env.TYPESAFE_API_KEY || '').trim());
@@ -217,10 +220,20 @@ function baseCoversExpected(repoRoot, reviewedBaseSha, { base = null } = {}) {
   return { covered: ahead === '0', reviewedBaseIsBranch };
 }
 
-function stampApprovedHead(repoRoot, info) {
-  const headSha = git(repoRoot, ['rev-parse', '--verify', 'HEAD'], { allowFail: true }).trim();
+/** Lines changed in these files since a commit. A commit that no longer exists counts as everything changed. */
+function changedLines(repoRoot, sha, files) {
+  try {
+    const out = git(repoRoot, ['--literal-pathspecs', 'diff', '--numstat', sha, 'HEAD', '--', ...files]);
+    return out.split('\n').reduce((sum, line) => sum + (Number.parseInt(line, 10) || 0) + (Number(line.split('\t')[1]) || 0), 0);
+  } catch {
+    return Infinity;
+  }
+}
+
+/** Approves the commit that was reviewed, even when a newer one was made in the meantime. */
+function stampApprovedHead(repoRoot, headSha, info) {
   if (!headSha) return null;
-  const treeSha = git(repoRoot, ['rev-parse', '--verify', 'HEAD^{tree}'], { allowFail: true }).trim();
+  const treeSha = git(repoRoot, ['rev-parse', '--verify', `${headSha}^{tree}`], { allowFail: true }).trim();
   const gitDir = git(repoRoot, ['rev-parse', '--absolute-git-dir']).trim();
   const stampPath = join(gitDir, 'counsel', 'approved-head.json');
   const stamp = {
@@ -1006,6 +1019,8 @@ export async function diff({
   const effectiveIncludeUntracked =
     includeUntracked !== undefined ? Boolean(includeUntracked) : !effectiveBase && !effectiveRange && mode === 'working';
 
+  // Read once, before the diff: a commit made during the review was not reviewed.
+  const currentHeadSha = git(repo, ['rev-parse', '--verify', '--quiet', 'HEAD'], { allowFail: true }).trim() || null;
   let collected = collectGitDiff(repo, {
     mode,
     base: effectiveBase,
@@ -1091,7 +1106,7 @@ export async function diff({
 
   if (!contextGraph.cleanDiff.trim()) {
     if (prePr && reviewedCommittedHead) {
-      stampApprovedHead(root, {
+      stampApprovedHead(root, currentHeadSha, {
         task,
         action: 'proceed',
         prePr: true,
@@ -1208,30 +1223,46 @@ export async function diff({
 
   const wantVerify = Boolean(prePr || forceVerify || routing.shouldVerify);
   const prePrRoundsPath = join(dir, 'prepr-rounds.json');
-  const priorPrePrRounds = prePr || rebuttal?.trim() ? readOptionalJson(prePrRoundsPath) || [] : [];
+  // A detached checkout has no branch name, only a commit that changes every time.
+  const branch = whereIs(root)?.branch.replace(/^[0-9a-f]{40,64}$/, 'detached');
+  const savedRounds = prePr || rebuttal?.trim() ? readOptionalJson(prePrRoundsPath) || [] : [];
+  const priorPrePrRounds = savedRounds.filter((r) => !r.branch || r.branch === branch);
   const lastPrePrRound = priorPrePrRounds.length > 0 ? priorPrePrRounds[priorPrePrRounds.length - 1] : null;
   const nextPrePrRound = lastPrePrRound ? Number(lastPrePrRound.round || priorPrePrRounds.length) + 1 : 1;
-  const currentHeadSha = git(root, ['rev-parse', '--verify', '--quiet', 'HEAD'], { allowFail: true }).trim() || null;
+
+  // Uncommitted edits say nothing about the commits below them, so only reviews of commits build on each other.
+  const lastOfCommits = reviewedCommittedHead ? priorPrePrRounds.findLast((r) => r.headSha) : null;
 
   // On Round 2+ re-verification, compute the incremental fix diff since the previous round's HEAD
   // so the verifier focuses on verifying prior findings + newly introduced regressions instead of
   // re-red-teaming the entire 10k-line branch from scratch forever!
   let prevRoundHeadSha = null;
   let incrementalDiff = '';
-  if (prePr && lastPrePrRound?.headSha && currentHeadSha && lastPrePrRound.headSha !== currentHeadSha) {
-    const prevExists = git(root, ['rev-parse', '--verify', '--quiet', `${lastPrePrRound.headSha}^{commit}`], {
+  // Only this branch's own files, or a merge from the base would bury the fixes. A file it added and removed again still counts.
+  const ownFiles = [...new Set([...(lastOfCommits?.files || []), ...contextGraph.sourceFiles])];
+  if (prePr && lastOfCommits && lastOfCommits.headSha !== currentHeadSha) {
+    const prevExists = git(root, ['rev-parse', '--verify', '--quiet', `${lastOfCommits.headSha}^{commit}`], {
       allowFail: true,
     }).trim();
     if (prevExists) {
-      prevRoundHeadSha = lastPrePrRound.headSha;
-      incrementalDiff = git(root, ['diff', `${prevRoundHeadSha}..HEAD`], { allowFail: true });
+      prevRoundHeadSha = lastOfCommits.headSha;
+      incrementalDiff = git(root, ['--literal-pathspecs', 'diff', `${prevRoundHeadSha}..HEAD`, '--', ...ownFiles], { allowFail: true });
     }
   }
+  const lastFullAudit = lastOfCommits?.fullAuditSha;
+  // One full audit misses about half of what a second fresh look finds, so the first round of fixes gets one too.
+  const secondLook = lastOfCommits?.fullAudits === 1 && lastOfCommits.verdict !== 'PASS' && lastOfCommits.headSha !== currentHeadSha;
+  const fullAudit = !lastFullAudit || secondLook || changedLines(root, lastFullAudit, ownFiles) > FULL_AUDIT_AFTER_LINES;
 
   let verification = null;
+  let missesCheckedAt;
   let finalAction = routing.action;
 
   if (wantVerify && verifier !== 'none') {
+    // GitHub answers while the reviewer reads and is cut off after that, so it never adds waiting time. The next review sees what is new.
+    const reviewed = new AbortController();
+    const pastMisses = prePr ? knownMisses(root).slice(-10) : [];
+    const collecting = prePr ? collectMisses(root, { signal: reviewed.signal }).catch(() => null) : null;
     verification = await runVerifier({
       repoRoot: verifierWorkdir || root,
       goal: effectiveGoal,
@@ -1247,11 +1278,15 @@ export async function diff({
       prePr: Boolean(prePr),
       rebuttal: rebuttal.trim(),
       priorRounds: priorPrePrRounds,
+      fullAudit,
       liveFlags: liveFlags(root),
+      pastMisses,
       backend: verifier,
       model: verifierModel,
       effort: verifierEffort,
     });
+    reviewed.abort();
+    missesCheckedAt = (await collecting)?.checkedAt;
 
     if (verification.executed) {
       const allFindings = Array.isArray(verification.findings) ? verification.findings : [];
@@ -1260,11 +1295,15 @@ export async function diff({
         allFindings.length > 0 &&
         allFindings.every((f) => f && typeof f === 'object' && f.severity === 'minor');
       if (prePr || rebuttal?.trim()) {
-        const nextRounds = [
+        const thisBranch = [
           ...priorPrePrRounds,
           {
             round: nextPrePrRound,
-            headSha: currentHeadSha,
+            headSha: reviewedCommittedHead ? currentHeadSha : null,
+            branch,
+            files: ownFiles,
+            fullAuditSha: fullAudit ? currentHeadSha : lastFullAudit,
+            fullAudits: (lastOfCommits?.fullAudits || 0) + (fullAudit ? 1 : 0),
             verdict: verification.verdict,
             summary: verification.summary || '',
             findings: allFindings,
@@ -1273,7 +1312,7 @@ export async function diff({
             timestamp: new Date().toISOString(),
           },
         ].slice(-5);
-        writeAtomic(prePrRoundsPath, nextRounds);
+        writeAtomic(prePrRoundsPath, [...savedRounds.filter((r) => !priorPrePrRounds.includes(r)), ...thisBranch]);
       }
 
       if (verification.verdict === 'PASS') {
@@ -1365,7 +1404,8 @@ export async function diff({
         prePr: Boolean(prePr),
         action: finalAction,
         backend: verification.backend,
-        commit: currentHeadSha,
+        commit: reviewedCommittedHead ? currentHeadSha : null,
+        missesCheckedAt,
         state: reviewedState,
         findings: (verification.findings || []).map(({ severity, category, file, line, title }) => ({ severity, category, file, line, title })),
       },
@@ -1374,7 +1414,7 @@ export async function diff({
   }
 
   if (finalAction === 'proceed' && reviewedCommittedHead && prePr && verification?.executed && verification.verdict === 'PASS') {
-    stampApprovedHead(root, {
+    stampApprovedHead(root, currentHeadSha, {
       task,
       action: finalAction,
       prePr: true,

@@ -573,8 +573,10 @@ export function appendAuditRecord(record, { homeDir = homedir(), env = process.e
     mkdirSync(dirname(p), { recursive: true });
     const row = { ts: new Date().toISOString(), ...(outcome ? redactValue(record) : record) };
     appendFileSync(p, `${JSON.stringify(row)}\n`, { encoding: 'utf8', mode: 0o600 });
+    return true;
   } catch {
     // Logging failure must never break a hook
+    return false;
   }
 }
 
