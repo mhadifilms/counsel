@@ -244,6 +244,16 @@ function runCliAsync(cmd, args, { cwd, input = '', timeoutMs = 240_000, env = pr
   });
 }
 
+/** Asked of every plan and every pre-PR review. */
+const COMMONLY_MISSED = [
+  '1. **Stopped halfway:** The process dies, times out or fails between two steps, and then runs again. What is lost, done twice or stuck for good? What if two people or workers do it at the same moment?',
+  '2. **Old data:** Records, files, settings and links made before this change. Do they still open, run, count and delete?',
+  '3. **Long lists:** More than one page, "newest N" windows, a selected item that moves off the page, a size limit that is only checked after all the work is done.',
+  '4. **A valid case the new rule refuses:** For each new check, filter or error, which real input that worked before is now blocked?',
+  '5. **Unknown is not "none":** A failed lookup, an empty field or a missing optional value. Is it shown or saved as zero, done, deleted or someone else\'s?',
+  '6. **Quiet losses:** A test, check, error or piece of saved data that this change weakens or drops. Does any text on screen or in the docs now say something untrue?',
+];
+
 export function buildVerifierPrompt({
   goal,
   originalGoal = '',
@@ -312,12 +322,7 @@ export function buildVerifierPrompt({
     '',
     '## What Most Reviews Miss',
     `Go through ${isReverifyRound ? 'the incremental fixes' : 'every changed behavior'} once more with each question below. Open the code that reads, retries or lists the changed data before you answer. Report a problem only when normal use can reach it, and give the exact steps.`,
-    '1. **Stopped halfway:** The process dies, times out or fails between two steps, and then runs again. What is lost, done twice or stuck for good? What if two people or workers do it at the same moment?',
-    '2. **Old data:** Records, files, settings and links made before this change. Do they still open, run, count and delete?',
-    '3. **Long lists:** More than one page, "newest N" windows, a selected item that moves off the page, a size limit that is only checked after all the work is done.',
-    '4. **A valid case the new rule refuses:** For each new check, filter or error, which real input that worked before is now blocked?',
-    '5. **Unknown is not "none":** A failed lookup, an empty field or a missing optional value. Is it shown or saved as zero, done, deleted or someone else\'s?',
-    '6. **Quiet losses:** A test, check, error or piece of saved data that this change weakens or drops. Does any text on screen or in the docs now say something untrue?',
+    ...COMMONLY_MISSED,
     '',
     `## Stated Goal\n${originalGoal || goal || '(not provided)'}`,
   ];
@@ -475,7 +480,7 @@ export function buildPlanDebatePrompt({
     '- You may ONLY raise `blocker` or `major` objections in these 5 concrete categories:',
     '  1. `wrong_goal`: The plan misses part of the stated goal, solves the wrong problem, or makes an unjustified assumption.',
     '  2. `reuse_existing`: An existing module/function/service in this repo already solves or should be extended for this (cite exact `file` and `line`).',
-    '  3. `flawed_design`: A concrete bug, race condition, broken caller, missing sibling registry, or unhandled edge case in the proposed design (explain the concrete failure mode). Always ask what happens when it is stopped halfway and run again, meets records made before the change, or gets a very long list.',
+    '  3. `flawed_design`: A concrete bug, race condition, broken caller, missing sibling registry, or unhandled edge case in the proposed design (explain the concrete failure mode). Ask the questions under "What Most Plans Miss" of every step.',
     '  4. `over_engineering`: Unnecessary abstractions, wrappers, parallel code paths, or speculative layers when a simpler root-cause change achieves the goal (provide the concrete simpler alternative).',
     '  5. `decision_conflict`: Directly violates a supplied Sourced Decision or standing Repo Convention Doc.',
     '- **Smallest version:** Before you agree, work out the smallest change that fully meets the goal. If the plan holds anything the goal does not need, object with `over_engineering` and name exactly what to leave out. When you agree, say in `summary` what is deliberately left out.',
@@ -483,6 +488,9 @@ export function buildPlanDebatePrompt({
     '- **Agreement rule:** If the plan is sound, minimal, reuses existing code, and addresses all concrete objections from earlier rounds (either via plan revision OR a code-verified rebuttal), return `verdict: "AGREED"` with `objections: []` and `humanQuestion: ""`.',
     '- **Escalation rule:** Return `verdict: "ESCALATE_HUMAN"` ONLY when there is a real product/requirements fork that reading the codebase cannot answer, and fill `humanQuestion` with ONE sharp question.',
     '- For architectural objections not tied to a single line, set `file: ""` and `line: 0`.',
+    '',
+    '## What Most Plans Miss',
+    ...COMMONLY_MISSED,
     '',
     `## Verbatim Stated Goal\n${goal}`,
   ];

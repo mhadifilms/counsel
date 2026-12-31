@@ -20,7 +20,8 @@ const repo = resolve(positionals[0] || '.');
 const { error } = await collectMisses(repo, { fromStart: true });
 if (error) console.error(error);
 const byCommit = Map.groupBy(knownMisses(repo), (m) => m.commit);
-const queue = [...byCommit].slice(-Number(values.limit));
+// The commits with the newest finds. Misses are sorted, so the last one of each commit is its newest.
+const queue = [...byCommit].sort(([, a], [, b]) => (a.at(-1).foundAt < b.at(-1).foundAt ? -1 : 1)).slice(-Number(values.limit));
 
 /** Where the branch started, also when it has been merged since. */
 function baseOf(sha) {

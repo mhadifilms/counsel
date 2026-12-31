@@ -75,7 +75,7 @@ function branchRows(cwd, options) {
 }
 
 export function recordOutcome(row, cwd, options) {
-  appendAuditRecord({ ...row, ...whereIs(cwd) }, options);
+  return appendAuditRecord({ ...row, ...whereIs(cwd) }, options);
 }
 
 /** Serious findings of the latest review, while the code is still exactly what was reviewed and nobody was reminded yet. */
