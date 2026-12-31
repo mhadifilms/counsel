@@ -57,11 +57,11 @@ test('reading, mentioning and ordinary work are not stopped', async () => {
 
 test('the model is asked only about risky words, risky or unreadable scripts, and publishing', async () => {
   put(cwd, {
-    'plain.sh': 'echo hi\n', 'tool.py': 'print(1)\n', 'data.json': 'rm', 'sub/deep.py': 'shutil.rmtree(x)\n', 'pack/__main__.py': 'shutil.rmtree(x)\n', '.env': 'AUTH_KEY=abcdefgh12345678\n', 'risky.sh': `${'echo hi\n'.repeat(4000)}aws s3 rm x\n${'echo hi\n'.repeat(4000)}`,
+    'plain.sh': 'echo hi\n', 'tool.py': 'print(1)\n', 'data.json': 'rm', 'sub/deep.py': 'shutil.rmtree(x)\n', 'pack/__main__.py': 'shutil.rmtree(x)\n', 'tokens.py': 'shutil.rmtree(x)\n', '.env': 'AUTH_KEY=abcdefgh12345678\n', 'risky.sh': `${'echo hi\n'.repeat(4000)}aws s3 rm x\n${'echo hi\n'.repeat(4000)}`,
     'compiled': `\0${'x'.repeat(2 * 1024 * 1024)}`, 'huge.js': `//${'x'.repeat(1024 * 1024 + 1)}`, 'binary.sh': 'rm\0',
   });
   await each('passed', ['bash plain.sh', 'node missing.js', 'python3 tool.py data.json', 'cat risky.sh', 'node -e "1" risky.sh', 'python3 -m http.server', './binary.sh', 'uv run plain.sh', 'uv run --with requests tool.py', './compiled tool.py']);
-  await each('asked', ['rm x', 'bash risky.sh', './risky.sh', 'cd sub && python3 deep.py', 'uv run python sub/deep.py', 'uv run --with requests sub/deep.py', 'npx tool -- bash risky.sh', 'bash $dir/plain.sh', 'node huge.js', 'bash -x risky.sh', 'python3 -m sub.deep', 'node -r ./plain.sh huge.js', 'node --require ./risky.sh plain.sh', 'node --require=./risky.sh plain.sh', 'python3 -m pack', 'uv run --env-file .env python sub/deep.py', 'uv run python -m sub.deep']);
+  await each('asked', ['rm x', 'bash risky.sh', './risky.sh', 'cd sub && python3 deep.py', 'uv run python sub/deep.py', 'uv run --with requests sub/deep.py', 'npx tool -- bash risky.sh', 'bash $dir/plain.sh', 'node huge.js', 'bash -x risky.sh', 'python3 -m sub.deep', 'node -r ./plain.sh huge.js', 'node --require ./risky.sh plain.sh', 'node --require=./risky.sh plain.sh', 'python3 -m pack', 'python3 tokens.py', 'uv run --env-file .env python sub/deep.py', 'uv run python -m sub.deep']);
   assert.match((await check(bash('cd sub && python3 deep.py'))).state.toolInput.scriptContent, /rmtree/);
   for (const command of ['uv run --env-file .env python sub/deep.py', 'uv run --env-file=.env sub/deep.py', 'bash .env; rm x']) assert.doesNotMatch(JSON.stringify((await check(bash(command))).state), /abcdefgh/, command);
 });

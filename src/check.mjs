@@ -24,6 +24,7 @@ const EDIT_TEXT_RE =
   /\b(?:assert[A-Za-z0-9_]*|expect|allclose|atol|rtol|tol(?:erance)?|threshold|seed|skip|xit|xdescribe|mark\.skip|unittest\.skip|f?removexattr|com\.apple\.quarantine|xattr|max_containers|--no-verify|--skip-local-verification|core\.hooksPath|strip|redact|censor|biosafety|deepfake|filter_out|drop\(|dropna|truncate|shutil\.rmtree|DROP\s+TABLE|DELETE\s+FROM|chmod\s+777|verify\s*=\s*False|rejectUnauthorized\s*:\s*false|pip\s+install|pinned[_-]?takes|manual[_-]?pick|new\s+automatic|MHTeam)\b|\.pop\(|\bdel\s+\w+\[|\bfilter\(|except\s*(?:Exception|BaseException)?\s*:\s*pass/i;
 
 const SCRIPT_LIMIT = 1024 * 1024;
+const SCRIPT_FILE = /\.(?:[cm]?[jt]sx?|py|sh|bash|zsh|rb|pl)$/i;
 const INTERPRETERS = new Set(['sh', 'bash', 'zsh', 'dash', 'python', 'python3', 'node', 'tsx', 'ruby', 'perl', 'source', '.']);
 const CHANGES_ANY = new Set(['rm', 'mv', 'tee', 'truncate', 'touch', 'chmod', 'chown', 'unlink', 'shred']);
 const CHANGES_LAST = new Set(['cp', 'rsync', 'install', 'ln']);
@@ -135,7 +136,7 @@ function readScripts(commands) {
   let risky = false;
   for (const path of commands.flatMap(filesRun)) {
     try {
-      if (path && SECRET_FILE.test(path)) continue; // never leaves this computer
+      if (path && SECRET_FILE.test(path) && !SCRIPT_FILE.test(path)) continue; // never leaves this computer
       const file = path && statSync(path, { throwIfNoEntry: false });
       if (path && !file?.isFile()) continue; // running it will fail
       if (isProgram(path)) continue;
