@@ -287,7 +287,8 @@ export function parseUnifiedDiff(diffText) {
       const path = m ? m[2] : line.slice(11).trim();
       current = {
         path,
-        isNoise: GENERATED_OR_NOISE_RE.test(path),
+        // Source that moves into a generated folder is gone from where it was.
+        isNoise: GENERATED_OR_NOISE_RE.test(path) && GENERATED_OR_NOISE_RE.test(m?.[1] || path),
         isTest: TEST_FILE_RE.test(path),
         addedLines: [],
         removedLines: [],

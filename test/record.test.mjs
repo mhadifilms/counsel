@@ -68,7 +68,8 @@ test('findings left standing are pushed at the end of the turn, until the code c
   assert.equal(openFindings(dir, opts)[0]?.title, 'Another one', 'a newer review is not hidden by the answer to an older reminder');
 
   addToRecord({ hook: 'Review', repo: dir, branch: 'feature', action: 'proceed', prePr: false }, HOME);
-  assert.equal(openFindings(dir, opts).length, 1, 'a pass that read only a part settles nothing');
+  addToRecord({ hook: 'Review', repo: dir, branch: 'feature', action: 'verify_failed', prePr: true }, HOME);
+  assert.equal(openFindings(dir, opts).length, 1, 'a pass that read only a part, or no answer, settles nothing');
   writeFileSync(join(dir, 'a.js'), 'export const a = 3;\n');
   assert.deepEqual(openFindings(dir, opts), [], 'an uncommitted fix counts as a change');
   commit({}, 'fix');
@@ -152,16 +153,23 @@ test('hooks running at the same moment lose nothing and repeat nothing', async (
   assert.ok(await stop(HOME, 'It drops a row. Want me to fix it?'));
   const src = resolve('src');
   const together = async (count, code) => {
+    const ready = folder('ready');
     const script = `
+      import { readdirSync, writeFileSync } from 'node:fs';
+      import { join } from 'node:path';
       import { callLive, JevError } from '${src}/jev.mjs';
       import { suggestNextStep } from '${src}/next-step.mjs';
       const opts = { homeDir: ${JSON.stringify(HOME)}, env: {} };
-      const start = () => { while (Date.now() < ${Date.now() + 1500}); };
+      // Goes on once all of them are here. A clock would leave behind the ones a busy machine starts late.
+      const start = () => {
+        writeFileSync(join(${JSON.stringify(ready)}, String(process.pid)), '');
+        while (readdirSync(${JSON.stringify(ready)}).length < ${count}) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 2);
+      };
       ${code}`;
     const ended = await Promise.all(Array.from({ length: count }, () => run(process.execPath, ['--input-type=module', '-e', script])));
     assert.deepEqual(ended.map((r) => r.status + r.stderr), Array(count).fill('0'));
   };
-  // One race after the other: the counter gives up after half a second, which a busy machine can use up.
+  // One race after the other.
   await together(6, "await callLive(async () => { start(); throw new JevError('HTTP 503', { status: 503, retryable: true }); }, opts).catch(() => {});");
   await together(12, "start(); await suggestNextStep({ session_id: 's1', cwd: opts.homeDir, stop_hook_active: true, last_assistant_message: 'Fixed.' }, opts);");
   assert.equal(JSON.parse(readFileSync(join(HOME, '.cache', 'counsel', 'health.json'), 'utf8')).failures, 6);

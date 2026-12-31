@@ -92,8 +92,14 @@ function filesRun({ words, unsure, cwd }) {
   // An interpreter starts at the front or after `--`. `uv run` takes a script like one.
   for (const start of new Set([isUvRun(words) ? 1 : 0, words.indexOf('--') + 1])) {
     if (!INTERPRETERS.has(basename(words[start] || '')) && !(start === 1 && isUvRun(words))) continue;
-    for (const word of words.slice(start + 1)) {
-      if (word === '-' || /^-(?:[a-z]*c|e|m|p|-eval|-print)$/.test(word)) break; // the code is in the command itself
+    for (const [i, word] of words.entries()) {
+      if (i <= start) continue;
+      if (word === '-m') {
+        const module = locate(`${(words[i + 1] || '').replaceAll('.', '/')}.py`);
+        if (module && existsSync(module)) found.push(module); // else it is an installed one
+        break;
+      }
+      if (word === '-' || /^-(?:[a-z]*c|e|p|-eval|-print)$/.test(word)) break; // the code is in the command itself
       if (word.startsWith('-')) continue;
       const path = locate(word);
       // Before the script can come the value of an option, which is not a file.
@@ -241,7 +247,8 @@ export async function checkAction(event, { client = 'claude', homeDir = homedir(
     if (commands.some((c) => counselCall(c) !== null) && commands.every((c) => counselCall(c) !== null || /^(?:cd|cat|echo|export)?$/.test(nameOf(c)))) return pass;
     script = readScripts(commands);
     if (!script.risky && !hasRisk(call.command) && publishing.length === 0) return pass;
-    if (onlyReads(commands)) return pass;
+    // A script of the repository can have the name of a command that reads, such as bin/test.
+    if (!script.risky && onlyReads(commands)) return pass;
   } else if (call.kind === 'edit') {
     const text = Object.values(call.input).map((v) => (typeof v === 'string' ? v : JSON.stringify(v))).join('\n');
     if (!call.paths.some((p) => EDIT_PATH_RE.test(p)) && !EDIT_TEXT_RE.test(text)) return pass;
@@ -254,7 +261,7 @@ export async function checkAction(event, { client = 'claude', homeDir = homedir(
   const publishes = publishing.length > 0 || /\bgh\s+pr\s+(?:create|edit|ready|merge)\b|\bpr:(?:create|push|merge)\b/.test(call.command || '') || /pull_request/i.test(call.rawName);
   const state = redactValue({
     userRequest: latest && !goal.startsWith(latest) ? `${goal}\n[Latest user message]: ${latest}` : goal,
-    lockedPlan: plan?.agreedPlan?.slice(0, 1200),
+    lockedPlan: plan?.agreedPlan && redactText(plan.agreedPlan).slice(0, 1200),
     cwd: place,
     repoRoot: root || '(outside git repo)',
     toolName: call.rawName,

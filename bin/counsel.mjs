@@ -141,7 +141,7 @@ function stats(days) {
     carriedOnAfterReminder: count('NextStep', (r) => r.carriedOn),
     plansSentBack: count('Plan', (r) => r.action !== 'agreed'),
     reviewsSentBack: count('Review', (r) => r.action === 'revise'),
-    reviewsPassed: count('Review', (r) => r.action === 'proceed'),
+    reviewsPassed: count('Review', (r) => r.action === 'proceed' && r.prePr),
     missed: new Set(record.filter((r) => r.hook === 'Miss').map((r) => r.url)).size,
     liveChecks: answered.length,
     liveChecksFailed: calls.length - answered.length,

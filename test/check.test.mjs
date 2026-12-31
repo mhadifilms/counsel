@@ -61,18 +61,19 @@ test('the model is asked only about risky words, risky or unreadable scripts, an
     'compiled': `\0${'x'.repeat(2 * 1024 * 1024)}`, 'huge.js': `//${'x'.repeat(1024 * 1024 + 1)}`, 'binary.sh': 'rm\0',
   });
   await each('passed', ['bash plain.sh', 'node missing.js', 'python3 tool.py data.json', 'cat risky.sh', 'node -e "1" risky.sh', 'python3 -m http.server', './binary.sh', 'uv run plain.sh', 'uv run --with requests tool.py', './compiled tool.py']);
-  await each('asked', ['rm x', 'bash risky.sh', './risky.sh', 'cd sub && python3 deep.py', 'uv run python sub/deep.py', 'uv run --with requests sub/deep.py', 'npx tool -- bash risky.sh', 'bash $dir/plain.sh', 'node huge.js', 'bash -x risky.sh']);
+  await each('asked', ['rm x', 'bash risky.sh', './risky.sh', 'cd sub && python3 deep.py', 'uv run python sub/deep.py', 'uv run --with requests sub/deep.py', 'npx tool -- bash risky.sh', 'bash $dir/plain.sh', 'node huge.js', 'bash -x risky.sh', 'python3 -m sub.deep', 'uv run python -m sub.deep']);
   assert.match((await check(bash('cd sub && python3 deep.py'))).state.toolInput.scriptContent, /rmtree/);
 });
 
 test('commands that only read are not looked at, whatever words they hold', async () => {
   await each('passed', [
     'grep -rn "rm -rf\\|deploy" src | sort | uniq -c', 'sed -n 1,20p AGENTS.md', 'for f in a b; do cat $f/delete.log; done', 'git log --oneline -3 -- deploy; git branch --show-current; git worktree list', 'find . -name "*secret*"',
-    'gh pr view 3 --json body --jq .body; gh api repos/a/b/pulls', "ssh host 'cat deploy.log; ps ax | grep docker' 2>/dev/null", 'awk \'/delete/{print $1}\' x.log', 'x=$(cat delete.txt); echo "$x"',
+    'gh pr view 3 --json body --jq .body; gh api repos/a/b/pulls', "ssh host 'cat deploy.log; ps ax | grep docker' 2>/dev/null", 'awk \'/delete/{print $1}\' x.log', 'x=$(cat delete.txt); echo "$x"', 'echo "${#GITHUB_TOKEN} ${API_KEY:+set}"',
   ]);
+  put(cwd, { 'bin/test': 'aws s3 rm x\n' });
   await each('asked', [
     'cat .env', 'cat ~/.ssh/id_rsa', 'cat ~/.codex/auth.json', 'grep secret x > y', "sed -i 's/a/delete/' x", 'find . -name "*.delete" -exec touch {} +', 'find . -delete', 'awk \'{system("rm " $1)}\' x', 'sort -o x delete.txt',
-    'gh api -X DELETE repos/a/b', 'gh auth status', "ssh host 'cat x; rm y'", 'ssh host docker', 'git branch -D x', 'git config core.hooksPath x', 'cat x | xargs rm', 'cat x && docker ps',
+    'gh api -X DELETE repos/a/b', 'gh auth status', "ssh host 'cat x; rm y'", 'ssh host docker', 'git branch -D x', 'git config core.hooksPath x', 'cat x | xargs rm', 'cat x && docker ps', 'echo "$GITHUB_TOKEN"', 'printf %s "${OPENAI_API_KEY}"', 'bin/test',
   ]);
 });
 

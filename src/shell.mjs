@@ -125,6 +125,8 @@ export function readCommands(text, cwd, { homeDir = homedir(), depth = 0, vars =
       return;
     }
     const values = list.map((w) => w.value);
+    // This Git setting names another repository than the folder does.
+    if (set.has('GIT_DIR') && /(?:^|\/)git$/.test(values[0])) at = null;
     const command = { words: values, unsure: list.filter((w) => !w.sure).map((w) => w.value), cwd: at, writes: targets, pipedFrom: wasPiped };
     found.push(command);
     for (const h of heredocs) h.command ||= command;
@@ -261,6 +263,9 @@ const READS = new Set(
 const GIT_READS = new Set('status log diff show grep ls-files ls-tree ls-remote rev-parse rev-list merge-base cat-file blame shortlog describe for-each-ref check-ignore diff-tree fetch'.split(' '));
 const SECRET_FILE = /(?:^|\/)(?:\.env(?:\.\w+)*|\.netrc|\.npmrc|id_\w+|tokens?(?:\.\w+)?|environ)$|(?:auth\.json|credentials?(?:\.\w+)?|\.pem|\.key|\.p12)$/i;
 
+/** A variable that holds a secret. Its length, or whether it is set, may be shown. */
+const SECRET_VALUE = /\$\{?\w*(?:TOKEN(?!S)|SECRET|PASSW|API_?KEY|PRIVATE_KEY)\w*(?!\w|:?\+)/i;
+
 /** Whether nothing is changed or sent anywhere, and no file made for secrets is read. */
 export function onlyReads(commands) {
   return commands.every((command) => {
@@ -268,6 +273,7 @@ export function onlyReads(commands) {
     if (writes.some((path) => path !== '/dev/null') || words.some((w) => SECRET_FILE.test(w))) return false;
     const [name, ...args] = [words[0]?.split('/').pop(), ...words.slice(1)];
     const none = (re) => !args.some((a) => re.test(a));
+    if (name === 'echo' || name === 'printf') return none(SECRET_VALUE);
     if (name === 'sort') return none(/^(?:-o|--output)/);
     if (name === 'sed') return none(/^-[a-zA-Z]*i|^--in-place/);
     if (name === 'awk') return none(/system\s*\(|[>|]\s*["$]/);

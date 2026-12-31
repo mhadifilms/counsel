@@ -93,11 +93,13 @@ export function toolPublication(toolName, input, cwd) {
   const first = (...keys) => keys.map((k) => a[k]).find((v) => typeof v === 'string' && v.trim())?.trim();
   const folder = [a.cwd, a.workdir, a.repoPath, a.repo_path, a.repo].find((v) => typeof v === 'string' && v.startsWith('/') && existsSync(v));
   const named = first('repository_full_name', 'repo_full_name', 'repository') || (a.owner && a.repo ? `${a.owner}/${a.repo}` : a.repo);
+  const head = first('head_branch', 'headBranch', 'head', 'source_branch', 'branch');
+  const headOwner = /^([\w.-]+)\//.exec(first('head_repo', 'head_repository', 'source_repo') || '')?.[1];
   return {
     what: name,
     dir: folder || cwd,
     pr: true,
-    head: first('head_branch', 'headBranch', 'head', 'source_branch', 'branch'),
+    head: headOwner && head && !head.includes(':') ? `${headOwner}:${head}` : head,
     base: first('base_branch', 'baseBranch', 'base', 'target_branch'),
     repo: /^[\w.-]+\/[\w.-]+$/.test(named || '') ? named : undefined,
   };
@@ -122,7 +124,7 @@ function pushedRefs(root, { refs: named, force }, branch) {
 function onlyGenerated(root, sha, base) {
   const from = ask(root, 'merge-base', base, sha);
   try {
-    return Boolean(from) && git(root, ['diff', '--name-only', from, sha, '--']).split('\n').filter(Boolean).every(isNoisePath);
+    return Boolean(from) && git(root, ['diff', '--no-renames', '--name-only', from, sha, '--']).split('\n').filter(Boolean).every(isNoisePath);
   } catch {
     return false;
   }
@@ -159,8 +161,11 @@ export function holdBack(pub) {
       const fork = remotes.find(({ url }) => url.split('/').at(-2) === owner.toLowerCase());
       if (!fork) return stop(`${root} has no remote of ${owner}, so what ${pub.head} holds is not known. Open it from a checkout that has it.`);
       remote = fork.name;
-    } else if (named && pub.head) remote = named.name;
-    if (owner && !onRemote(head)) return stop(`what ${pub.head} holds is not known here. Run git fetch ${remote} first.`);
+    }
+    // Nothing on this line pushes to another repository first, so its branch must be known already.
+    const elsewhere = owner || (named && pub.head && named.name !== remote);
+    if (!owner && named && pub.head) remote = named.name;
+    if (elsewhere && !onRemote(head)) return stop(`what ${pub.head} holds on ${remote} is not known here. Run git fetch ${remote} first.`);
     const sha = commitOf(root, head) || onRemote(head);
     if (sha && onRemote(head) && onRemote(head) !== sha) return stop(`${head} on ${remote} is not the commit you have here. Push first, then open the pull request.`);
     sends = [{ ref: head, sha }];

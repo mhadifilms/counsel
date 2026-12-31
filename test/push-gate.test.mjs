@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict';
+import { mkdirSync } from 'node:fs';
+import { join } from 'node:path';
 import { test } from 'node:test';
 import { checkAction } from '../src/check.mjs';
 import { diff } from '../src/counsel.mjs';
@@ -104,6 +106,7 @@ test('a commit made on the same line, or a target nobody can know, is held back 
   assert.equal(await bash(dir, 'gh pr create --base main --title "Merge `x` into main" --body "$B"'), null, 'only the branch names matter');
   assert.match(await bash(dir, 'cd "$X" && git push'), /git -C \/full\/path/);
   assert.match(await bash(dir, 'cd /nowhere && git push'), /no Git checkout/);
+  assert.match(await bash(dir, 'GIT_DIR=/other/.git git push origin feature'), /git -C \/full\/path/);
   assert.equal(await bash('/', `cd ${dir} && git push`), null);
   const typed = (chars) => checkAction({ cwd: dir, tool_name: 'write_stdin', tool_input: { session_id: 1, chars } }, { ...opts, callModel, client: 'codex' });
   assert.match(outcome(await typed('git push\n')), /git -C \/full\/path/, 'only the running shell knows its folder');
@@ -153,6 +156,8 @@ test('a pull request must show the commit that was reviewed', async () => {
   assert.match(await bash(dir, 'gh pr create --head alice:feature'), /no remote of alice/, 'the same name, but another branch');
   git('remote', 'add', 'alice', 'https://github.com/alice/app');
   assert.match(await bash(dir, 'gh pr create --head alice:feature'), /git fetch alice first/);
+  assert.match(await bash(dir, 'gh pr create -R alice/app -H feature --fill'), /git fetch alice first/, 'its branch is not this one');
+  assert.match(await tool(dir, 'mcp__github__create_pull_request', { repository_full_name: 'me/app', head_repo: 'alice/app', head: 'feature' }), /git fetch alice first/);
   git('update-ref', 'refs/remotes/alice/feature', 'main');
   assert.match(await bash(dir, 'gh pr create --head alice:feature'), /feature on alice is not the commit/);
   assert.match(await tool(dir, 'mcp__github__create_pull_request', { owner: 'alice', repo: 'app', head: 'feature', base: 'main' }), /feature on alice is not the commit/, 'the branch of the repository that is named');
@@ -184,6 +189,14 @@ test('generated files need no review, but only against the published main', asyn
   git('switch', '-qc', 'lock');
   commit({ 'package-lock.json': '{"a":1}' });
   assert.equal(await bash(dir, 'git push origin lock'), null);
+  git('switch', '-qc', 'moved');
+  mkdirSync(join(dir, 'build'));
+  git('mv', 'a.js', 'build/a.js');
+  commit({});
+  assert.match(await bash(dir, 'git push origin moved'), UNREVIEWED, 'source that moves into a generated folder is gone from where it was');
+  const seen = {};
+  await approve(dir, { runReviewer: reviewer(PASS, seen) });
+  assert.match(seen.question?.diff || '', /a\.js/);
   git('remote', 'remove', 'origin');
   git('remote', 'add', 'origin', folder('empty'));
   assert.match(await bash(dir, 'git push origin lock'), UNREVIEWED, 'a main that was never published says nothing');
