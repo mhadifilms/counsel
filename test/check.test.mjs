@@ -61,7 +61,7 @@ test('the model is asked only about risky words, risky or unreadable scripts, an
     'compiled': `\0${'x'.repeat(2 * 1024 * 1024)}`, 'huge.js': `//${'x'.repeat(1024 * 1024 + 1)}`, 'binary.sh': 'rm\0',
   });
   await each('passed', ['bash plain.sh', 'node missing.js', 'python3 tool.py data.json', 'cat risky.sh', 'node -e "1" risky.sh', 'python3 -m http.server', './binary.sh', 'uv run plain.sh', 'uv run --with requests tool.py', './compiled tool.py']);
-  await each('asked', ['rm x', 'bash risky.sh', './risky.sh', 'cd sub && python3 deep.py', 'uv run python sub/deep.py', 'uv run --with requests sub/deep.py', 'npx tool -- bash risky.sh', 'bash $dir/plain.sh', 'node huge.js', 'bash -x risky.sh', 'python3 -m sub.deep', 'uv run python -m sub.deep']);
+  await each('asked', ['rm x', 'bash risky.sh', './risky.sh', 'cd sub && python3 deep.py', 'uv run python sub/deep.py', 'uv run --with requests sub/deep.py', 'npx tool -- bash risky.sh', 'bash $dir/plain.sh', 'node huge.js', 'bash -x risky.sh', 'python3 -m sub.deep', 'node -r ./plain.sh huge.js', 'node --require ./risky.sh plain.sh', 'uv run python -m sub.deep']);
   assert.match((await check(bash('cd sub && python3 deep.py'))).state.toolInput.scriptContent, /rmtree/);
 });
 
@@ -73,7 +73,7 @@ test('commands that only read are not looked at, whatever words they hold', asyn
   put(cwd, { 'bin/test': 'aws s3 rm x\n' });
   await each('asked', [
     'cat .env', 'cat ~/.ssh/id_rsa', 'cat ~/.codex/auth.json', 'grep secret x > y', "sed -i 's/a/delete/' x", 'find . -name "*.delete" -exec touch {} +', 'find . -delete', 'awk \'{system("rm " $1)}\' x', 'sort -o x delete.txt',
-    'gh api -X DELETE repos/a/b', 'gh auth status', "ssh host 'cat x; rm y'", 'ssh host docker', 'git branch -D x', 'git config core.hooksPath x', 'cat x | xargs rm', 'cat x && docker ps', 'echo "$GITHUB_TOKEN"', 'printf %s "${OPENAI_API_KEY}"', 'bin/test',
+    'gh api -X DELETE repos/a/b', 'gh auth status', "ssh host 'cat x; rm y'", 'ssh host docker', 'git branch -D x', 'git config core.hooksPath x', 'cat x | xargs rm', 'cat x && docker ps', 'echo "$GITHUB_TOKEN"', 'printf %s "${OPENAI_API_KEY}"', 'echo "$TOKEN"', 'printf %s "${TOKEN}"', 'bin/test',
   ]);
 });
 

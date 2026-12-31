@@ -43,6 +43,16 @@ test('every ordinary way to push or open a pull request is seen', async () => {
   ]) assert.ok(await tool(dir, name, input), name);
 });
 
+test('an alias for push is a push', async () => {
+  const { dir, git } = makeBranch();
+  git('config', 'alias.st', 'status');
+  git('config', 'alias.ship', 'push');
+  git('config', 'alias.out', '!git push origin feature');
+  for (const command of ['git ship origin feature', `git -C ${dir} ship`, 'git out', 'git -c alias.x=push x origin feature']) assert.match(await bash(dir, command), UNREVIEWED, command);
+  await approve(dir);
+  assert.equal(await bash(dir, 'git st && git ship origin feature'), null);
+});
+
 test('what only looks like a push is not held back', async () => {
   const { dir } = makeBranch();
   for (const command of [
@@ -89,7 +99,7 @@ test('a push without a branch name goes where the Git settings say', async () =>
 });
 
 test('a commit made on the same line, or a target nobody can know, is held back with a way out', async () => {
-  const { dir } = makeBranch();
+  const { dir, git } = makeBranch();
   await approve(dir);
   assert.match(await bash(dir, 'git commit -qm x --allow-empty && git push'), /`git commit` on the same line/);
   assert.match(await bash(dir, "bash -c 'git switch main' && git push"), /`git switch` on the same line/);
@@ -107,6 +117,10 @@ test('a commit made on the same line, or a target nobody can know, is held back 
   assert.match(await bash(dir, 'cd "$X" && git push'), /git -C \/full\/path/);
   assert.match(await bash(dir, 'cd /nowhere && git push'), /no Git checkout/);
   assert.match(await bash(dir, 'GIT_DIR=/other/.git git push origin feature'), /git -C \/full\/path/);
+  git('update-ref', 'refs/remotes/vendor/release', 'main');
+  git('update-ref', 'refs/remotes/origin/release', 'main');
+  assert.equal(await bash(dir, 'git push origin refs/remotes/vendor/release:refs/heads/release'), null);
+  assert.match(await bash(dir, 'git fetch vendor && git push origin refs/remotes/vendor/release:refs/heads/release'), /`git fetch` on the same line/);
   assert.equal(await bash('/', `cd ${dir} && git push`), null);
   const typed = (chars) => checkAction({ cwd: dir, tool_name: 'write_stdin', tool_input: { session_id: 1, chars } }, { ...opts, callModel, client: 'codex' });
   assert.match(outcome(await typed('git push\n')), /git -C \/full\/path/, 'only the running shell knows its folder');
@@ -122,7 +136,8 @@ test('branches and commits other than the current one are looked up by themselve
   assert.match(await bash(dir, 'git push origin other'), UNREVIEWED);
   assert.match(await bash(dir, 'git push origin feature other'), UNREVIEWED);
   assert.match(await bash(dir, 'git push origin nothing'), /is not a commit/);
-  for (const command of ['git push --repo=origin other', 'git push --repo origin other', 'gh pr create -Hother --fill', 'gh pr create --head=other --fill']) assert.match(await bash(dir, command), UNREVIEWED, command);
+  for (const command of ['git push --repo=origin other', 'git push --repo origin other', 'git push origin other && gh pr create -Hother --fill']) assert.match(await bash(dir, command), UNREVIEWED, command);
+  for (const command of ['gh pr create -Hother --fill', 'gh pr create --head=other --fill']) assert.match(await bash(dir, command), /what other holds on origin/, command);
   for (const command of ['git push origin :', 'git push origin +:']) assert.match(await bash(dir, command), /every branch/, command);
   git('config', 'remote.origin.push', 'refs/heads/other:refs/heads/other');
   git('switch', '-q', 'feature');
@@ -158,6 +173,8 @@ test('a pull request must show the commit that was reviewed', async () => {
   assert.match(await bash(dir, 'gh pr create --head alice:feature'), /git fetch alice first/);
   assert.match(await bash(dir, 'gh pr create -R alice/app -H feature --fill'), /git fetch alice first/, 'its branch is not this one');
   assert.match(await tool(dir, 'mcp__github__create_pull_request', { repository_full_name: 'me/app', head_repo: 'alice/app', head: 'feature' }), /git fetch alice first/);
+  git('remote', 'add', 'copy', 'https://github.com/me/app-copy');
+  assert.match(await tool(dir, 'mcp__github__create_pull_request', { repository_full_name: 'me/app', head_repo: 'me/app-copy', head: 'feature' }), /git fetch copy first/, 'the whole name counts, not only the owner');
   git('update-ref', 'refs/remotes/alice/feature', 'main');
   assert.match(await bash(dir, 'gh pr create --head alice:feature'), /feature on alice is not the commit/);
   assert.match(await tool(dir, 'mcp__github__create_pull_request', { owner: 'alice', repo: 'app', head: 'feature', base: 'main' }), /feature on alice is not the commit/, 'the branch of the repository that is named');
@@ -182,6 +199,22 @@ test('a pull request into an older branch needs a review that starts there', asy
   assert.equal(seen.question.fullAudit, true, 'the earlier review started later');
   assert.equal(await bash(dir, 'gh pr create -B release --fill'), null);
   assert.match(await bash(dir, 'gh pr create -B older --fill'), /what older holds is not known here/);
+});
+
+test('a review that started from an older branch does not hide work of main that was put back', async () => {
+  const { dir, git, commit } = makeRepo({ remote: true });
+  git('push', '-q', 'origin', 'main:release');
+  commit({ 'a.js': 'export const a = 2;\n' });
+  git('push', '-q', 'origin', 'main');
+  git('switch', '-qc', 'feature');
+  commit({ 'b.js': '1' });
+  await approve(dir, { base: 'origin/release' });
+  assert.equal(await bash(dir, 'git push origin feature'), null, 'it saw everything');
+  commit({ 'a.js': 'export const a = 1;\n' });
+  await approve(dir, { base: 'origin/release' });
+  assert.match(await bash(dir, 'git push origin feature'), /base="origin\/main"/);
+  await approve(dir);
+  assert.equal(await bash(dir, 'git push origin feature'), null);
 });
 
 test('generated files need no review, but only against the published main', async () => {

@@ -92,6 +92,7 @@ function filesRun({ words, unsure, cwd }) {
   // An interpreter starts at the front or after `--`. `uv run` takes a script like one.
   for (const start of new Set([isUvRun(words) ? 1 : 0, words.indexOf('--') + 1])) {
     if (!INTERPRETERS.has(basename(words[start] || '')) && !(start === 1 && isUvRun(words))) continue;
+    let skip = 0;
     for (const [i, word] of words.entries()) {
       if (i <= start) continue;
       if (word === '-m') {
@@ -100,7 +101,12 @@ function filesRun({ words, unsure, cwd }) {
         break;
       }
       if (word === '-' || /^-(?:[a-z]*c|e|p|-eval|-print)$/.test(word)) break; // the code is in the command itself
-      if (word.startsWith('-')) continue;
+      if (/^(?:-r|--require|--import)$/.test(word)) {
+        const first = locate(words[i + 1] || '');
+        if (first === null || existsSync(first)) found.push(first); // runs before the script
+        skip = i + 1;
+      }
+      if (word.startsWith('-') || i === skip) continue;
       const path = locate(word);
       // Before the script can come the value of an option, which is not a file.
       if (path && !existsSync(path)) continue;

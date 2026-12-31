@@ -8,7 +8,7 @@ import { existsSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { readApprovedHead } from './counsel.mjs';
 import { git, isNoisePath, resolveDefaultBaseRef } from './discover.mjs';
-import { gitCall } from './shell.mjs';
+import { gitCall, readCommands } from './shell.mjs';
 
 const CLI = fileURLToPath(new URL('../bin/counsel.mjs', import.meta.url));
 const MOVES_BRANCH = new Set('commit switch checkout reset merge rebase cherry-pick revert pull am update-ref'.split(' '));
@@ -50,7 +50,7 @@ function readPullRequest({ words, unsure, cwd }) {
   const at = words.indexOf('pr');
   // The repository may be named before the subcommand.
   if (!/(?:^|\/)gh$/.test(words[0] || '') || !/^(?:create|new)$/.test(words[at + 1] || '') || (at > 1 && !/^(?:-R|--repo)/.test(words[1]))) return null;
-  const pr = { what: 'gh pr create', dir: cwd, pr: true };
+  const pr = { what: 'gh pr create', dir: cwd, pr: true, byHand: true };
   for (let i = 1; i < words.length; i += 1) {
     const [, short, attached, long, joined] = PR_VALUE.exec(words[i]) || [];
     if (short || long) {
@@ -71,15 +71,32 @@ const changesWhatIsSent = ({ name, args }) =>
   // "git fetch origin main" only updates what is known of the remote. "a:b" writes the local branch b.
   (name === 'fetch' && args.some((a) => /^\+?[^:@]+:(?!\/\/|refs\/remotes\/)[^:]+$/.test(a)));
 
+const GIT_KNOWN = new Set(('add apply bisect blame cat-file clean clone describe diff fetch for-each-ref grep init log ls-files ls-remote ls-tree merge-base mv notes push remote restore rev-list rev-parse ' +
+  'rm shortlog show show-ref sparse-checkout stash status submodule tag worktree config branch').split(' ').concat([...MOVES_BRANCH]));
+
+/** What a Git command stands for when its name is an alias. */
+function withoutAlias(command, call) {
+  if (!call?.name || GIT_KNOWN.has(call.name)) return [command];
+  const key = `alias.${call.name}`;
+  const alias = call.settings.find((s) => s.startsWith(`${key}=`))?.slice(key.length + 1) ?? (call.dir && existsSync(call.dir) ? ask(call.dir, 'config', '--get', key) : '');
+  if (!alias) return [command];
+  const [first, ...more] = readCommands(alias.startsWith('!') ? alias.slice(1) : `git ${alias}`, call.dir);
+  return first ? [{ ...first, words: [...first.words, ...call.args], unsure: [...first.unsure, ...command.unsure] }, ...more] : [command];
+}
+
 /** The pushes and new pull requests in a list of shell commands. */
 export function publications(commands) {
   const found = [];
   let after = null;
-  for (const command of commands) {
+  let fetched = false;
+  let pushed = false;
+  for (const command of commands.flatMap((c) => withoutAlias(c, gitCall(c)))) {
     const call = gitCall(command);
     if (call && changesWhatIsSent(call)) after = call.name;
     const publication = call?.name === 'push' ? readPush(call, command.unsure) : readPullRequest(command);
-    if (publication) found.push({ ...publication, after });
+    if (publication) found.push({ ...publication, after, fetched, pushed });
+    fetched ||= call?.name === 'fetch';
+    pushed ||= call?.name === 'push';
   }
   return found;
 }
@@ -94,12 +111,12 @@ export function toolPublication(toolName, input, cwd) {
   const folder = [a.cwd, a.workdir, a.repoPath, a.repo_path, a.repo].find((v) => typeof v === 'string' && v.startsWith('/') && existsSync(v));
   const named = first('repository_full_name', 'repo_full_name', 'repository') || (a.owner && a.repo ? `${a.owner}/${a.repo}` : a.repo);
   const head = first('head_branch', 'headBranch', 'head', 'source_branch', 'branch');
-  const headOwner = /^([\w.-]+)\//.exec(first('head_repo', 'head_repository', 'source_repo') || '')?.[1];
   return {
     what: name,
     dir: folder || cwd,
     pr: true,
-    head: headOwner && head && !head.includes(':') ? `${headOwner}:${head}` : head,
+    head,
+    headRepo: head && first('head_repo', 'head_repository', 'source_repo'),
     base: first('base_branch', 'baseBranch', 'base', 'target_branch'),
     repo: /^[\w.-]+\/[\w.-]+$/.test(named || '') ? named : undefined,
   };
@@ -125,6 +142,19 @@ function onlyGenerated(root, sha, base) {
   const from = ask(root, 'merge-base', base, sha);
   try {
     return Boolean(from) && git(root, ['diff', '--no-renames', '--name-only', from, sha, '--']).split('\n').filter(Boolean).every(isNoisePath);
+  } catch {
+    return false;
+  }
+}
+
+/** Whether a review from `reviewed` to `sha` also saw what is new since `start`. It did not when a file differs between the two starts: the branch may have put the old one back. */
+function sawAll(root, reviewed, start, sha) {
+  if (ask(root, 'cat-file', '-t', reviewed) === 'tree') return true; // from the very beginning
+  if (ask(root, 'rev-list', '--count', `${start}..${reviewed}`) !== '0') return false;
+  const files = (from, to) => git(root, ['diff', '--no-renames', '--name-only', from, to, '--']).split('\n').filter(Boolean);
+  try {
+    const moved = new Set(files(reviewed, start));
+    return !files(start, sha).some((file) => moved.has(file));
   } catch {
     return false;
   }
@@ -157,15 +187,16 @@ export function holdBack(pub) {
     const named = pub.repo && remotes.find(({ url }) => url.endsWith(`/${samePlace(pub.repo)}`));
     if (pub.repo && !named) return stop(`${root} has no remote for ${pub.repo}. Open it from a checkout of that repository.`);
     const [, owner, head] = /^(?:([^:]*):)?(.*)$/.exec(pub.head || branch);
-    if (owner) {
-      const fork = remotes.find(({ url }) => url.split('/').at(-2) === owner.toLowerCase());
-      if (!fork) return stop(`${root} has no remote of ${owner}, so what ${pub.head} holds is not known. Open it from a checkout that has it.`);
+    const from = pub.headRepo || owner;
+    if (from) {
+      const fork = remotes.find(({ url }) => (pub.headRepo ? url.endsWith(`/${samePlace(from)}`) : url.split('/').at(-2) === owner.toLowerCase()));
+      if (!fork) return stop(`${root} has no remote of ${from}, so what ${pub.head} holds is not known. Open it from a checkout that has it.`);
       remote = fork.name;
     }
-    // Nothing on this line pushes to another repository first, so its branch must be known already.
-    const elsewhere = owner || (named && pub.head && named.name !== remote);
-    if (!owner && named && pub.head) remote = named.name;
-    if (elsewhere && !onRemote(head)) return stop(`what ${pub.head} holds on ${remote} is not known here. Run git fetch ${remote} first.`);
+    // gh does not push a branch that is named, so without a push before it on this line it must be there already.
+    const mustBeThere = from || (named && pub.head && named.name !== remote) || (pub.byHand && pub.head && !pub.pushed);
+    if (!from && named && pub.head) remote = named.name;
+    if (mustBeThere && !onRemote(head)) return stop(`what ${pub.head} holds on ${remote} is not known here. Push it, or run git fetch ${remote} first.`);
     const sha = commitOf(root, head) || onRemote(head);
     if (sha && onRemote(head) && onRemote(head) !== sha) return stop(`${head} on ${remote} is not the commit you have here. Push first, then open the pull request.`);
     sends = [{ ref: head, sha }];
@@ -179,6 +210,8 @@ export function holdBack(pub) {
     sends = pushedRefs(root, { ...pub, refs }, branch).map((s) => ({ ...s, sha: commitOf(root, s.ref) }));
     const forced = sends.find((s) => s.force && PROTECTED.test(s.to));
     if (forced) return stop(`it force-pushes to ${forced.to}, which rewrites history others rely on. Ask the owner.`);
+    const moving = pub.fetched && sends.find((s) => commitOf(root, `refs/remotes/${s.ref.replace(/^(?:refs\/)?remotes\//, '')}`));
+    if (moving) return stop(`\`git fetch\` on the same line can change ${moving.ref}. Finish that, have it reviewed, then publish it with its own command.`);
   }
 
   const base = target || defaultBase;
@@ -191,9 +224,9 @@ export function holdBack(pub) {
     // A local base says nothing about what others already have.
     if (base?.startsWith('origin/') && onlyGenerated(root, sha, base)) continue;
     if (approved?.headSha === sha && approved.action === 'proceed' && approved.prePr === true) {
-      const start = target && ask(root, 'merge-base', target, sha);
-      if (!start || !(Number(ask(root, 'rev-list', '--count', `${start}..${approved.reviewedBaseSha}`)) > 0)) continue;
-      return stop(`the review started at another branch, and ${target} lacks more than that. Call counsel_diff(repo="${root}", task="${branch}", base="${target}") first.`);
+      const start = base && ask(root, 'merge-base', base, sha);
+      if (!start || start === approved.reviewedBaseSha || sawAll(root, approved.reviewedBaseSha, start, sha)) continue;
+      return stop(`the review started somewhere else, and against ${base} there is more to see. Call counsel_diff(repo="${root}", task="${branch}", base="${base}") first.`);
     }
     return stop(
       `commit ${sha.slice(0, 8)} (${ref === 'HEAD' ? branch : ref}) has not passed a review yet. Call this first:\n` +
