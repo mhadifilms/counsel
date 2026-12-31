@@ -1,18 +1,32 @@
 # Counsel
 
-**Owner-controlled TypeSafe Jev (System One) AI guardrail, anti-sabotage monitor, and pre-PR counsel for coding agents.** Replace opaque vendor Auto Modes (Claude Code / OpenAI Codex) with a safety and integrity layer you actually own — catching destructive commands, stealth self-censorship, test weakening, silent data stripping, and guard evasion **live while the agent works**, plus idea-phase debate and fresh-context pre-PR audits — on **any** Git repository, with **zero npm dependencies**.
+**It scolds agents for messing up, decides which actions are safe, and proactively finds what most models miss.** For Claude Code, Codex and Antigravity, in any Git repository, with zero npm dependencies.
 
-- **Own the safety & integrity layer (Auto Mode replacement):** Runs a local filter and deterministic checks first, then, for risky actions only, 1 parallel [TypeSafe Jev (System One)](https://docs.typesafe.ai) call (~80–250ms, ~$0.0001/check) across **`UserPromptSubmit`**, **`PreToolUse`**, **`PostToolUse`** / **`PostToolUseFailure`** and **`Stop`** hooks — with configurable modes (`shadow`, `advise`, `enforce`, `off`), custom prose policies, and secret redaction before any network call.
+### It decides which actions are safe
+
+- Commands, edits and calls to connected tools are checked before they run. Plain reads pass right away. Fixed rules stop catastrophic commands and unreviewed pushes. Only risky actions go to one small [TypeSafe Jev](https://docs.typesafe.ai) call (~80–250 ms, ~$0.0001), with secrets removed first.
+- It opens the scripts a command runs, so a hidden `pip install` or guard workaround is seen before it happens.
+- **You choose how strict it is:** `shadow` only watches, `advise` warns and `enforce` blocks. Add your own rules in plain words.
 - **Review blocked actions.** Use `/approve` in chat to inspect a block. In your own terminal, run `counsel approve` to see the queue, inspect the redacted inputs and decide. Only the owner can issue a manual retry. Agents can submit evidence with `counsel guard appeal` or `counsel_guard_appeal` up to twice per action and six times per session. Counsel checks quotes against captured human messages.
-- **Resume work.** An integrity block can pause changes until the agent visibly names the block ID, affected target and corrective step, an appeal succeeds, or the owner approves or dismisses the block. Read-only review stays available. Disclosure or dismissal alone never authorizes a retry.
-- **Catches subtle sabotage & shortcuts Auto Mode misses:**
-  - `PreToolUse`: reads invoked scripts before execution (catches hidden `pip install` / guard workarounds), flags test weakening and silent data stripping in edits, unilateral `AGENTS.md`/`RULES.md`/security-attribute edits (e.g. `com.apple.quarantine`), and catastrophic shell ops.
-  - `PostToolUse`: `$0` turn ledger recording real exit codes and parsed test `passed / failed / skipped` counts.
-  - `Stop`: when an agent stops to ask permission for ordinary work, or leaves part of the job undone, one reminder quotes what you already asked for so it finishes. At most once per request, never while a command from the last hour is still running, and never for spending, deleting, merging, releasing, messaging or a real choice. In `shadow` and `off` it stays silent.
 - **Harmless reads cost about 3 ms.** In Claude Code on Linux, a 274 KB program written in [Blood](https://blood-lang.org) looks at each shell command first. Node starts only when that program can't prove the command is a plain read. Build it with `native/build.sh`, which keeps it only if it decides every test case exactly like the JavaScript filter. Without it, Node does everything and only the speed changes.
-- **One record, shared by every part:** `~/.config/counsel/record.jsonl` keeps what Counsel stopped, warned about, reminded an agent of, sent back in a plan or review, and missed. A reviewer is told what was flagged while the branch was built. An agent that ends its turn with review findings still open is told to fix them. `counsel guard stats` counts all of it.
-- **It learns what it missed.** Before each pre-PR review, Counsel asks GitHub (`gh`) which problems other review bots found on commits it had already passed. It records them and shows the latest ten to the reviewer. List them all with `counsel misses`. In a source checkout, `node test/replay-misses.mjs <repo>` reviews those commits again, to test a change to the instructions.
+
+### It scolds agents for messing up
+
+- **While they work:** it flags weakened tests, silently dropped data, and rule or security changes nobody asked for. It keeps the real exit codes and test counts, so a claim like "all tests pass" can be checked against what happened.
+- **When they stop too early:** if an agent asks permission for ordinary work, or leaves part of the job undone, one reminder quotes what you already asked for so it finishes. At most once per request, never while a command from the last hour is still running, and never for spending, deleting, merging, releasing, messaging or a real choice.
+- **When they ignore a review:** an agent that ends its turn with serious findings still open is told to fix them.
+- **Resume work.** An integrity block can pause changes until the agent visibly names the block ID, affected target and corrective step, an appeal succeeds, or the owner approves or dismisses the block. Read-only review stays available. Disclosure or dismissal alone never authorizes a retry.
+
+### It finds what most models miss
+
+- **Before the code:** a second model argues with the plan. It looks for existing code to reuse, and for the smallest version that does the job.
+- **Before the PR:** a reviewer that hasn't seen the chat reads the change against your original request. It also asks what most reviews skip: what if this stops halfway, meets old data, gets a long list, refuses a valid case, treats "unknown" as "none", or quietly loses something?
 - **Fresh eyes, not only re-checks.** The first review of a branch reads everything, and so does the review of the first fixes. After that Counsel checks only new edits, until more than 200 lines have changed since the last full read.
+- **It learns what it missed.** During each pre-PR review, Counsel asks GitHub (`gh`) which problems other review bots found on commits it had already passed. It records them and shows the latest ten to the next reviewer. List them all with `counsel misses`. In a source checkout, `node test/replay-misses.mjs <repo>` reviews those commits again, to test a change to the instructions.
+
+### One system, one record
+
+- **One record, shared by every part:** `~/.config/counsel/record.jsonl` keeps what Counsel stopped, warned about, reminded an agent of, sent back in a plan or review, and missed. A reviewer is told what was flagged while the branch was built. An agent that ends its turn with review findings still open is told to fix them. `counsel guard stats` counts all of it.
 - **Tells you when it is off:** if TypeSafe refuses the key or the credit runs out, checks pause for 10 minutes at a time and the agent is told, at most every 6 hours, to pass it on to you.
 - **Cross-harness & zero repo lock-in:** `counsel install-hooks` wires the lifecycle hooks (`UserPromptSubmit`, `PreToolUse`, `PostToolUse`, `Stop`) across **Claude Code** (including multi-account `~/.claude-t3/*`) and **Codex** (including `~/.codex-accounts/*` profiles and `mcp__.*` matchers), and installs the `PreToolUse` hook for **Antigravity/Gemini**, without clobbering existing user hooks or custom symlinks.
 - **Ultra-low cost:** Stage 1, Stage 2, and live guardrails run on TypeSafe Jev at **$0.042 / 1M input tokens** ($0 output). Known reads are skipped before the guard loads, and in `advise` mode a shell command reaches Jev only when it, or a script it runs, holds a word from [`rules/risk.txt`](rules/risk.txt). Stage 3's fresh-context adversarial verifier fires only on flagged diffs or `--pre-pr`.
