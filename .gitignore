@@ -3,5 +3,5 @@
 node_modules/
 .worktrees/
 .test-scratch-*
-native/build/
+native/build-*/
 native/quick-filter-*

@@ -1085,7 +1085,9 @@ function upsertRuleBlock(filePath) {
 function isCounselHookCommand(h) {
   return (
     typeof h?.command === 'string' &&
-    (/counsel-hook\.(?:mjs|sh)/.test(h.command) || (h.command.includes('counsel.mjs') && h.command.includes(' hook')))
+    (h.command.includes('counsel-hook.mjs') ||
+      /[/\\]counsel-hook\.sh" --event /.test(h.command) ||
+      (h.command.includes('counsel.mjs') && h.command.includes(' hook')))
   );
 }
 
