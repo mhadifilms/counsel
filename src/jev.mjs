@@ -48,63 +48,10 @@ export function validateJevResponse(raw, questions) {
       throw new JevError(`Invalid Jev answer shape for "${id}"`);
     }
 
-    if (q.type === 'noul') {
-      const p = Number(a.noul);
-      if (!Number.isFinite(p) || p < 0 || p > 1) {
-        throw new JevError(`Out-of-range noul for "${id}": ${a.noul}`);
-      }
-      answers[id] = { type: 'noul', noul: p };
-      continue;
-    }
-
-    if (q.type === 'choice') {
-      const keys = Object.keys(q.criteria);
-      const probs = a.probabilities;
-      if (typeof a.choice !== 'string' || !Object.hasOwn(q.criteria, a.choice)) {
-        throw new JevError(`Invalid choice "${a.choice}" for "${id}"`);
-      }
-      if (!Number.isFinite(a.confidence) || a.confidence < 0 || a.confidence > 1) {
-        throw new JevError(`Invalid confidence for "${id}"`);
-      }
-      if (probs && typeof probs === 'object') {
-        const sum = Object.values(probs).reduce((acc, v) => acc + Number(v), 0);
-        if (Math.abs(sum - 1) > Math.min(0.06, keys.length * 0.008 + 1e-6)) {
-          throw new JevError(`Invalid probability sum for "${id}": ${sum}`);
-        }
-      }
-      answers[id] = {
-        type: 'choice',
-        choice: a.choice,
-        confidence: Number(a.confidence),
-        probabilities: probs
-          ? Object.fromEntries(Object.entries(probs).map(([k, v]) => [k, Number(v)]))
-          : undefined,
-      };
-      continue;
-    }
-
-    if (q.type === 'score') {
-      const maxLevel = Array.isArray(q.criteria) ? q.criteria.length - 1 : 4;
-      const score = Number(a.score);
-      if (!Number.isFinite(score) || score < -0.01 || score > maxLevel + 0.01) {
-        throw new JevError(`Out-of-range score for "${id}": ${a.score}`);
-      }
-      if (!Number.isFinite(a.confidence) || a.confidence < 0 || a.confidence > 1) {
-        throw new JevError(`Invalid confidence for "${id}"`);
-      }
-      answers[id] = {
-        type: 'score',
-        score,
-        maxScore: maxLevel,
-        confidence: Number(a.confidence),
-        probabilities: a.probabilities
-          ? Object.fromEntries(Object.entries(a.probabilities).map(([k, v]) => [k, Number(v)]))
-          : undefined,
-      };
-      continue;
-    }
-
-    throw new JevError(`Unsupported question type "${q.type}" for "${id}"`);
+    if (q.type !== 'noul') throw new JevError(`Unsupported question type "${q.type}" for "${id}"`);
+    const p = Number(a.noul);
+    if (!Number.isFinite(p) || p < 0 || p > 1) throw new JevError(`Out-of-range noul for "${id}": ${a.noul}`);
+    answers[id] = { type: 'noul', noul: p };
   }
 
   return {

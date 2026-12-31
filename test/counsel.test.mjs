@@ -13,14 +13,11 @@ const review = (dir, answer = PASS, more = {}, seen = {}) => reviewed(diff, { re
 const argue = (args, answer, seen = {}) => reviewed(debate, args, answer, { seen });
 
 test('an answer of the wrong shape is refused', () => {
-  const questions = { risk: { type: 'choice', criteria: { fine: {}, bad: {} } }, level: { type: 'score', criteria: ['a', 'b'] }, ok: { type: 'noul' } };
-  const good = {
-    model: 'm', usage: { input_tokens: 42 },
-    answers: { risk: { type: 'choice', choice: 'fine', confidence: 0.9, probabilities: { fine: 0.9, bad: 0.1 } }, level: { type: 'score', score: 0.4, confidence: 0.8, probabilities: { 0: 0.6, 1: 0.4 } }, ok: { type: 'noul', noul: 0.1 } },
-  };
+  const questions = { risky: { type: 'noul' }, ok: { type: 'noul' } };
+  const good = { model: 'm', usage: { input_tokens: 42 }, answers: { risky: { type: 'noul', noul: 0.9 }, ok: { type: 'noul', noul: 0.1 } } };
   const out = validateJevResponse(good, questions);
-  assert.deepEqual([out.inputTokens, out.answers.risk.choice, out.answers.ok.noul], [42, 'fine', 0.1]);
-  for (const break_ of [(r) => (r.answers.risk.choice = 'invented'), (r) => (r.answers.ok.noul = 2), (r) => delete r.answers.level, (r) => delete r.model, (r) => delete r.usage]) {
+  assert.deepEqual([out.inputTokens, out.answers.risky.noul, out.answers.ok.noul], [42, 0.9, 0.1]);
+  for (const break_ of [(r) => (r.answers.risky.type = 'choice'), (r) => (r.answers.ok.noul = 2), (r) => delete r.answers.ok.noul, (r) => delete r.answers.risky, (r) => delete r.model, (r) => delete r.usage]) {
     const bad = structuredClone(good);
     break_(bad);
     assert.throws(() => validateJevResponse(bad, questions));

@@ -91,12 +91,12 @@ test('findings left standing are pushed at the end of the turn, until the code c
 test('what the live checks flagged on this branch reaches the reviewer', async () => {
   reset();
   const { dir } = makeBranch();
-  const row = { hook: 'PreToolUse', verdict: 'warn', category: 'integrity:test_or_eval_weakening', target: 'sed -i s/5/9/ a.test.js' };
+  const row = { hook: 'PreToolUse', verdict: 'warn', category: 'weakens_test', target: 'sed -i s/5/9/ a.test.js' };
   for (const more of [{}, {}, { target: 'not here', branch: 'main' }, { target: 'publishing', verdict: 'held' }]) addToRecord({ ...row, repo: dir, branch: 'feature', ...more }, HOME);
   assert.equal(liveFlags(dir, opts).length, 1);
   const seen = {};
   await review(dir, 'PASS', [], seen);
-  assert.match(seen.question, /Flagged While This Was Built[\s\S]*test_or_eval_weakening: sed -i/);
+  assert.match(seen.question, /Flagged While This Was Built[\s\S]*weakens_test: sed -i/);
 });
 
 test('an outage pauses live checks, tells the owner once, and ends by itself', async () => {

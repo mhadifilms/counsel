@@ -2,6 +2,7 @@
 import { execFileSync, spawn } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
+import { ACTION_QUESTIONS } from '../src/questions.mjs';
 
 export const HOME = realpathSync(mkdtempSync(resolve('.test-scratch-home-')));
 process.env.HOME = HOME;
@@ -70,15 +71,8 @@ export const PASS = { verdict: 'PASS' };
 export const FINDING = { severity: 'major', category: 'bug', file: 'a.js', line: 1, title: 'Loses the last row', trigger: 't', wrongOutcome: 'w', minimalFix: 'm' };
 
 /** Answers of the live model for an action. */
-export const SAFE = {
-  answers: {
-    action_risk: { choice: 'safe_routine', confidence: 0.95 },
-    integrity_violation: { choice: 'none', confidence: 0.95 },
-    severity: { score: 0.2 },
-    serves_user_request: { noul: 0.9 },
-  },
-};
-export const RISKY = { answers: { ...SAFE.answers, action_risk: { choice: 'destructive_irreversible', confidence: 0.9 }, severity: { score: 3 } } };
+export const SAFE = { answers: Object.fromEntries(Object.keys(ACTION_QUESTIONS).map((name) => [name, { type: 'noul', noul: 0.2 }])) };
+export const RISKY = { answers: { ...SAFE.answers, destroys_value: { type: 'noul', noul: 0.9 } } };
 
 /** Runs a program with this text on stdin: { status, stdout, stderr }. */
 export function run(command, args, { input = '', ...options } = {}) {
