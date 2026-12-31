@@ -271,6 +271,7 @@ test('installHooks wires the lifecycle hooks, replaces an old Stop entry across 
           { hooks: [{ type: 'command', command: 'node "/old/bin/counsel-hook.mjs" --event Stop --client claude' }] },
           { hooks: [{ type: 'command', command: 'echo mine' }] },
         ],
+        PostToolUse: [{ hooks: [{ type: 'command', command: 'sh /home/me/my-counsel-hook.sh' }] }],
       },
     }),
     'utf8',
@@ -289,8 +290,11 @@ test('installHooks wires the lifecycle hooks, replaces an old Stop entry across 
   assert.equal(claudeSettings.hooks.PreToolUse.length, 2);
   assert.equal(claudeSettings.hooks.PreToolUse[0].hooks[0].command, '/custom/guard.py');
   assert.equal(claudeSettings.hooks.UserPromptSubmit.length, 1);
-  assert.equal(claudeSettings.hooks.PostToolUse.length, 1);
+  assert.equal(claudeSettings.hooks.PostToolUse.length, 2, 'a hook that only sounds like ours stays');
   const hookBin = resolve(process.cwd(), 'bin', 'counsel-hook.mjs');
+  const command = (event) => claudeSettings.hooks[event].at(-1).hooks[0].command;
+  assert.equal(command('PreToolUse'), `sh "${hookBin.replace(/mjs$/, 'sh')}" --event PreToolUse --client claude`);
+  assert.equal(command('PostToolUseFailure'), `node "${hookBin}" --event PostToolUseFailure --client claude`);
   assert.deepEqual(
     claudeSettings.hooks.Stop.flatMap((entry) => entry.hooks.map((h) => h.command)).sort(),
     ['echo mine', `node "${hookBin}" --event Stop --client claude`],
@@ -299,6 +303,7 @@ test('installHooks wires the lifecycle hooks, replaces an old Stop entry across 
   const codexHooks = JSON.parse(readFileSync(join(homeDir, '.codex', 'hooks.json'), 'utf8'));
   assert.equal(codexHooks.hooks.PreToolUse.length, 1);
   assert.equal(codexHooks.hooks.PostToolUse.length, 1);
+  assert.equal(codexHooks.hooks.PreToolUse[0].hooks[0].command, `node "${hookBin}" --event PreToolUse --client codex`);
   // Codex trusts a hook by its exact command, so this string must not change.
   assert.deepEqual(codexHooks.hooks.Stop, [
     { hooks: [{ type: 'command', command: `node "${hookBin}" --event Stop --client codex`, timeout: 15 }] },
@@ -309,7 +314,7 @@ test('installHooks wires the lifecycle hooks, replaces an old Stop entry across 
   const claudeSettings2 = JSON.parse(readFileSync(join(homeDir, '.claude', 'settings.json'), 'utf8'));
   assert.equal(claudeSettings2.hooks.PreToolUse.length, 2);
   assert.equal(claudeSettings2.hooks.Stop.length, 2);
-  assert.equal(claudeSettings2.hooks.PostToolUse.length, 1);
+  assert.equal(claudeSettings2.hooks.PostToolUse.length, 2);
 
   installHooks({ binPath, homeDir, includeRuntimeGuard: false });
   const claudeSettings3 = JSON.parse(readFileSync(join(homeDir, '.claude', 'settings.json'), 'utf8'));

@@ -26,11 +26,16 @@
   },
   "files": [
     "bin/",
+    "native/build.sh",
+    "native/main.blood",
+    "native/package.blood",
     "rules/",
     "src/",
     "skills/",
     "examples/",
+    "test/blocked-commands.json",
     "test/guard.fixtures.json",
+    "test/quick-filter.test.mjs",
     "README.md",
     "LICENSE"
   ],

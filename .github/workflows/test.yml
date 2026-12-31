@@ -11,3 +11,17 @@ jobs:
         with:
           node-version: 22
       - run: npm test
+  # The native filter must decide every case like the JavaScript one. The build runs the comparison.
+  native-filter:
+    runs-on: ubuntu-latest
+    container: silkeh/clang:18-bookworm
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: native/build.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: quick-filter-linux-x86_64
+          path: native/quick-filter-*
