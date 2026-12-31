@@ -13,32 +13,35 @@ import { gitCall } from './shell.mjs';
 const CLI = fileURLToPath(new URL('../bin/counsel.mjs', import.meta.url));
 const MOVES_BRANCH = new Set('commit switch checkout reset merge rebase cherry-pick revert pull am update-ref'.split(' '));
 const PROTECTED = /^(?:main|master|dev|prod|production)$/;
-const PUSH_VALUE_FLAGS = /^(?:-o|--push-option|--receive-pack|--exec|--repo)$/;
-const PR_VALUE_FLAGS = /^(?:-[aBbFHlmprRtT]|--(?:assignee|base|body|body-file|head|label|milestone|project|repo|reviewer|template|title|recover))$/;
+/** Options that change nothing about what is sent. One that is not known here is not guessed at: see `unclear`. */
+const PUSH_PLAIN = /^(?:-[uqv46]+|--(?:set-upstream|quiet|verbose|(?:no-)?(?:progress|verify|thin|follow-tags|atomic|force-if-includes)|porcelain|ipv[46]|(?:push-option|signed)=.*))$/;
+const PR_VALUE = /^(?:(-[aBbFHlmprRTt])=?([\s\S]+)?|(--(?:assignee|base|body|body-file|head|label|milestone|project|repo|reviewer|template|title|recover))(?:=([\s\S]*))?)$/;
+const PR_PLAIN = /^(?:-[defw]+|--(?:draft|editor|fill|fill-first|fill-verbose|no-maintainer-edit|web|dry-run)(?:=.*)?)$/;
 
 const ask = (dir, ...args) => git(dir, args, { allowFail: true, timeoutMs: 5000 }).trim();
 const commitOf = (dir, ref) => ask(dir, 'rev-parse', '--verify', '--quiet', '--end-of-options', `${ref}^{commit}`);
 const samePlace = (url) => url.toLowerCase().replace(/^\w+:\/\//, '').replace(/^[^@/]*@/, '').replace(':', '/').replace(/\.git\/?$/, '');
 
 function readPush({ args, dir }, unsure) {
-  const push = { what: 'git push', dir, refs: [] };
+  const push = { what: 'git push', dir };
   const rest = [];
   let harmless = false;
   let onlyTags = false;
   for (let i = 0; i < args.length; i += 1) {
     const a = args[i];
     if (!a.startsWith('-')) rest.push(a);
-    else if (PUSH_VALUE_FLAGS.test(a)) {
-      i += 1;
-      if (a === '--repo') rest.unshift(args[i]);
-    } else if (/^(?:-[a-z]*[dn][a-z]*|--delete|--dry-run)$/.test(a)) harmless = true;
-    else if (/^(?:-[a-z]*f[a-z]*|--force)$/.test(a)) push.force = true;
+    else if (/^(?:-o|--push-option)$/.test(a)) i += 1;
+    else if (/^--repo(?:=|$)/.test(a)) push.remote = a.split('=')[1] ?? args[(i += 1)];
+    else if (/^(?:-[uqv]*[dn][uqvdn]*|--delete|--dry-run)$/.test(a)) harmless = true;
+    else if (/^(?:-[uqv]*f[uqvf]*|--force(?:-with-lease(?:=.*)?)?)$/.test(a)) push.force = true;
     else if (/^--(?:all|branches|mirror)$/.test(a)) push.all = true;
     else if (a === '--tags') onlyTags = true;
+    else if (!PUSH_PLAIN.test(a)) push.unclear = a;
   }
-  [push.remote, ...push.refs] = rest;
-  push.unsure = push.refs.some((ref) => unsure.includes(ref));
-  return harmless || (onlyTags && push.refs.length === 0) ? null : push;
+  push.remote ||= rest.shift();
+  push.refs = rest;
+  push.unclear ||= rest.find((ref) => unsure.includes(ref));
+  return !push.unclear && (harmless || (onlyTags && push.refs.length === 0)) ? null : push;
 }
 
 function readPullRequest({ words, unsure, cwd }) {
@@ -47,14 +50,13 @@ function readPullRequest({ words, unsure, cwd }) {
   if (!/(?:^|\/)gh$/.test(words[0] || '') || !/^(?:create|new)$/.test(words[at + 1] || '') || (at > 1 && !/^(?:-R|--repo)/.test(words[1]))) return null;
   const pr = { what: 'gh pr create', dir: cwd, pr: true };
   for (let i = 1; i < words.length; i += 1) {
-    const [, flag, joined] = /^(--?[\w-]+)(?:=([\s\S]*))?$/.exec(words[i]) || [];
-    if (!flag || (joined === undefined && !PR_VALUE_FLAGS.test(flag))) continue;
-    const value = joined ?? words[(i += 1)];
-    if (flag === '-H' || flag === '--head') {
-      pr.head = value;
-      pr.unsure = unsure.includes(value);
-    }
-    if (flag === '-R' || flag === '--repo') pr.repo = value;
+    const [, short, attached, long, joined] = PR_VALUE.exec(words[i]) || [];
+    if (short || long) {
+      const value = attached ?? joined ?? words[(i += 1)];
+      const field = { '-H': 'head', '--head': 'head', '-R': 'repo', '--repo': 'repo', '-B': 'base', '--base': 'base' }[short || long];
+      if (field) pr[field] = value;
+      if (field && unsure.some((word) => word.endsWith(value))) pr.unclear = value;
+    } else if (words[i].startsWith('-') && !PR_PLAIN.test(words[i])) pr.unclear = words[i];
   }
   return pr;
 }
@@ -86,19 +88,18 @@ export function toolPublication(toolName, input, cwd) {
     dir: folder || cwd,
     pr: true,
     head: first('head_branch', 'headBranch', 'head', 'source_branch', 'branch'),
+    base: first('base_branch', 'baseBranch', 'base', 'target_branch'),
     repo: /^[\w.-]+\/[\w.-]+$/.test(named || '') ? named : undefined,
   };
 }
 
-/** Without a branch name, some Git settings send every branch. */
-const sendsAll = (root, { pr, refs }, remote) =>
-  !pr && refs.length === 0 && (ask(root, 'config', '--get', 'push.default') === 'matching' || ask(root, 'config', '--type=bool', '--get', `remote.${remote}.mirror`) === 'true');
+/** A lone colon, and without a branch name some Git settings, send every branch. */
+const sendsAll = (root, { all, refs }, remote) =>
+  all || refs.some((ref) => /^\+?:$/.test(ref)) || (refs.length === 0 && (ask(root, 'config', '--get', 'push.default') === 'matching' || ask(root, 'config', '--type=bool', '--get', `remote.${remote}.mirror`) === 'true'));
 
 /** What a push sends: [{ ref, to, force }]. */
-function pushedRefs(root, { refs, remote, force }, branch) {
-  const configured = () => ask(root, 'config', '--get-all', `remote.${remote}.push`).split('\n').filter(Boolean);
+function pushedRefs(root, { refs: named, force }, branch) {
   const upstream = ask(root, 'config', '--get', `branch.${branch}.merge`) || branch;
-  const named = refs.length > 0 ? refs : configured();
   return (named.length > 0 ? named : [`HEAD:${upstream}`])
     .filter((ref) => ref !== 'tag')
     .map((ref) => {
@@ -127,8 +128,10 @@ export function holdBack(pub) {
   const setting = (...names) => names.map((name) => ask(root, 'config', '--get', name)).find(Boolean);
   let remote = pub.remote || setting(`branch.${branch}.pushRemote`, 'remote.pushDefault', `branch.${branch}.remote`) || 'origin';
   if (pub.after) return stop(`\`git ${pub.after}\` on the same line changes the commit first. Finish that, have the new commit reviewed, then publish it with its own command.`);
-  if (pub.all || pub.refs?.includes(':') || sendsAll(root, pub, remote)) return stop('it sends every branch. Push one reviewed branch at a time.');
-  if (pub.unsure) return stop('the branch name is only known when it runs. Write the name out.');
+  if (pub.unclear) return stop(`\`${pub.unclear}\` leaves it unclear what is sent. Write it plainly, for example: ${pub.pr ? 'gh pr create --head my-branch --fill' : 'git push origin my-branch'}`);
+  // Without a branch name, the ones set for this remote are sent.
+  const refs = pub.refs?.length === 0 ? ask(root, 'config', '--get-all', `remote.${remote}.push`).split('\n').filter(Boolean) : pub.refs;
+  if (!pub.pr && sendsAll(root, { ...pub, refs }, remote)) return stop('it sends every branch. Push one reviewed branch at a time.');
 
   const onRemote = (name) => commitOf(root, `refs/remotes/${remote}/${name}`);
   let sends;
@@ -144,16 +147,19 @@ export function holdBack(pub) {
       if (!fork) return stop(`${root} has no remote of ${owner}, so what ${pub.head} holds is not known. Open it from a checkout that has it.`);
       remote = fork.name;
     }
+    if (owner && !onRemote(head)) return stop(`what ${pub.head} holds is not known here. Run git fetch ${remote} first.`);
     const sha = commitOf(root, head) || onRemote(head);
     if (sha && onRemote(head) && onRemote(head) !== sha) return stop(`${head} on ${remote} is not the commit you have here. Push first, then open the pull request.`);
     sends = [{ ref: head, sha }];
   } else {
-    sends = pushedRefs(root, { ...pub, remote }, branch).map((s) => ({ ...s, sha: commitOf(root, s.ref) }));
+    sends = pushedRefs(root, { ...pub, refs }, branch).map((s) => ({ ...s, sha: commitOf(root, s.ref) }));
     const forced = sends.find((s) => s.force && PROTECTED.test(s.to));
     if (forced) return stop(`it force-pushes to ${forced.to}, which rewrites history others rely on. Ask the owner.`);
   }
 
-  const base = resolveDefaultBaseRef(root);
+  // A pull request into another branch than the default one can show more than was reviewed.
+  const target = pub.base && onRemote(pub.base) ? `${remote}/${pub.base}` : null;
+  const base = target || resolveDefaultBaseRef(root);
   const approved = readApprovedHead(root);
   // A remote can push to another place than it fetches from. Then its branches here say nothing about the target.
   const [fetches, pushes] = [[], ['--push']].map((flag) => ask(root, 'remote', 'get-url', '--all', ...flag, remote).split('\n').map(samePlace).join());
@@ -162,7 +168,11 @@ export function holdBack(pub) {
     if (!pub.pr && fetches === pushes && onRemote(to) && ask(root, 'rev-list', '--count', `${onRemote(to)}..${sha}`) === '0') continue;
     // A local base says nothing about what others already have.
     if (base?.startsWith('origin/') && onlyGenerated(root, sha, base)) continue;
-    if (approved?.headSha === sha && approved.action === 'proceed' && approved.prePr === true) continue;
+    if (approved?.headSha === sha && approved.action === 'proceed' && approved.prePr === true) {
+      const start = target && ask(root, 'merge-base', target, sha);
+      if (!start || !(Number(ask(root, 'rev-list', '--count', `${start}..${approved.reviewedBaseSha}`)) > 0)) continue;
+      return stop(`the review started at another branch, and ${target} lacks more than that. Call counsel_diff(repo="${root}", task="${branch}", base="${target}") first.`);
+    }
     return stop(
       `commit ${sha.slice(0, 8)} (${ref === 'HEAD' ? branch : ref}) has not passed a review yet. Call this first:\n` +
         `  counsel_diff(repo="${root}", task="${branch}")\n` +

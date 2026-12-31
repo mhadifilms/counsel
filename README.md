@@ -36,7 +36,7 @@ It needs Node 22, Git, and Claude Code or Codex, which it uses as the reviewer. 
 - On Linux, a small program written in [Blood](https://blood-lang.org) lets plain reads pass in about 3 ms, without starting Node. Build it with `native/build.sh`, which keeps it only if it decides every test case exactly like the JavaScript. Without it everything works the same, only slower.
 - Reviews run in your own Claude Code or Codex subscription and take one to four minutes.
 
-If TypeSafe is down or the credit runs out, work goes on. The agent is asked to tell you, and the fixed rules and reviews still work.
+If TypeSafe is down, work goes on without the live checks. The fixed rules and reviews still work. If your key is refused or the credit runs out, the agent is asked to tell you.
 
 ## Commands
 

@@ -121,6 +121,7 @@ export function readCommands(text, cwd, { homeDir = homedir(), depth = 0, vars =
       // Set for the rest of the line. An unknown value must also hide an older known one.
       for (const [name, value] of set) value === undefined ? vars.delete(name) : vars.set(name, value);
       if (targets.length > 0) found.push({ words: [], unsure: [], cwd: at, writes: targets });
+      if (end === '\n') piped = wasPiped; // the line may break after a pipe
       return;
     }
     const values = list.map((w) => w.value);

@@ -197,7 +197,7 @@ export function recordResult(event, options) {
     exitCode,
     execSession,
     testCounts,
-    outputTail: noteworthy ? redactText(result.text.slice(-500)) : undefined,
+    outputTail: noteworthy ? redactText(result.text.slice(-20_000)).slice(-500) : undefined,
   };
   changeSession(
     sessionIdOf(event),

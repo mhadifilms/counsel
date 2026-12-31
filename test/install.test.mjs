@@ -23,9 +23,10 @@ function makeHome(files = {}) {
 
 test('install turns every client on, once, next to what is already there', () => {
   const { homeDir, read, json } = makeHome();
-  const first = install({ homeDir, bin: '/c/bin' });
+  const first = install({ homeDir, bin: '/c/bin', env: {} });
   const before = ['.codex/hooks.json', '.claude/settings.json', '.codex/AGENTS.md', `${AGY}/hooks.json`].map(read);
-  assert.deepEqual([first.problems, first.notices, first.removed], [[], [], []]);
+  assert.deepEqual([first.problems, first.notices.length, first.removed], [[], 1, []]);
+  assert.match(first.notices[0], /live checks are off until there is a TypeSafe key/);
   assert.deepEqual(install({ homeDir, bin: '/c/bin' }).installed, first.installed);
   assert.deepEqual(['.codex/hooks.json', '.claude/settings.json', '.codex/AGENTS.md', `${AGY}/hooks.json`].map(read), before, 'a second run changes nothing');
 
@@ -83,7 +84,7 @@ test('an older version is replaced, with its approve command and its settings', 
   mkdirSync(join(homeDir, '.claude/skills'));
   symlinkSync(join(homeDir, '.agents/skills/approve'), join(homeDir, '.claude/skills/approve'));
 
-  const { removed, notices, problems } = install({ homeDir });
+  const { removed, notices, problems } = install({ homeDir, env: { TYPESAFE_AI_API_KEY: 'k' } });
   assert.deepEqual(problems, []);
   assert.deepEqual([removed.length, notices.length], [3, 1]);
   assert.match(notices[0], /guard\.json has no effect any more[\s\S]*no longer apply: denyPatterns\./);

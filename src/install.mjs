@@ -175,7 +175,7 @@ function eachPlace(homeDir, change) {
   return { files, problems };
 }
 
-export function install({ homeDir = homedir(), bin = BIN } = {}) {
+export function install({ homeDir = homedir(), bin = BIN, env = process.env } = {}) {
   const { files, problems } = eachPlace(homeDir, ({ client, hooks, rules, linkTo }) => {
     const file = hooks || rules;
     if (linkTo && !existsSync(file)) {
@@ -188,6 +188,9 @@ export function install({ homeDir = homedir(), bin = BIN } = {}) {
     else changeRules(rules, RULE);
   });
   const notices = [];
+  if (!existsSync(join(configDir(homeDir), 'typesafe.key')) && !env.TYPESAFE_AI_API_KEY && !env.TYPESAFE_API_KEY) {
+    notices.push(`The live checks are off until there is a TypeSafe key in ${join(configDir(homeDir), 'typesafe.key')} or TYPESAFE_AI_API_KEY. The fixed rules and reviews work without it.`);
+  }
   const old = readJson(join(configDir(homeDir), 'guard.json'));
   if (old) {
     const lost = Object.entries({ ...old.customRules, extraRedactions: old.extraRedactions || old.customRules?.extraRedactions }).filter(([, v]) => Array.isArray(v) && v.length > 0).map(([key]) => key);

@@ -90,6 +90,11 @@ test('a poll updates the command it asks about', () => {
   assert.equal(events('poll').at(-1).status, 'failed', 'an old answer does not bring it back');
 });
 
+test('a secret is removed before the output is cut', () => {
+  recordResult({ session_id: 'cut', tool_name: 'Bash', tool_input: { command: 'x' }, tool_response: `Process exited with code 1\nOutput:\nPASSWORD=${'abcdefgh'.repeat(40)}${'\n12345678'.repeat(30)}` }, opts);
+  assert.doesNotMatch(events('cut')[0].outputTail, /abcdefgh/);
+});
+
 test('test counts are read from common runners', () => {
   assert.deepEqual(countTests('=== 12 passed, 3 skipped in 2s ==='), { passed: 12, failed: 0, skipped: 3 });
   assert.deepEqual(countTests('# tests 5\n# pass 4\n# fail 1\n# skipped 0'), { passed: 4, failed: 1, skipped: 0 });

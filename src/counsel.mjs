@@ -197,7 +197,9 @@ export async function diff({ repo = '.', task = 'default', goal = '', planText =
   const incrementalDiff = moved && commitOf(root, last.headSha) ? git(root, ['--literal-pathspecs', 'diff', last.headSha, head, '--', ...files], { allowFail: true }) : '';
   // One full review misses about half of what a second fresh look finds, so the first round of fixes gets one too.
   const secondLook = moved && last.fullAudits === 1 && last.verdict !== 'PASS';
-  const fullAudit = !last?.fullAuditSha || secondLook || changedLines(root, last.fullAuditSha, files) > FULL_AUDIT_AFTER_LINES;
+  // The saved reviews are worth nothing for commits before the point where they started.
+  const startsEarlier = !last?.from || ask(root, 'rev-list', '--count', `${from}..${last.from}`) !== '0';
+  const fullAudit = !last?.fullAuditSha || secondLook || startsEarlier || changedLines(root, last.fullAuditSha, files) > FULL_AUDIT_AFTER_LINES;
 
   // GitHub answers while the reviewer reads and is cut off after that, so it never adds waiting time. The next review sees what is new.
   const reviewing = new AbortController();
@@ -232,13 +234,13 @@ export async function diff({ repo = '.', task = 'default', goal = '', planText =
   const action = { PASS: 'proceed', CHANGES_NEEDED: 'revise' }[verdict] || 'verify_failed';
   const { summary = '', backend, latencyMs, fallbackFrom } = review;
   const thisRound = {
-    round, headSha: head, branch, files, fullAuditSha: fullAudit ? head : last.fullAuditSha, fullAudits: (last?.fullAudits || 0) + (fullAudit ? 1 : 0),
+    round, from, headSha: head, branch, files, fullAuditSha: fullAudit ? head : last.fullAuditSha, fullAudits: (last?.fullAudits || 0) + (fullAudit ? 1 : 0),
     verdict: review.verdict, summary, findings, rebuttal: rebuttal.trim(), backend, timestamp: new Date().toISOString(),
   };
   // What a later review builds on must have seen the whole branch.
   if (approves) writeJson(roundsPath, [...savedRounds.filter((r) => !priorRounds.includes(r)), ...[...priorRounds, thisRound].slice(-5)]);
   recordOutcome(
-    { hook: 'Review', task, prePr: true, action, backend, commit: head, missesCheckedAt, state, findings: findings.map(({ severity, category, file, line, title }) => ({ severity, category, file, line, title })) },
+    { hook: 'Review', task, prePr: approves, action, backend, commit: head, missesCheckedAt, state, findings: findings.map(({ severity, category, file, line, title }) => ({ severity, category, file, line, title })) },
     root,
   );
   const approved = action === 'proceed' && approve(backend);

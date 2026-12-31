@@ -71,7 +71,8 @@ export function recordOutcome(row, cwd, { homeDir } = {}) {
 /** Serious findings of the latest review, while the code is still exactly what was reviewed and nobody was reminded yet. */
 export function openFindings(cwd, options) {
   const rows = branchRows(cwd, options);
-  const last = rows.filter((row) => row.hook === 'Review').at(-1);
+  // A pass that read only part of the branch settles nothing.
+  const last = rows.filter((row) => row.hook === 'Review' && (row.prePr || row.action !== 'proceed')).at(-1);
   if (last?.action !== 'revise') return [];
   if (rows.some((row) => row.about === 'review findings' && row.remindedAt >= last.ts)) return [];
   const serious = (last.findings || []).filter((f) => f.severity !== 'minor');

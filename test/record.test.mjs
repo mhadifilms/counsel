@@ -67,6 +67,8 @@ test('findings left standing are pushed at the end of the turn, until the code c
   await stop(dir, DONE, { stop_hook_active: true }, never);
   assert.equal(openFindings(dir, opts)[0]?.title, 'Another one', 'a newer review is not hidden by the answer to an older reminder');
 
+  addToRecord({ hook: 'Review', repo: dir, branch: 'feature', action: 'proceed', prePr: false }, HOME);
+  assert.equal(openFindings(dir, opts).length, 1, 'a pass that read only a part settles nothing');
   writeFileSync(join(dir, 'a.js'), 'export const a = 3;\n');
   assert.deepEqual(openFindings(dir, opts), [], 'an uncommitted fix counts as a change');
   commit({}, 'fix');
