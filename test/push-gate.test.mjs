@@ -77,17 +77,31 @@ test('a forced push to a shared branch always waits for the owner', async () => 
   for (const flag of ['--force', '--force-with-lease']) assert.equal(await bash(dir, `git push ${flag} origin feature`), null, 'its own branch may be rewritten');
 });
 
+test('a push without a branch name goes where the Git settings say', async () => {
+  const { dir, git } = makeBranch();
+  await approve(dir);
+  git('branch', '-q', '--set-upstream-to=origin/main');
+  assert.match(await bash(dir, 'git push --force origin'), /force-pushes to main/);
+  git('config', 'push.default', 'current');
+  assert.equal(await bash(dir, 'git push --force origin'), null, 'its own branch');
+});
+
 test('a commit made on the same line, or a target nobody can know, is held back with a way out', async () => {
   const { dir } = makeBranch();
   await approve(dir);
   assert.match(await bash(dir, 'git commit -qm x --allow-empty && git push'), /`git commit` on the same line/);
   assert.match(await bash(dir, "bash -c 'git switch main' && git push"), /`git switch` on the same line/);
   assert.match(await bash(dir, 'git branch -f other main && git push origin other'), /`git branch` on the same line/);
-  assert.equal(await bash(dir, 'git branch --show-current && git push origin feature'), null);
+  assert.match(await bash(dir, 'git fetch origin +main:feature && git push origin feature'), /`git fetch` on the same line/);
+  assert.match(await bash(dir, 'git config remote.origin.push other && git push'), /`git config` on the same line/);
+  for (const first of ['git branch --show-current', 'git fetch origin main', 'git fetch origin +main:refs/remotes/origin/main', 'git config --get remote.origin.url', 'git config user.name me']) assert.equal(await bash(dir, `${first} && git push origin feature`), null, first);
+  assert.match(await bash(dir, 'git -c remote.origin.push=refs/heads/x:refs/heads/x push origin'), /`remote\.origin\.push=\S+` leaves it unclear/);
+  assert.equal(await bash(dir, 'git -c core.pager=cat push origin feature'), null);
   assert.match(await bash(dir, 'git push origin $B'), /`\$B` leaves it unclear/);
   assert.match(await bash(dir, 'git push --exec=x origin feature'), /`--exec=x` leaves it unclear/);
   assert.match(await bash(dir, 'gh pr create --unknown x --fill'), /`--unknown` leaves it unclear/);
   assert.match(await bash(dir, 'gh pr create -H "$B" --fill'), /`\$B` leaves it unclear/);
+  assert.equal(await bash(dir, 'gh pr create --base main --title "Merge `x` into main" --body "$B"'), null, 'only the branch names matter');
   assert.match(await bash(dir, 'cd "$X" && git push'), /git -C \/full\/path/);
   assert.match(await bash(dir, 'cd /nowhere && git push'), /no Git checkout/);
   assert.equal(await bash('/', `cd ${dir} && git push`), null);
@@ -141,6 +155,10 @@ test('a pull request must show the commit that was reviewed', async () => {
   assert.match(await bash(dir, 'gh pr create --head alice:feature'), /git fetch alice first/);
   git('update-ref', 'refs/remotes/alice/feature', 'main');
   assert.match(await bash(dir, 'gh pr create --head alice:feature'), /feature on alice is not the commit/);
+  assert.match(await tool(dir, 'mcp__github__create_pull_request', { owner: 'alice', repo: 'app', head: 'feature', base: 'main' }), /feature on alice is not the commit/, 'the branch of the repository that is named');
+  git('update-ref', 'refs/remotes/alice/feature', 'feature');
+  git('update-ref', 'refs/remotes/alice/main', git('commit-tree', '-m', 'old', 'main^{tree}'));
+  assert.equal(await bash(dir, 'gh pr create --head alice:feature --base main --fill'), null, 'the base is the one of the main repository, not of the fork');
 });
 
 test('a pull request into an older branch needs a review that starts there', async () => {
@@ -158,6 +176,7 @@ test('a pull request into an older branch needs a review that starts there', asy
   await approve(dir, { base: 'origin/release', runReviewer: reviewer(PASS, seen) });
   assert.equal(seen.question.fullAudit, true, 'the earlier review started later');
   assert.equal(await bash(dir, 'gh pr create -B release --fill'), null);
+  assert.match(await bash(dir, 'gh pr create -B older --fill'), /what older holds is not known here/);
 });
 
 test('generated files need no review, but only against the published main', async () => {

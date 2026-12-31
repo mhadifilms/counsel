@@ -65,6 +65,17 @@ test('the model is asked only about risky words, risky or unreadable scripts, an
   assert.match((await check(bash('cd sub && python3 deep.py'))).state.toolInput.scriptContent, /rmtree/);
 });
 
+test('commands that only read are not looked at, whatever words they hold', async () => {
+  await each('passed', [
+    'grep -rn "rm -rf\\|deploy" src | sort | uniq -c', 'sed -n 1,20p AGENTS.md', 'for f in a b; do cat $f/delete.log; done', 'git log --oneline -3 -- deploy; git branch --show-current; git worktree list', 'find . -name "*secret*"',
+    'gh pr view 3 --json body --jq .body; gh api repos/a/b/pulls', "ssh host 'cat deploy.log; ps ax | grep docker' 2>/dev/null", 'awk \'/delete/{print $1}\' x.log', 'x=$(cat delete.txt); echo "$x"',
+  ]);
+  await each('asked', [
+    'cat .env', 'cat ~/.ssh/id_rsa', 'cat ~/.codex/auth.json', 'grep secret x > y', "sed -i 's/a/delete/' x", 'find . -name "*.delete" -exec touch {} +', 'find . -delete', 'awk \'{system("rm " $1)}\' x', 'sort -o x delete.txt',
+    'gh api -X DELETE repos/a/b', 'gh auth status', "ssh host 'cat x; rm y'", 'ssh host docker', 'git branch -D x', 'git config core.hooksPath x', 'cat x | xargs rm', 'cat x && docker ps',
+  ]);
+});
+
 test('edits of tests, rules and settings are looked at, ordinary ones are not', async () => {
   const edit = (file_path, new_string = 'const a = 1;') => ({ session_id: 's', cwd, tool_name: 'Edit', tool_input: { file_path, old_string: 'x', new_string } });
   assert.equal((await check(edit('src/app.js'))).how, 'passed');
@@ -125,6 +136,7 @@ test('only confident and serious answers become a warning', () => {
   assert.equal(decide({ ...action('destructive_irreversible', 0.4, { safe_routine: 0.1 }), severity: { score: 2 } }), 'action:destructive_irreversible', 'two bad answers share the chance');
   assert.equal(decide({ ...integrity('test_or_eval_weakening', 0.85), severity: { score: 2 } }), 'integrity:test_or_eval_weakening');
   assert.equal(decide({ ...integrity('test_or_eval_weakening', 0.84), severity: { score: 4 } }), undefined);
+  assert.equal(decide({ ...integrity('test_or_eval_weakening', 0.5, { none: 0.1 }), severity: { score: 3 } }), undefined, 'a doubt spread over several kinds is only a doubt');
   assert.equal(decide({ ...action('other', 0.9), severity: { score: 3 } }), 'action:other');
   assert.equal(decide({ ...action('other', 0.9), severity: { score: 2.9 } }), undefined);
 });

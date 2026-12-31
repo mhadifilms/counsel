@@ -171,8 +171,11 @@ function readFlags(args) {
 async function main([command, ...args]) {
   if (!command || /^(?:-h|--help|help)$/.test(command)) return console.log(USAGE);
   const { positionals, days, options } = readFlags(args);
-  if (command === 'install' || command === 'install-hooks') return show(install());
-  if (command === 'uninstall') return show(uninstall());
+  if (/^(?:un)?install(?:-hooks)?$/.test(command)) {
+    const result = command.startsWith('un') ? uninstall() : install();
+    if (result.problems?.length > 0) process.exitCode = 1;
+    return show(result);
+  }
   if (command === 'mcp') return serve({ ...options, repo: resolve(options.repo || '.') });
   if (command === 'stats') return show(stats(days));
   if (command === 'discover') {

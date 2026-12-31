@@ -101,7 +101,8 @@ function lastInTranscript(file) {
   return '';
 }
 
-function startTurn(session, text) {
+function startTurn(session, request) {
+  const text = redactText(request); // before the cuts below, which could hide that something is a secret
   const goOn = text.length < 40; // "continue" keeps the goal and the failures it is about
   const failed = session.toolEvents.filter((e) => e.status === 'failed' || e.testCounts?.failed || e.testCounts?.skipped).slice(-5);
   return {
@@ -128,8 +129,9 @@ export function sessionFor(event, options) {
   // Antigravity has no prompt event. A delegated agent's task is not the owner speaking.
   if (event.toolCall) text = !event.rootConversationId || event.rootConversationId === event.conversationId ? antigravityText(event.lastUserInput) : '';
   else if (session.userMessages.length === 0) text = lastInTranscript(event.transcript_path || event.transcriptPath);
-  if (!text || session.userMessages.at(-1) === text.slice(0, 1500)) return session;
-  return changeSession(id, (now) => (now.userMessages.at(-1) === text.slice(0, 1500) ? now : startTurn(now, text)), options);
+  const known = (now) => now.userMessages.at(-1) === redactText(text).slice(0, 1500);
+  if (!text || known(session)) return session;
+  return changeSession(id, (now) => (known(now) ? now : startTurn(now, text)), options);
 }
 
 /** Pass, fail and skip counts printed by common test runners. */

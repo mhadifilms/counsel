@@ -12,6 +12,8 @@ import { gitCall } from './shell.mjs';
 
 const CLI = fileURLToPath(new URL('../bin/counsel.mjs', import.meta.url));
 const MOVES_BRANCH = new Set('commit switch checkout reset merge rebase cherry-pick revert pull am update-ref'.split(' '));
+/** Git settings that decide what a push sends, and where. */
+const SENDS = /^(?:push|remote|branch|url)\./i;
 const PROTECTED = /^(?:main|master|dev|prod|production)$/;
 /** Options that change nothing about what is sent. One that is not known here is not guessed at: see `unclear`. */
 const PUSH_PLAIN = /^(?:-[uqv46]+|--(?:set-upstream|quiet|verbose|(?:no-)?(?:progress|verify|thin|follow-tags|atomic|force-if-includes)|porcelain|ipv[46]|(?:push-option|signed)=.*))$/;
@@ -22,8 +24,8 @@ const ask = (dir, ...args) => git(dir, args, { allowFail: true, timeoutMs: 5000 
 const commitOf = (dir, ref) => ask(dir, 'rev-parse', '--verify', '--quiet', '--end-of-options', `${ref}^{commit}`);
 const samePlace = (url) => url.toLowerCase().replace(/^\w+:\/\//, '').replace(/^[^@/]*@/, '').replace(':', '/').replace(/\.git\/?$/, '');
 
-function readPush({ args, dir }, unsure) {
-  const push = { what: 'git push', dir };
+function readPush({ args, dir, settings }, unsure) {
+  const push = { what: 'git push', dir, unclear: settings.find((s) => SENDS.test(s)) };
   const rest = [];
   let harmless = false;
   let onlyTags = false;
@@ -55,11 +57,19 @@ function readPullRequest({ words, unsure, cwd }) {
       const value = attached ?? joined ?? words[(i += 1)];
       const field = { '-H': 'head', '--head': 'head', '-R': 'repo', '--repo': 'repo', '-B': 'base', '--base': 'base' }[short || long];
       if (field) pr[field] = value;
-      if (field && unsure.some((word) => word.endsWith(value))) pr.unclear = value;
+      if (field && unsure.includes(words[i])) pr.unclear = value;
     } else if (words[i].startsWith('-') && !PR_PLAIN.test(words[i])) pr.unclear = words[i];
   }
   return pr;
 }
+
+/** Whether a Git command can change what a push after it sends. */
+const changesWhatIsSent = ({ name, args }) =>
+  MOVES_BRANCH.has(name) ||
+  (name === 'branch' && args.some((a) => /^-(?:[fmMcC]|-(?:force|move|copy)$)/.test(a))) ||
+  (name === 'config' && args.some((a) => SENDS.test(a)) && !args.some((a) => /^(?:get|list|--get.*|--list|-l)$/.test(a))) ||
+  // "git fetch origin main" only updates what is known of the remote. "a:b" writes the local branch b.
+  (name === 'fetch' && args.some((a) => /^\+?[^:@]+:(?!\/\/|refs\/remotes\/)[^:]+$/.test(a)));
 
 /** The pushes and new pull requests in a list of shell commands. */
 export function publications(commands) {
@@ -67,7 +77,7 @@ export function publications(commands) {
   let after = null;
   for (const command of commands) {
     const call = gitCall(command);
-    if (call && (MOVES_BRANCH.has(call.name) || (call.name === 'branch' && call.args.some((a) => /^-(?:[fmMcC]|-(?:force|move|copy)$)/.test(a))))) after = call.name;
+    if (call && changesWhatIsSent(call)) after = call.name;
     const publication = call?.name === 'push' ? readPush(call, command.unsure) : readPullRequest(command);
     if (publication) found.push({ ...publication, after });
   }
@@ -99,7 +109,7 @@ const sendsAll = (root, { all, refs }, remote) =>
 
 /** What a push sends: [{ ref, to, force }]. */
 function pushedRefs(root, { refs: named, force }, branch) {
-  const upstream = ask(root, 'config', '--get', `branch.${branch}.merge`) || branch;
+  const upstream = (ask(root, 'config', '--get', 'push.default') !== 'current' && ask(root, 'config', '--get', `branch.${branch}.merge`)) || branch;
   return (named.length > 0 ? named : [`HEAD:${upstream}`])
     .filter((ref) => ref !== 'tag')
     .map((ref) => {
@@ -127,39 +137,46 @@ export function holdBack(pub) {
   const branch = ask(root, 'rev-parse', '--abbrev-ref', 'HEAD');
   const setting = (...names) => names.map((name) => ask(root, 'config', '--get', name)).find(Boolean);
   let remote = pub.remote || setting(`branch.${branch}.pushRemote`, 'remote.pushDefault', `branch.${branch}.remote`) || 'origin';
-  if (pub.after) return stop(`\`git ${pub.after}\` on the same line changes the commit first. Finish that, have the new commit reviewed, then publish it with its own command.`);
+  if (pub.after) return stop(`\`git ${pub.after}\` on the same line can change what is sent. Finish that, have the new commit reviewed, then publish it with its own command.`);
   if (pub.unclear) return stop(`\`${pub.unclear}\` leaves it unclear what is sent. Write it plainly, for example: ${pub.pr ? 'gh pr create --head my-branch --fill' : 'git push origin my-branch'}`);
   // Without a branch name, the ones set for this remote are sent.
   const refs = pub.refs?.length === 0 ? ask(root, 'config', '--get-all', `remote.${remote}.push`).split('\n').filter(Boolean) : pub.refs;
   if (!pub.pr && sendsAll(root, { ...pub, refs }, remote)) return stop('it sends every branch. Push one reviewed branch at a time.');
 
-  const onRemote = (name) => commitOf(root, `refs/remotes/${remote}/${name}`);
+  const onRemote = (name, on = remote) => commitOf(root, `refs/remotes/${on}/${name}`);
+  const defaultBase = resolveDefaultBaseRef(root);
   let sends;
+  let target = null;
   if (pub.pr) {
     const remotes = ask(root, 'config', '--get-regexp', '^remote\\..*\\.(push)?url$').split('\n').map((line) => {
       const [key, url = ''] = line.split(' ');
       return { name: key.split('.').slice(1, -1).join('.'), url: `/${samePlace(url)}` };
     });
-    if (pub.repo && !remotes.some(({ url }) => url.endsWith(`/${samePlace(pub.repo)}`))) return stop(`${root} has no remote for ${pub.repo}. Open it from a checkout of that repository.`);
+    const named = pub.repo && remotes.find(({ url }) => url.endsWith(`/${samePlace(pub.repo)}`));
+    if (pub.repo && !named) return stop(`${root} has no remote for ${pub.repo}. Open it from a checkout of that repository.`);
     const [, owner, head] = /^(?:([^:]*):)?(.*)$/.exec(pub.head || branch);
     if (owner) {
       const fork = remotes.find(({ url }) => url.split('/').at(-2) === owner.toLowerCase());
       if (!fork) return stop(`${root} has no remote of ${owner}, so what ${pub.head} holds is not known. Open it from a checkout that has it.`);
       remote = fork.name;
-    }
+    } else if (named && pub.head) remote = named.name;
     if (owner && !onRemote(head)) return stop(`what ${pub.head} holds is not known here. Run git fetch ${remote} first.`);
     const sha = commitOf(root, head) || onRemote(head);
     if (sha && onRemote(head) && onRemote(head) !== sha) return stop(`${head} on ${remote} is not the commit you have here. Push first, then open the pull request.`);
     sends = [{ ref: head, sha }];
+    // A pull request into another branch than the default one can show more than was reviewed.
+    const into = named?.name || 'origin';
+    if (pub.base && onRemote(pub.base, into)) target = `${into}/${pub.base}`;
+    else if (pub.base && defaultBase?.split('/').slice(1).join('/') !== pub.base && defaultBase !== pub.base) {
+      return stop(`what ${pub.base} holds is not known here. Run git fetch ${into} ${pub.base}:refs/remotes/${into}/${pub.base} first.`);
+    }
   } else {
     sends = pushedRefs(root, { ...pub, refs }, branch).map((s) => ({ ...s, sha: commitOf(root, s.ref) }));
     const forced = sends.find((s) => s.force && PROTECTED.test(s.to));
     if (forced) return stop(`it force-pushes to ${forced.to}, which rewrites history others rely on. Ask the owner.`);
   }
 
-  // A pull request into another branch than the default one can show more than was reviewed.
-  const target = pub.base && onRemote(pub.base) ? `${remote}/${pub.base}` : null;
-  const base = target || resolveDefaultBaseRef(root);
+  const base = target || defaultBase;
   const approved = readApprovedHead(root);
   // A remote can push to another place than it fetches from. Then its branches here say nothing about the target.
   const [fetches, pushes] = [[], ['--push']].map((flag) => ask(root, 'remote', 'get-url', '--all', ...flag, remote).split('\n').map(samePlace).join());

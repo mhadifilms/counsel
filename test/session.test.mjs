@@ -32,6 +32,12 @@ test('a short follow-up keeps the goal and the failures it is about, a new reque
   assert.deepEqual([now.sessionGoal, now.toolEvents.length, now.userMessages.length], ['now write the release notes for the next version', 0, 3]);
 });
 
+test('a secret in a long request does not survive the cut', () => {
+  const secret = 'API_TOKEN=q7Zp2Lx9Wv4Kd8Rt';
+  prompt('cut', `${'x '.repeat(740)}${secret} please use this`);
+  assert.doesNotMatch(JSON.stringify(readSession('cut', opts)), /q7Zp/);
+});
+
 test('without a prompt event the request comes from the transcript', () => {
   const dir = folder();
   const rows = (...list) => list.map((row) => (typeof row === 'string' ? row : JSON.stringify(row))).join('\n');

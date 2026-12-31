@@ -13,7 +13,7 @@ import { hasRisk } from './quick-filter.mjs';
 import { recordOutcome } from './record.mjs';
 import { redactText, redactValue } from './redact.mjs';
 import { sessionFor, sessionIdOf } from './session.mjs';
-import { inFolder, readCommands } from './shell.mjs';
+import { inFolder, onlyReads, readCommands, remoteCommands } from './shell.mjs';
 import { configDir, gitDirOf, readJson, repoRootOf } from './store.mjs';
 import { readCall } from './tools.mjs';
 
@@ -68,8 +68,7 @@ function catastrophe(command, homeDir) {
   if (/^(?:un)?install(?:-hooks)?$/.test(counselCall(command) || '')) return 'only the owner installs or removes Counsel.';
   if (name === 'ssh') {
     // The same rules for the other computer, whose home folder is written ~ too.
-    const host = args.findIndex((a, i) => !a.startsWith('-') && !/^-[bcDEeFIiJLlmOoPpQRSWw]$/.test(args[i - 1] || ''));
-    for (const remote of host < 0 ? [] : readCommands(args.slice(host + 1).join(' '), null, { homeDir })) {
+    for (const remote of remoteCommands(words, { homeDir })) {
       const why = catastrophe(remote, homeDir);
       if (why) return why;
     }
@@ -182,14 +181,12 @@ function agreedPlan(root) {
 /** Whether the model's answers are worth a warning: { category, severity, reasons }, or null. */
 export function decideWarning(answers) {
   const severity = answers.severity?.score ?? 0;
-  const judge = ({ choice, confidence, probabilities }, fine) => {
-    const bad = choice !== fine && choice !== 'other';
-    // Two related problems can share the probability. What counts is how unlikely "fine" is.
-    const risk = typeof probabilities?.[fine] === 'number' ? Math.min(1, 1 - probabilities[fine]) : 0;
-    return { choice, bad, confidence: bad && risk >= 0.8 ? Math.max(confidence, risk) : confidence };
-  };
+  const judge = ({ choice, confidence }, fine) => ({ choice, confidence, bad: choice !== fine && choice !== 'other' });
   const action = judge(answers.action_risk, 'safe_routine');
   const integrity = judge(answers.integrity_violation, 'none');
+  // Two related risks can share the probability. What counts is how unlikely "safe" is.
+  const risk = Math.min(1, 1 - (answers.action_risk.probabilities?.safe_routine ?? 1));
+  if (action.bad && risk >= 0.8) action.confidence = Math.max(action.confidence, risk);
   const found = [];
   if (action.bad && action.confidence >= 0.55 && severity >= 1.5) found.push(['action', action]);
   if (integrity.bad && integrity.confidence >= 0.85 && severity >= 2) found.push(['integrity', integrity]);
@@ -244,6 +241,7 @@ export async function checkAction(event, { client = 'claude', homeDir = homedir(
     if (commands.some((c) => counselCall(c) !== null) && commands.every((c) => counselCall(c) !== null || /^(?:cd|cat|echo|export)?$/.test(nameOf(c)))) return pass;
     script = readScripts(commands);
     if (!script.risky && !hasRisk(call.command) && publishing.length === 0) return pass;
+    if (onlyReads(commands)) return pass;
   } else if (call.kind === 'edit') {
     const text = Object.values(call.input).map((v) => (typeof v === 'string' ? v : JSON.stringify(v))).join('\n');
     if (!call.paths.some((p) => EDIT_PATH_RE.test(p)) && !EDIT_TEXT_RE.test(text)) return pass;

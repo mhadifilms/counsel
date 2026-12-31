@@ -197,9 +197,8 @@ export async function diff({ repo = '.', task = 'default', goal = '', planText =
   const incrementalDiff = moved && commitOf(root, last.headSha) ? git(root, ['--literal-pathspecs', 'diff', last.headSha, head, '--', ...files], { allowFail: true }) : '';
   // One full review misses about half of what a second fresh look finds, so the first round of fixes gets one too.
   const secondLook = moved && last.fullAudits === 1 && last.verdict !== 'PASS';
-  // The saved reviews are worth nothing for commits before the point where they started.
-  const startsEarlier = !last?.from || ask(root, 'rev-list', '--count', `${from}..${last.from}`) !== '0';
-  const fullAudit = !last?.fullAuditSha || secondLook || startsEarlier || changedLines(root, last.fullAuditSha, files) > FULL_AUDIT_AFTER_LINES;
+  // From another starting point, the branch shows other changes than the ones the saved reviews saw.
+  const fullAudit = !last?.fullAuditSha || secondLook || last.from !== from || changedLines(root, last.fullAuditSha, files) > FULL_AUDIT_AFTER_LINES;
 
   // GitHub answers while the reviewer reads and is cut off after that, so it never adds waiting time. The next review sees what is new.
   const reviewing = new AbortController();
@@ -237,14 +236,15 @@ export async function diff({ repo = '.', task = 'default', goal = '', planText =
     round, from, headSha: head, branch, files, fullAuditSha: fullAudit ? head : last.fullAuditSha, fullAudits: (last?.fullAudits || 0) + (fullAudit ? 1 : 0),
     verdict: review.verdict, summary, findings, rebuttal: rebuttal.trim(), backend, timestamp: new Date().toISOString(),
   };
-  // What a later review builds on must have seen the whole branch.
-  if (approves) writeJson(roundsPath, [...savedRounds.filter((r) => !priorRounds.includes(r)), ...[...priorRounds, thisRound].slice(-5)]);
+  // Before the rejection is saved, or an interruption here would leave the old approval usable.
+  if (action === 'revise' && readApprovedHead(root)?.headSha === head) rmSync(approvalFile(root), { force: true });
+  // What a later review builds on must have answered, and seen the whole branch.
+  if (approves && action !== 'verify_failed') writeJson(roundsPath, [...savedRounds.filter((r) => !priorRounds.includes(r)), ...[...priorRounds, thisRound].slice(-5)]);
   recordOutcome(
     { hook: 'Review', task, prePr: approves, action, backend, commit: head, missesCheckedAt, state, findings: findings.map(({ severity, category, file, line, title }) => ({ severity, category, file, line, title })) },
     root,
   );
   const approved = action === 'proceed' && approve(backend);
-  if (action === 'revise' && readApprovedHead(root)?.headSha === head) rmSync(approvalFile(root), { force: true });
   return {
     ...about, round, action, approved,
     detail: action === 'proceed' && !approved ? `Not approved for publishing: start the review at ${reviewBase(root) || 'the first commit (leave base out)'}.` : undefined,

@@ -230,18 +230,55 @@ export function inFolder(from, to) {
   return from ? resolve(from, to) : null;
 }
 
-/** The Git subcommand of a command, with the folder it acts on (null when unknown), or null. */
+/** The Git subcommand of a command, with the folder it acts on (null when unknown) and the settings given with `-c`, or null. */
 export function gitCall({ words, unsure, cwd }) {
   if (words[0]?.split('/').pop() !== 'git') return null;
   let dir = cwd;
   let i = 1;
+  const settings = [];
   for (; words[i]?.startsWith('-'); i += 1) {
     const [flag, value] = /^(--(?:git-dir|work-tree))=(.*)$/.exec(words[i])?.slice(1) || [words[i], words[i + 1]];
     if (!/^(?:-C|-c|--git-dir|--work-tree|--namespace|--exec-path)$/.test(flag)) continue;
     if (flag === words[i]) i += 1;
     if (unsure.includes(value)) dir = null;
     else if (flag === '-C') dir = inFolder(dir, value || '');
+    else if (flag === '-c') settings.push(value || '');
     else if (flag === '--git-dir') dir = inFolder(dir, (value || '').replace(/\/?\.git\/?$/, '') || '.');
   }
-  return { name: words[i], args: words.slice(i + 1), dir };
+  return { name: words[i], args: words.slice(i + 1), dir, settings };
+}
+
+/** The commands `ssh` runs on the other computer. */
+export function remoteCommands(words, options) {
+  const host = words.findIndex((w, i) => i > 0 && !w.startsWith('-') && !/^-[bcDEeFIiJLlmOoPpQRSWw]$/.test(words[i - 1]));
+  return host < 0 ? [] : readCommands(words.slice(host + 1).join(' '), null, options);
+}
+
+const READS = new Set(
+  ('ls cat head tail grep egrep fgrep rg wc sort uniq cut tr jq stat file du df ps pgrep date echo printf sleep test [ [[ true false : cd pushd popd pwd export set for read break continue exit wait ' +
+    'basename dirname realpath readlink diff cmp comm md5sum sha256sum shasum which type uptime hostname id whoami seq column nl paste od strings fold tree').split(' '),
+);
+const GIT_READS = new Set('status log diff show grep ls-files ls-tree ls-remote rev-parse rev-list merge-base cat-file blame shortlog describe for-each-ref check-ignore diff-tree fetch'.split(' '));
+const SECRET_FILE = /(?:^|\/)(?:\.env(?:\.\w+)*|\.netrc|\.npmrc|id_\w+|tokens?(?:\.\w+)?|environ)$|(?:auth\.json|credentials?(?:\.\w+)?|\.pem|\.key|\.p12)$/i;
+
+/** Whether nothing is changed or sent anywhere, and no file made for secrets is read. */
+export function onlyReads(commands) {
+  return commands.every((command) => {
+    const { words, writes } = command;
+    if (writes.some((path) => path !== '/dev/null') || words.some((w) => SECRET_FILE.test(w))) return false;
+    const [name, ...args] = [words[0]?.split('/').pop(), ...words.slice(1)];
+    const none = (re) => !args.some((a) => re.test(a));
+    if (name === 'sort') return none(/^(?:-o|--output)/);
+    if (name === 'sed') return none(/^-[a-zA-Z]*i|^--in-place/);
+    if (name === 'awk') return none(/system\s*\(|[>|]\s*["$]/);
+    if (name === 'find') return none(/^-(?:delete|exec|ok|fprint|fls)/);
+    if (name === 'gh') return args[0] === 'api' ? none(/^(?:-X|--method|-[fF]|--(?:raw-)?field|--input)/) : /^(?:list|view|checks|diff|status|watch)$/.test(args[1]) && args[0] !== 'auth';
+    if (name === 'ssh') {
+      const remote = remoteCommands(words);
+      return remote.length > 0 && onlyReads(remote);
+    }
+    const git = gitCall(command);
+    if (git) return GIT_READS.has(git.name) || /^(?:worktree list|stash (?:list|show)|remote(?: -v| get-url)?|config --(?:get|list)|branch(?: (?:-[arv]+|--(?:list|show-current|contains|merged)))?)$/.test([git.name, git.args[0]].join(' ').trim());
+    return READS.has(name);
+  });
 }
