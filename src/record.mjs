@@ -7,14 +7,14 @@ import { closeSync, existsSync, fstatSync, openSync, readFileSync, readSync, sta
 import { homedir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { git } from './discover.mjs';
-import { appendAuditRecord, getRecordPath, resolveGitDir, resolveRepoRoot } from './guard-config.mjs';
-import { sha256 } from './jev.mjs';
+import { redactValue } from './redact.mjs';
+import { addToRecord, gitDirOf, parseRows, recordPath, repoRootOf, sha256 } from './store.mjs';
 
 const TAIL_BYTES = 1024 * 1024;
 
 /** The Git folder a checkout shares with all its worktrees. */
 export function resolveCommonDir(cwd) {
-  const gitDir = resolveGitDir(resolveRepoRoot(cwd));
+  const gitDir = gitDirOf(repoRootOf(cwd));
   if (!gitDir) return null;
   const file = join(gitDir, 'commondir');
   return existsSync(file) ? resolve(gitDir, readFileSync(file, 'utf8').trim()) : gitDir;
@@ -23,7 +23,7 @@ export function resolveCommonDir(cwd) {
 /** Repository and branch of a folder, read from Git's own files so a hook starts no process. */
 export function whereIs(cwd) {
   try {
-    const gitDir = resolveGitDir(resolveRepoRoot(cwd));
+    const gitDir = gitDirOf(repoRootOf(cwd));
     const common = resolveCommonDir(cwd);
     if (!common) return null;
     const head = readFileSync(join(gitDir, 'HEAD'), 'utf8').trim();
@@ -44,26 +44,16 @@ export function workState(root) {
 }
 
 /** Rows about this repository, oldest first. Unless asked for all, reads only the end of the file, so a hook stays fast. */
-export function repoRows(cwd, { homeDir = homedir(), env = process.env, all = false } = {}) {
+export function repoRows(cwd, { homeDir = homedir(), all = false } = {}) {
   const here = whereIs(cwd);
-  const file = getRecordPath(homeDir, env);
+  const file = recordPath(homeDir);
   if (!here || !existsSync(file)) return [];
   const fd = openSync(file, 'r');
   try {
     const { size } = fstatSync(fd);
     const buf = Buffer.alloc(all ? size : Math.min(size, TAIL_BYTES));
     readSync(fd, buf, 0, buf.length, size - buf.length);
-    return buf
-      .toString('utf8')
-      .split('\n')
-      .flatMap((line) => {
-        try {
-          const row = JSON.parse(line);
-          return row.repo === here.repo ? [row] : [];
-        } catch {
-          return [];
-        }
-      });
+    return parseRows(buf.toString('utf8')).filter((row) => row.repo === here.repo);
   } finally {
     closeSync(fd);
   }
@@ -74,8 +64,8 @@ function branchRows(cwd, options) {
   return repoRows(cwd, options).filter((row) => row.branch === branch);
 }
 
-export function recordOutcome(row, cwd, options) {
-  return appendAuditRecord({ ...row, ...whereIs(cwd) }, options);
+export function recordOutcome(row, cwd, { homeDir } = {}) {
+  return addToRecord(redactValue({ ...row, ...whereIs(cwd) }), homeDir);
 }
 
 /** Serious findings of the latest review, while the code is still exactly what was reviewed and nobody was reminded yet. */
@@ -85,15 +75,15 @@ export function openFindings(cwd, options) {
   if (last?.action !== 'revise') return [];
   if (rows.some((row) => row.about === 'review findings' && row.remindedAt >= last.ts)) return [];
   const serious = (last.findings || []).filter((f) => f.severity !== 'minor');
-  return serious.length > 0 && last.state === workState(resolveRepoRoot(cwd)) ? serious : [];
+  return serious.length > 0 && last.state === workState(repoRootOf(cwd)) ? serious : [];
 }
 
 /** What the live checks flagged on this branch, for the reviewer to confirm in the final code. */
 export function liveFlags(cwd, options) {
   const seen = new Map();
   for (const row of branchRows(cwd, options)) {
-    if (row.hook !== 'PreToolUse' || row.by === 'accountability_lock') continue;
-    const flag = { what: row.category || row.rule, target: row.target || row.tool, stopped: row.verdict === 'deny' && row.enforced === true };
+    if (row.hook !== 'PreToolUse') continue;
+    const flag = { what: row.category || row.rule, target: row.target || row.tool, stopped: row.verdict === 'deny' };
     seen.set(`${flag.what} ${flag.target}`, flag);
   }
   return [...seen.values()].slice(-8);

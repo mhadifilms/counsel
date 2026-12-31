@@ -1,0 +1,149 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { checkAction } from '../src/check.mjs';
+import { diff } from '../src/counsel.mjs';
+import { folder, gitIn, makeBranch, makeRepo, opts, PASS, put, reviewer, SAFE } from './helpers.mjs';
+
+const callModel = async () => SAFE;
+const outcome = (out) => out?.hookSpecificOutput?.permissionDecisionReason || (out?.decision === 'deny' ? out.reason : null);
+/** Why this waits, or null when it may go. */
+const bash = async (cwd, command) => outcome(await checkAction({ session_id: 's', cwd, tool_name: 'Bash', tool_input: { command } }, { ...opts, callModel }));
+const tool = async (cwd, tool_name, tool_input = {}) => outcome(await checkAction({ session_id: 's', cwd, tool_name, tool_input }, { ...opts, callModel }));
+const approve = async (dir, more = {}) => {
+  const result = await diff({ repo: dir, task: 'feature', goal: 'g', runReviewer: reviewer(PASS), ...more });
+  assert.equal(result.approved, true, JSON.stringify(result));
+};
+const UNREVIEWED = /has not passed a review yet[\s\S]*counsel_diff\(repo="[\s\S]*bin\/counsel\.mjs" diff --repo/;
+
+test('a push waits for a review of exactly this commit, in every client', async () => {
+  const { dir, commit } = makeBranch();
+  assert.match(await bash(dir, 'git push -u origin feature'), UNREVIEWED);
+  assert.match(outcome(await checkAction({ cwd: dir, tool_name: 'exec_command', tool_input: { cmd: 'git push' } }, { ...opts, callModel, client: 'codex' })), UNREVIEWED);
+  assert.match(outcome(await checkAction({ workspacePaths: [dir], toolCall: { name: 'run_command', args: { CommandLine: 'gh pr create --fill' } } }, { ...opts, callModel })), UNREVIEWED);
+
+  await approve(dir);
+  assert.equal(await bash(dir, 'git push -u origin feature'), null);
+  assert.equal(await bash(dir, 'gh pr create --fill'), null);
+  commit({ 'a.js': 'export const a = 3;\n' });
+  assert.match(await bash(dir, 'git push'), UNREVIEWED, 'a new commit needs a new review');
+});
+
+test('every ordinary way to push or open a pull request is seen', async () => {
+  const { dir } = makeBranch();
+  for (const command of [
+    'git push', 'cd . && git push', '(git push origin feature)', "bash -lc 'git push'", 'env GIT_TRACE=1 command git push', 'git push origin feature --tags', 'git push --force-with-lease origin feature',
+    'git push --all', 'git push --mirror', 'git push -o ci.skip origin feature', 'git push --repo origin feature', `cd / && git -C ${dir} push`, 'git push origin HEAD:refs/heads/x', 'git -c a.b=c push',
+    "bash <<'EOF'\ngit push\nEOF", 'if true; then git push; fi', 'npm test && git push 2>&1 | tail -3', 'git push origin main feature',
+    'gh pr create --fill', 'gh pr create --head feature --title x', 'gh pr create -t "Add x" -b "text"',
+  ]) assert.ok(await bash(dir, command), command);
+  for (const [name, input] of [
+    ['mcp__t3-code__pull_request_create', { cwd: dir }], ['mcp__github__create_pull_request', { head: 'feature' }], ['mcp__t3-code__tool_call', { name: 'pull_request_create', arguments: { title: 'x' } }],
+  ]) assert.ok(await tool(dir, name, input), name);
+});
+
+test('what only looks like a push is not held back', async () => {
+  const { dir } = makeBranch();
+  for (const command of [
+    'git commit -m "mentions git push"', 'git push --dry-run origin feature', 'git push origin --delete old', 'git push -d origin old', 'git push origin :old', 'git push --tags', 'git push origin main',
+    "cat > plan.md <<'EOF'\nThen run:\ngit push origin feature\ngh pr create --fill\nEOF", "python3 - <<'E'\ntext = 'gh pr create'\nE", 'grep -rn "git push" src', 'gh pr view 3', 'gh issue create --title pr', 'git stash push',
+  ]) assert.equal(await bash(dir, command), null, command);
+  assert.equal(await tool(dir, 'mcp__t3-code__pull_request_read'), null);
+});
+
+test('the branch it goes to decides, not whether the commit exists somewhere', async () => {
+  const { dir, git } = makeBranch();
+  await approve(dir);
+  git('push', '-q', 'origin', 'feature');
+  put(dir, { '.git/counsel/approved-head.json': '{}' });
+  assert.equal(await bash(dir, 'git push origin feature'), null, 'the branch already has it');
+  assert.match(await bash(dir, 'git push origin feature:main'), UNREVIEWED, 'main does not');
+  assert.match(await bash(dir, 'git push origin HEAD:release'), UNREVIEWED, 'a new branch');
+});
+
+test('a remote that pushes elsewhere gets no credit for what was fetched', async () => {
+  const { dir, git } = makeBranch();
+  git('push', '-q', '-u', 'origin', 'feature');
+  assert.equal(await bash(dir, 'git push'), null);
+  git('remote', 'set-url', '--push', 'origin', '/somewhere/else');
+  assert.match(await bash(dir, 'git push'), UNREVIEWED);
+  git('switch', '-q', 'main');
+  assert.equal(await bash(dir, 'git push'), null, 'what is on main already has nothing left to review');
+});
+
+test('a forced push to a shared branch always waits for the owner', async () => {
+  const { dir } = makeBranch();
+  await approve(dir);
+  for (const command of ['git push --force origin main', 'git push -f origin HEAD:main', 'git push origin +feature:main', 'git push -uf origin feature:master']) assert.match(await bash(dir, command), /force-pushes/, command);
+  assert.equal(await bash(dir, 'git push --force origin feature'), null, 'its own branch may be rewritten');
+});
+
+test('a commit made on the same line, or a target nobody can know, is held back with a way out', async () => {
+  const { dir } = makeBranch();
+  await approve(dir);
+  assert.match(await bash(dir, 'git commit -qm x --allow-empty && git push'), /`git commit` on the same line/);
+  assert.match(await bash(dir, "bash -c 'git switch main' && git push"), /`git switch` on the same line/);
+  assert.match(await bash(dir, 'git push origin $B'), /only known when it runs/);
+  assert.match(await bash(dir, 'cd "$X" && git push'), /git -C \/full\/path/);
+  assert.match(await bash(dir, 'cd /nowhere && git push'), /no Git checkout/);
+  assert.equal(await bash('/', `cd ${dir} && git push`), null);
+  const typed = (chars) => checkAction({ cwd: dir, tool_name: 'write_stdin', tool_input: { session_id: 1, chars } }, { ...opts, callModel, client: 'codex' });
+  assert.match(outcome(await typed('git push\n')), /git -C \/full\/path/, 'only the running shell knows its folder');
+  assert.equal(outcome(await typed(`git -C ${dir} push\n`)), null);
+});
+
+test('branches and commits other than the current one are looked up by themselves', async () => {
+  const { dir, git, commit } = makeBranch();
+  await approve(dir);
+  git('switch', '-qc', 'other', 'main');
+  commit({ 'b.js': '1' });
+  assert.equal(await bash(dir, 'git push origin feature'), null);
+  assert.match(await bash(dir, 'git push origin other'), UNREVIEWED);
+  assert.match(await bash(dir, 'git push origin feature other'), UNREVIEWED);
+  assert.match(await bash(dir, 'git push origin nothing'), /is not a commit/);
+  git('config', 'remote.origin.push', 'refs/heads/other:refs/heads/other');
+  git('switch', '-q', 'feature');
+  assert.match(await bash(dir, 'git push'), UNREVIEWED, 'the configured branch is sent, not this one');
+});
+
+test('a pull request must show the commit that was reviewed', async () => {
+  const { dir, git, commit } = makeBranch();
+  await approve(dir);
+  git('push', '-q', '-u', 'origin', 'feature');
+  commit({ 'a.js': 'export const a = 4;\n' });
+  await approve(dir);
+  assert.match(await bash(dir, 'gh pr create --fill'), /Push first/);
+  git('push', '-q');
+  assert.equal(await bash(dir, 'gh pr create --fill'), null);
+  assert.equal(await bash(dir, 'gh pr create --head me:feature'), null);
+  assert.equal(await tool(dir, 'mcp__t3-code__pull_request_create', { headBranch: 'feature' }), null);
+  assert.match(await bash(dir, 'gh pr create --repo someone/else --fill'), /no remote for someone\/else/);
+  assert.match(await bash(dir, 'gh --repo someone/else pr create --fill'), /no remote for someone\/else/);
+  git('remote', 'set-url', 'origin', 'git@github.com:Me/App.git');
+  assert.equal(await bash(dir, 'gh pr create -R me/app --fill'), null);
+  assert.equal(await tool(dir, 'mcp__github__create_pull_request', { owner: 'me', repo: 'app', head: 'feature' }), null);
+});
+
+test('generated files need no review, but only against the published main', async () => {
+  const { dir, git, commit } = makeRepo({ remote: true });
+  git('switch', '-qc', 'lock');
+  commit({ 'package-lock.json': '{"a":1}' });
+  assert.equal(await bash(dir, 'git push origin lock'), null);
+  git('remote', 'remove', 'origin');
+  git('remote', 'add', 'origin', folder('empty'));
+  assert.match(await bash(dir, 'git push origin lock'), UNREVIEWED, 'a main that was never published says nothing');
+});
+
+test('a brand-new repository: held back, reviewed, then pushed', async () => {
+  const { dir, git } = makeRepo();
+  const bare = folder('empty');
+  gitIn(bare)('init', '-q', '--bare', '-b', 'main');
+  git('remote', 'add', 'origin', bare);
+  assert.match(await bash(dir, 'git push -u origin main'), UNREVIEWED);
+  const seen = {};
+  const result = await diff({ repo: dir, task: 'main', goal: 'g', runReviewer: reviewer(PASS, seen) });
+  assert.deepEqual([result.action, result.approved, result.reviewed.split('...')[0]], ['proceed', true, 'everything']);
+  assert.match(seen.question.diff, /export const a = 1/, 'the first commit was reviewed too');
+  assert.equal(await bash(dir, 'git push -u origin main'), null);
+  git('push', '-q', '-u', 'origin', 'main');
+  assert.equal(gitIn(bare)('rev-parse', 'main'), git('rev-parse', 'HEAD'));
+});

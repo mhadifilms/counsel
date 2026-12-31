@@ -23,13 +23,11 @@ priv enum Unsure { No }
 
 priv struct Event {
     command: str = ""
-    session: str = ""
-    cwd: str = ""
     has_command: bool = false
     is_bash: bool = false
 }
 
-/// Reads the five fields the decision needs. A repeated, escaped or unexpected field is left to Node.
+/// Reads the three fields the decision needs. A repeated, escaped or unexpected field is left to Node.
 priv fn read_event(raw: [u8]) -> Event fails { std.json.Bad, Unsure } {
     let ev = Event {}
     let top = std.json.Cursor.new(raw)
@@ -43,14 +41,8 @@ priv fn read_event(raw: [u8]) -> Event fails { std.json.Bad, Unsure } {
         if std.bytes.eq(f.key_raw, "tool_name") {
             bit = 1
             ev.is_bash = std.bytes.eq(f.value.as_str()?, "Bash")
-        } else if std.bytes.eq(f.key_raw, "session_id") {
-            bit = 2
-            ev.session = f.value.as_str()?
-        } else if std.bytes.eq(f.key_raw, "cwd") {
-            bit = 4
-            ev.cwd = f.value.as_str()?
         } else if std.bytes.eq(f.key_raw, "tool_input") {
-            bit = 8
+            bit = 2
             let input = f.value
             if input.kind()? != .Object { fail .No }
             while input.next_field()? is .Some(g) {
@@ -70,7 +62,7 @@ priv fn read_event(raw: [u8]) -> Event fails { std.json.Bad, Unsure } {
 }
 
 priv fn can_skip(raw: [u8], event_name: str, rules_dir: str) -> bool
-    needs { std.sys.Fs, std.sys.Env }
+    needs { std.sys.Fs }
     fails { std.json.Bad, Unsure, std.sys.IoError }
 {
     let before = event_name == "PreToolUse"
@@ -79,7 +71,6 @@ priv fn can_skip(raw: [u8], event_name: str, rules_dir: str) -> bool
     if odd_letters(raw) || odd_letters(ev.command) { return false }
     if !ev.is_bash || !ev.has_command { return false }
     if !harmless(ev.command) { return false }
-    if !plain_settings(ev.cwd, ev.session)? { return false }
     if before { return !matches(rules_dir, "risk.txt", ev.command)? }
     let from = std.bytes.find(raw, 0, raw.len, "\"tool_input\"")
     let lines = std.bytes.Bytes.with_capacity(raw.len)
@@ -492,42 +483,5 @@ priv fn reports_failure(t: [u8]) -> bool {
         }
         i += 1
     }
-    false
-}
-
-// ---- settings ----
-
-/// Settings this filter does not understand send every event to the guard.
-priv fn plain_settings(cwd: str, session: str) -> bool needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
-    if session.len() == 0 { return false }
-    for i in 0..session.len() { if !name_char(session.byte(i)) && session.byte(i) != '-' { return false } }
-    if !cwd.starts_with("/") || cwd.contains("//") || cwd.contains("/.") && dotted(cwd) || (cwd.len() > 1 && cwd.ends_with("/")) { return false }
-    for v in std.sys.Env.vars() { if v.0.starts_with("COUNSEL_") { return false } }
-    let .Some(home) = std.sys.Env.var("HOME") else { return false }
-    if !home.starts_with("/") { return false }
-    if std.sys.Fs.exists("$home/.cache/counsel/locked/$session")? { return false }
-    let dir = std.bytes.of_str(cwd)
-    let n = if cwd.len() == 1 { 0 } else { cwd.len() }
-    loop {
-        let parent = cwd[0..n]
-        if std.sys.Fs.exists("$parent/.counsel/guard.json")? { return false }
-        if n == 0 { break }
-        n -= 1
-        while dir[n] != '/' { n -= 1 }
-    }
-    let path = "$home/.config/counsel/guard.json"
-    if !std.sys.Fs.exists(path)? { return true }
-    let text = std.sys.Fs.read(path)?
-    let config = std.bytes.Bytes.new()
-    for c in text.view_of() { if !is_space(c) { config.push_byte(c) } }
-    let c = config.view_of()
-    if contains(c, "\"mode\":\"enforce\"") || contains(c, "\"scope\":\"all\"") || contains(c, "\"failClosed\":true") { return false }
-    for i in 0..c.len { if c[i] == '[' && i + 1 < c.len && c[i + 1] != ']' { return false } }
-    true
-}
-
-/// A "." or ".." folder in the path, which Node would resolve first.
-priv fn dotted(cwd: str) -> bool {
-    for part in cwd.split("/") { if part == "." || part == ".." { return true } }
     false
 }

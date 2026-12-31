@@ -1,25 +1,8 @@
 /**
- * Repo-agnostic codebase intelligence ($0.00, local git/ripgrep/fs):
- *
- *  1. Reuse-First Radar (Ponytail v2):
- *     Scans ANY Git repository for existing functions, classes, services, jobs,
- *     commands, or utilities that overlap a proposed idea or newly added code.
- *
- *  2. Lightweight Diff Context Graph (Greptile/Claude-style cross-file context):
- *     - Extracts modified/added symbols from a unified diff.
- *     - Finds callers of modified symbols in untouched files (batched into 1 grep!).
- *     - Detects "Sibling Registries": untouched files that list 2+ structurally
- *       related neighbors (shared prefix/suffix, e.g. `*AttachmentOfRecord` or
- *       `STATUS_*`) of a newly added identifier, without yet listing the new one!
- *
- *  3. Auto-discovered Repo Convention Docs:
- *     Loads root AGENTS.md / CLAUDE.md / CONTRIBUTING.md and nearest MODULE.md
- *     or README.md files for touched directories — zero repo-specific hardcoding.
- *
- * Works both on the live working tree AND at any historical Git commit (`ref`),
- * enabling fast, exact replay benchmarks on past PRs.
+ * What a reviewer needs to know about a repository, found locally with Git and ripgrep:
+ * code that may already do the job, untouched callers of what changed, lists that name
+ * the neighbours of something new but not the new thing itself, and the repository's rules.
  */
-
 import { execFileSync, spawnSync } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
 import { basename, dirname, extname, join } from 'node:path';
@@ -84,16 +67,15 @@ function hasRg() {
 export function git(
   repoRoot,
   args,
-  { allowFail = false, maxBuffer = 32 * 1024 * 1024, timeoutMs = undefined, env = undefined } = {},
+  { allowFail = false, timeoutMs } = {},
 ) {
   try {
     // Without this, Git writes a name like "é.js" as escaped bytes that match no file.
     return execFileSync('git', ['-c', 'core.quotePath=false', ...args], {
       cwd: repoRoot,
       encoding: 'utf8',
-      maxBuffer,
-      ...(Number.isFinite(timeoutMs) && timeoutMs > 0 ? { timeout: timeoutMs } : {}),
-      ...(env ? { env } : {}),
+      maxBuffer: 256 * 1024 * 1024,
+      timeout: timeoutMs,
       stdio: ['ignore', 'pipe', 'pipe'],
     });
   } catch (err) {
@@ -528,8 +510,11 @@ export function buildDiffContextGraph({ repoRoot, diffText, ref = null }) {
   const repoDocs = discoverRepoDocs(repoRoot, parsed.sourceFiles, ref);
 
   // 5. Clean source-only diff
+  // Deleted files go last: when a diff is too long to show whole, those lines are missed least.
+  const isDeleted = (s) => s.rawLines.some((l, i) => i < 5 && l.startsWith('deleted file mode'));
   const cleanDiff = parsed.fileSections
     .filter((s) => !s.isNoise)
+    .sort((a, b) => isDeleted(a) - isDeleted(b))
     .map((s) => s.rawLines.join('\n'))
     .join('\n');
 
@@ -601,53 +586,4 @@ export function isNoisePath(relPath) {
   return GENERATED_OR_NOISE_RE.test(relPath);
 }
 
-export function collectGitDiff(repoRoot, { mode = 'working', base = null, range = null, includeUntracked = false } = {}) {
-  const root = git(repoRoot, ['rev-parse', '--show-toplevel']).trim();
-  let label = '';
-  let diffText = '';
-  let refForContext = null;
-
-  if (range) {
-    label = range;
-    const m = /\.\.\.?(.+)$/.exec(range);
-    refForContext = m ? m[1].trim() : null;
-    diffText = git(root, ['diff', '--no-ext-diff', '--no-textconv', '--no-color', range, '--']);
-  } else if (base) {
-    const baseSha = git(root, ['rev-parse', '--verify', '--end-of-options', `${base}^{commit}`]).trim();
-    const mergeBase = git(root, ['merge-base', baseSha, 'HEAD']).trim();
-    label = `${base}...HEAD`;
-    refForContext = 'HEAD';
-    diffText = git(root, ['diff', '--no-ext-diff', '--no-textconv', '--no-color', mergeBase, 'HEAD', '--']);
-  } else if (mode === 'staged') {
-    label = 'staged';
-    diffText = git(root, ['diff', '--cached', '--no-ext-diff', '--no-textconv', '--no-color', '--']);
-  } else {
-    label = 'working-tree';
-    diffText = git(root, ['diff', '--no-ext-diff', '--no-textconv', '--no-color', 'HEAD', '--']);
-  }
-
-  const untrackedFiles =
-    !range && !base && mode === 'working'
-      ? git(root, ['ls-files', '--others', '--exclude-standard'], { allowFail: true })
-          .split('\n')
-          .map((s) => s.trim())
-          .filter((p) => p && !GENERATED_OR_NOISE_RE.test(p))
-      : [];
-
-  if (includeUntracked && untrackedFiles.length > 0) {
-    for (const rel of untrackedFiles.slice(0, 10)) {
-      const body = readRepoFile(root, rel, null);
-      if (!body || body.length > 40_000) continue;
-      const lines = body.split('\n');
-      diffText += `\ndiff --git a/${rel} b/${rel}\nnew file mode 100644\n--- /dev/null\n+++ b/${rel}\n@@ -0,0 +1,${lines.length} @@\n${lines.map((l) => `+${l}`).join('\n')}\n`;
-    }
-  }
-
-  return {
-    repoRoot: root,
-    label,
-    refForContext,
-    diffText,
-    untrackedFiles,
-  };
-}
+export const branchDiff = (root, from, head) => git(root, ['diff', '--no-ext-diff', '--no-textconv', '--no-color', from, head, '--']);

@@ -4,18 +4,10 @@
  * The agent knows the whole chat, so it decides whether to carry on.
  */
 import { homedir } from 'node:os';
-import {
-  loadGuardConfig,
-  mutateSessionLedger,
-  readSessionLedger,
-  resolveHookSessionId,
-  resolveRepoRoot,
-  switchedOff,
-  workspaceCwd,
-} from './guard-config.mjs';
 import { callJev, callLive, outageNotice } from './jev.mjs';
 import { openFindings, recordOutcome } from './record.mjs';
 import { redactText } from './redact.mjs';
+import { changeSession, readSession, sessionIdOf, workspaceOf } from './session.mjs';
 
 const OFFER_RE =
   /\b(?:want me to|do you want|would you like|should i|shall i|can i|may i|if you(?:'d| would)? (?:want|like|prefer)|say (?:go|yes|the word|if|when)|let me know (?:if|when|whether)|tell me (?:if|when|whether)|i can (?!'?t\b|not\b)|happy to)\b/i;
@@ -73,13 +65,12 @@ function hasRunningWork(event, ledger) {
   return ledger.toolEvents.some((e) => e?.status === 'running' && Date.parse(e.ts || '') >= since);
 }
 
-async function askWhatIsOpen({ reply, step, ledger, cfg, callJevImpl, homeDir, env }) {
-  const clean = (text) => redactText(String(text), cfg.customRules?.extraRedactions || []);
+async function askWhatIsOpen({ reply, step, ledger, callModel, homeDir, env }) {
+  const clean = (text) => redactText(String(text));
   try {
-    const res = await callLive(callJevImpl, {
+    const res = await callLive(callModel, {
       state: { ownerMessages: ledger.userMessages.slice(-4).map((m) => clean(m).slice(0, 900)), reply: clean(reply).slice(-2500) },
       questions: NEXT_STEP_QUESTIONS,
-      model: cfg.model,
       timeoutMs: 4000,
       homeDir,
       env,
@@ -95,7 +86,7 @@ export function recordAnswer(sessionId, ledger, cwd, options) {
   if (!ledger.reminder) return;
   const { at, about } = ledger.reminder;
   let carriedOn;
-  mutateSessionLedger(
+  changeSession(
     sessionId,
     (prev) => {
       // Another hook may have answered this one, or a new turn may already have its own.
@@ -108,17 +99,14 @@ export function recordAnswer(sessionId, ledger, cwd, options) {
   if (carriedOn !== undefined) recordOutcome({ hook: 'NextStep', sessionId, about, remindedAt: at, carriedOn }, cwd, options);
 }
 
-export async function suggestNextStep(event, { homeDir = homedir(), env = process.env, callJevImpl = callJev } = {}) {
+export async function suggestNextStep(event, { homeDir = homedir(), env = process.env, callModel = callJev } = {}) {
   const reply = event?.last_assistant_message;
-  if (switchedOff(env) || typeof reply !== 'string') return null;
-  const cwd = workspaceCwd(event);
-
-  const cfg = loadGuardConfig({ repoRoot: resolveRepoRoot(cwd), homeDir, env });
-  if (cfg.mode !== 'advise' && cfg.mode !== 'enforce') return null;
-  const sessionId = resolveHookSessionId(event);
-  const ledger = readSessionLedger(sessionId, { homeDir, env });
+  if (typeof reply !== 'string') return null;
+  const cwd = workspaceOf(event);
+  const sessionId = sessionIdOf(event);
+  const ledger = readSession(sessionId, { homeDir });
   if (event.stop_hook_active) {
-    recordAnswer(sessionId, ledger, cwd, { homeDir, env });
+    recordAnswer(sessionId, ledger, cwd, { homeDir });
     return null;
   }
   const mayRemind = (now) =>
@@ -126,23 +114,23 @@ export async function suggestNextStep(event, { homeDir = homedir(), env = proces
   if (!mayRemind(ledger)) return null;
 
   // A review that still stands needs no guess.
-  const findings = openFindings(cwd, { homeDir, env });
+  const findings = openFindings(cwd, { homeDir });
   const step = findings.length > 0 ? null : findOpenStep(reply);
-  const quote = step && (await askWhatIsOpen({ reply, step, ledger, cfg, callJevImpl, homeDir, env }));
+  const quote = step && (await askWhatIsOpen({ reply, step, ledger, callModel, homeDir, env }));
   if (!quote && findings.length === 0) {
-    const notice = outageNotice({ homeDir, env });
+    const notice = outageNotice({ homeDir });
     return notice ? { decision: 'block', reason: `${notice} Send your last reply again with this added.` } : null;
   }
 
   // The session may have moved on while the model answered, and two hooks can end one turn at once.
   let first = false;
-  mutateSessionLedger(
+  changeSession(
     sessionId,
     (prev) => {
       first = mayRemind(prev);
       return first ? { ...prev, nudgedTurnId: prev.turnId, reminder: { at: new Date().toISOString(), about: quote ? 'open step' : 'review findings' } } : prev;
     },
-    { homeDir, env },
+    { homeDir },
   );
   if (!first) return null;
   if (!quote) {

@@ -1,11 +1,9 @@
 /**
- * Decides, without loading the guard, whether a hook event can be skipped.
- * It skips only what it can prove harmless. Everything else goes to the guard,
- * so an unknown command, tool or setting costs time and never costs safety.
+ * Decides, before the rest of Counsel loads, whether a hook event can be skipped.
+ * It skips only what it can prove harmless. Everything else is checked, so an
+ * unknown command or tool costs time and never costs safety.
  */
-import { readFileSync, existsSync } from 'node:fs';
-import { dirname, join, isAbsolute } from 'node:path';
-import { homedir } from 'node:os';
+import { readFileSync } from 'node:fs';
 
 const RULES_DIR = new URL('../rules/', import.meta.url);
 
@@ -194,28 +192,12 @@ export function isHarmlessShell(command) {
   return scan(command, 0, '') >= 0;
 }
 
-/** Settings the filter does not understand send every event to the guard. */
-function plainSettings(cwd, sessionId, { homeDir, env }) {
-  if (!cwd || !isAbsolute(cwd) || !/^[\w-]+$/.test(sessionId)) return false;
-  if (Object.keys(env).some((name) => name.startsWith('COUNSEL_'))) return false;
-  if (existsSync(join(homeDir, '.cache', 'counsel', 'locked', sessionId))) return false;
-  for (let dir = cwd; ; dir = dirname(dir)) {
-    if (existsSync(join(dir, '.counsel', 'guard.json'))) return false;
-    if (dir === dirname(dir)) break;
-  }
-  const path = join(homeDir, '.config', 'counsel', 'guard.json');
-  if (!existsSync(path)) return true;
-  const config = readFileSync(path, 'utf8').replace(/\s/g, '');
-  return !/"mode":"enforce"|"scope":"all"|"failClosed":true|\[[^\]]/.test(config);
-}
-
-/** True when this hook event needs nothing from the guard. */
-export function canSkip(raw, event, eventName, { homeDir = homedir(), env = process.env } = {}) {
+/** True when this hook event needs nothing from Counsel. */
+export function canSkip(raw, event, eventName) {
   try {
     const command = event.tool_input?.command;
     if (event.tool_name !== 'Bash' || typeof command !== 'string' || event.toolCall) return false;
     if (event.tool_input.workdir || event.tool_input.cwd) return false;
-    if (!plainSettings(event.cwd, String(event.session_id || ''), { homeDir, env })) return false;
     if (eventName === 'PreToolUse') return !hasRisk(command) && isHarmlessShell(command);
     if (eventName !== 'PostToolUse') return false; // a failure is always recorded
     const output = raw.slice(raw.indexOf('"tool_input"')).replace(/\\[nrt]/g, '\n').replace(/\\"/g, '"');

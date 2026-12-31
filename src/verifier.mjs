@@ -1,33 +1,17 @@
 /**
- * Fresh-Context Read-Only Reviewers (Stage 3 Diff Audit + Stage 1 Plan Debate).
- *
- * Used in two gates:
- *   1. Idea / Plan Debate (`runPlanDebateReviewer`):
- *      Fresh-context read-only reviewer that opens the actual repo files,
- *      challenges the builder's plan on concrete architectural/reuse/goal flaws,
- *      and negotiates across bounded rounds until AGREED or ESCALATE_HUMAN.
- *   2. Pre-PR / Selective Diff Audit (`runScopedVerifier`):
- *      Disregards builder conversation context and audits Goal + Agreed Plan vs.
- *      the actual diff and live checkout across two axes:
- *        (a) Was this solved in the right, simplest, idiomatic way?
- *        (b) Concrete bugs, races, security flaws, or untouched sibling registries.
- *
- * Backends (all async so MCP stdio servers never block):
- *   - `openai`: any OpenAI-compatible chat endpoint (`COUNSEL_VERIFIER_URL` + `COUNSEL_VERIFIER_API_KEY`)
- *   - `claude`: local Claude Code CLI (`claude -p --no-session-persistence --tools Read,Grep,Glob`)
- *   - `codex`:  local Codex CLI (`codex exec --sandbox read-only --ephemeral --ignore-user-config`)
- *   - `gemini`: local Gemini CLI (`gemini --output-format text`)
- *   - `auto`:   picks `openai` (if configured) -> `claude` -> `codex` -> `gemini`
- *   - `none`:   skips LLM reviewer
+ * The reviewers: a fresh Claude Code or Codex process that can only read. It has
+ * seen none of the chat, so it judges the plan or the code on what is there.
  */
-
 import { spawn, spawnSync } from 'node:child_process';
-import { mkdirSync, readFileSync, unlinkSync } from 'node:fs';
-import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { getCounselCacheDir } from './guard-config.mjs';
+import { mkdirSync, readFileSync, rmSync } from 'node:fs';
+import { join } from 'node:path';
+import { cacheDir } from './store.mjs';
 
-export const VERIFIER_SCHEMA = {
+const TIMEOUT_MS = 240_000;
+const MAX_DIFF_CHARS = 120_000;
+
+const REVIEW_SCHEMA = {
   type: 'object',
   additionalProperties: false,
   required: ['verdict', 'summary', 'findings'],
@@ -58,7 +42,7 @@ export const VERIFIER_SCHEMA = {
   },
 };
 
-export const PLAN_DEBATE_SCHEMA = {
+const PLAN_SCHEMA = {
   type: 'object',
   additionalProperties: false,
   required: ['verdict', 'summary', 'objections', 'humanQuestion'],
@@ -90,58 +74,11 @@ export const PLAN_DEBATE_SCHEMA = {
   },
 };
 
-function commandExists(cmd) {
-  const res = spawnSync(process.platform === 'win32' ? 'where' : 'which', [cmd], {
-    stdio: 'ignore',
-  });
-  return res.status === 0;
-}
-
-export function resolveVerifierChain(requested = 'auto') {
-  if (requested === 'none') return [];
-  if (requested !== 'auto') return [requested];
-  const chain = [];
-  if (process.env.COUNSEL_VERIFIER_URL && process.env.COUNSEL_VERIFIER_API_KEY) chain.push('openai');
-  if (commandExists('claude')) chain.push('claude');
-  if (commandExists('codex')) chain.push('codex');
-  if (commandExists('gemini')) chain.push('gemini');
-  return chain;
-}
-
-export function resolveVerifierBackend(requested = 'auto') {
-  return resolveVerifierChain(requested)[0] || 'none';
-}
-
-/**
- * Resolves model per backend without leaking a provider-specific model name
- * (e.g. `gpt-5.6-luna` for openai) onto fallback backends (`claude`, `codex`, `gemini`).
- */
-export function resolveModelForBackend(chosen, { requested = 'auto', explicitModel = null } = {}) {
-  if (chosen === 'openai') {
-    return (
-      process.env.COUNSEL_OPENAI_MODEL ||
-      (requested === 'openai' ? explicitModel : null) ||
-      process.env.COUNSEL_VERIFIER_MODEL ||
-      'gpt-4o-mini'
-    );
-  }
-  if (chosen === 'claude') {
-    return process.env.COUNSEL_CLAUDE_MODEL || (requested === 'claude' ? explicitModel : null) || null;
-  }
-  if (chosen === 'codex') {
-    return process.env.COUNSEL_CODEX_MODEL || (requested === 'codex' ? explicitModel : null) || null;
-  }
-  if (chosen === 'gemini') {
-    return process.env.COUNSEL_GEMINI_MODEL || (requested === 'gemini' ? explicitModel : null) || null;
-  }
-  return null;
-}
-
 /**
  * Extracts the meaningful tail of a CLI/HTTP failure instead of keeping only
  * the command line or startup banner from the start of stderr/stdout.
  */
-export function extractErrorSummary(err, maxChars = 320) {
+function extractErrorSummary(err, maxChars = 320) {
   if (!err) return 'unknown error';
   const rawChunks = [err.stderr, err.stdout, err.message]
     .filter((s) => typeof s === 'string' && s.trim())
@@ -180,67 +117,26 @@ export function extractErrorSummary(err, maxChars = 320) {
   return tailText.length > maxChars ? `...${tailText.slice(-(maxChars - 3))}` : tailText;
 }
 
-/**
- * Async subprocess runner that never blocks the Node event loop (critical for MCP stdio).
- */
-function runCliAsync(cmd, args, { cwd, input = '', timeoutMs = 240_000, env = process.env } = {}) {
-  return new Promise((resolvePromise, rejectPromise) => {
-    const child = spawn(cmd, args, {
-      cwd,
-      env,
-      stdio: ['pipe', 'pipe', 'pipe'],
-    });
-
-    let stdout = '';
-    let stderr = '';
+/** Runs a program without blocking the MCP server. Hooks inside it see COUNSEL_REVIEWER and stay out of the way. */
+function run(cmd, args, { cwd, input }) {
+  return new Promise((done, fail) => {
+    const child = spawn(cmd, args, { cwd, env: { ...process.env, COUNSEL_REVIEWER: '1' } });
+    const out = { stdout: '', stderr: '' };
     let timedOut = false;
-    const maxBytes = 8 * 1024 * 1024;
-
     const timer = setTimeout(() => {
       timedOut = true;
       child.kill('SIGTERM');
       setTimeout(() => child.kill('SIGKILL'), 3000).unref();
-    }, timeoutMs);
-    timer.unref();
-
-    child.stdout.on('data', (chunk) => {
-      if (stdout.length < maxBytes) stdout += chunk.toString('utf8');
-    });
-    child.stderr.on('data', (chunk) => {
-      if (stderr.length < maxBytes) stderr += chunk.toString('utf8');
-    });
-
-    child.on('error', (err) => {
-      clearTimeout(timer);
-      err.stdout = stdout;
-      err.stderr = stderr;
-      rejectPromise(err);
-    });
-
+    }, TIMEOUT_MS);
+    for (const name of ['stdout', 'stderr']) child[name].setEncoding('utf8').on('data', (chunk) => (out[name] += chunk));
+    child.on('error', fail);
     child.on('close', (code) => {
       clearTimeout(timer);
-      if (timedOut) {
-        const err = new Error(`Command timed out after ${timeoutMs}ms (${cmd})`);
-        err.stdout = stdout;
-        err.stderr = stderr;
-        rejectPromise(err);
-        return;
-      }
-      if (code !== 0) {
-        const err = new Error(`${cmd} exited with code ${code}`);
-        err.code = code;
-        err.stdout = stdout;
-        err.stderr = stderr;
-        rejectPromise(err);
-        return;
-      }
-      resolvePromise({ stdout, stderr });
+      if (code === 0 && !timedOut) done(out);
+      else fail(Object.assign(new Error(timedOut ? `Command timed out after ${TIMEOUT_MS}ms (${cmd})` : `${cmd} exited with code ${code}`), out));
     });
-
-    if (input) {
-      child.stdin.write(input);
-    }
-    child.stdin.end();
+    child.stdin.on('error', () => {}); // It ended before reading everything. Its exit code says why.
+    child.stdin.end(input);
   });
 }
 
@@ -254,32 +150,27 @@ const COMMONLY_MISSED = [
   '6. **Quiet losses:** A test, check, error or piece of saved data that this change weakens or drops. Does any text on screen or in the docs now say something untrue?',
 ];
 
-export function buildVerifierPrompt({
+export function buildReviewPrompt({
   goal,
   originalGoal = '',
   planText = '',
   decisions = [],
-  jevReasons = [],
   contextGraph,
   diff,
   incrementalDiff = '',
   prevRoundHeadSha = null,
   round = 1,
-  prePr = false,
   rebuttal = '',
   priorRounds = [],
   fullAudit = false,
   liveFlags = [],
   pastMisses = [],
-  maxDiffChars = 120_000,
 }) {
-  const isReverifyRound = Boolean(prePr && priorRounds.length > 0 && !fullAudit);
+  const isReverifyRound = priorRounds.length > 0 && !fullAudit;
   const effectiveRound = Math.max(round || 1, priorRounds.length + 1);
   const header = isReverifyRound
     ? `# Pre-PR Re-Verification Audit — Round ${effectiveRound} (Read-Only Convergence Check)`
-    : prePr
-      ? '# Pre-PR Fresh-Context Audit: Goal vs. Actual Implementation (Read-Only)'
-      : '# Pre-PR Adversarial Verification (Read-Only Fresh Context)';
+    : '# Pre-PR Fresh-Context Audit: Goal vs. Actual Implementation (Read-Only)';
 
   const intro = isReverifyRound
     ? [
@@ -290,17 +181,12 @@ export function buildVerifierPrompt({
         '  3. **Do NOT move goalposts:** Do NOT hunt for brand-new theoretical, exotic multi-step, or low-probability edge cases in already-audited code from earlier rounds just to keep the review going. Only raise a brand-new finding outside the incremental fix diff if it is a concrete, high-impact **production crash, data loss, or trivial real-world exploit**.',
         '  4. If all prior findings are resolved cleanly and the incremental fix diff introduces no real regression, you MUST return `verdict: "PASS"` with `findings: []`!',
       ]
-    : prePr
-      ? [
-          'You have ZERO prior conversation context from the builder who wrote this code.',
-          'Disregard any claims in commit messages, PR descriptions, or comments. Independently understand the **Stated Goal** (and **Agreed Plan**, if provided) and judge the **actual implementation** in this checkout across TWO axes:',
-          '  A. **Was it done the right way?** Does the diff genuinely achieve the stated goal cleanly, at the owning layer, reusing existing repo code, without over-engineering, drift, or hacky workarounds?',
-          '  B. **Does it actually work cleanly?** Are there real logic/state/concurrency bugs, security holes, broken callers, or untouched sibling registries?',
-        ]
-      : [
-          'You were invoked ONLY because System One (TypeSafe Jev) flagged concrete risk on this change.',
-          'Your job is to find REAL defects that a user, operator, or on-call engineer would feel — BEFORE a PR is opened.',
-        ];
+    : [
+        'You have ZERO prior conversation context from the builder who wrote this code.',
+        'Disregard any claims in commit messages, PR descriptions, or comments. Independently understand the **Stated Goal** (and **Agreed Plan**, if provided) and judge the **actual implementation** in this checkout across TWO axes:',
+        '  A. **Was it done the right way?** Does the diff genuinely achieve the stated goal cleanly, at the owning layer, reusing existing repo code, without over-engineering, drift, or hacky workarounds?',
+        '  B. **Does it actually work cleanly?** Are there real logic/state/concurrency bugs, security holes, broken callers, or untouched sibling registries?',
+      ];
 
   const sections = [
     header,
@@ -340,10 +226,6 @@ export function buildVerifierPrompt({
       '## Sourced Decisions\n' +
         decisions.map((d, i) => `${i + 1}. [${d.source}] ${d.text}`).join('\n'),
     );
-  }
-
-  if (jevReasons.length > 0) {
-    sections.push('## System One (Jev) Risk Signals\n' + jevReasons.map((r) => `- ${r}`).join('\n'));
   }
 
   if (contextGraph?.siblingRegistries?.length > 0) {
@@ -438,24 +320,23 @@ export function buildVerifierPrompt({
 
   if (isReverifyRound && incrementalDiff?.trim()) {
     const clippedInc =
-      incrementalDiff.length > maxDiffChars
-        ? `${incrementalDiff.slice(0, maxDiffChars)}\n\n[INCREMENTAL DIFF CLIPPED AT ${maxDiffChars} CHARS — USE Read/Grep FOR REMAINING CHANGES]`
+      incrementalDiff.length > MAX_DIFF_CHARS
+        ? `${incrementalDiff.slice(0, MAX_DIFF_CHARS)}\n\n[INCREMENTAL DIFF CLIPPED AT ${MAX_DIFF_CHARS} CHARS — USE Read/Grep FOR REMAINING CHANGES]`
         : incrementalDiff;
     sections.push(
       `## Incremental Fix Diff Since Prior Round (${prevRoundHeadSha ? prevRoundHeadSha.slice(0, 8) : 'prev'}..HEAD)\nFocus verification on these fixes and the prior round findings above. Full branch changed files (for Read/Grep if needed): ${(contextGraph?.sourceFiles ?? []).join(', ')}\n\`\`\`diff\n${clippedInc}\n\`\`\``,
     );
   } else {
     const clippedDiff =
-      diff.length > maxDiffChars
-        ? `${diff.slice(0, maxDiffChars)}\n\n[DIFF CLIPPED AT ${maxDiffChars} CHARS — USE Read/Grep TO INSPECT REMAINING CHANGED FILES: ${(contextGraph?.sourceFiles ?? []).join(', ')}]`
+      diff.length > MAX_DIFF_CHARS
+        ? `${diff.slice(0, MAX_DIFF_CHARS)}\n\n[DIFF CLIPPED AT ${MAX_DIFF_CHARS} CHARS — USE Read/Grep TO INSPECT REMAINING CHANGED FILES: ${(contextGraph?.sourceFiles ?? []).join(', ')}]`
         : diff;
-
     sections.push(`## Diff to Verify\n\`\`\`diff\n${clippedDiff}\n\`\`\``);
   }
   return sections.join('\n\n');
 }
 
-export function buildPlanDebatePrompt({
+export function buildPlanPrompt({
   goal,
   proposal,
   rebuttal = '',
@@ -463,7 +344,6 @@ export function buildPlanDebatePrompt({
   targetFiles = [],
   reuseCandidates = [],
   repoDocs = [],
-  jevFindings = [],
   priorRounds = [],
   round = 1,
   maxRounds = 3,
@@ -526,13 +406,6 @@ export function buildPlanDebatePrompt({
     );
   }
 
-  if (jevFindings.length > 0) {
-    sections.push(
-      '## Stage 1 System One (Jev) Fast-Screen Signals\n' +
-        jevFindings.map((f) => `- [${f.category}] ${f.guidance || f.verdict || f.score}`).join('\n'),
-    );
-  }
-
   if (priorRounds.length > 0) {
     const history = priorRounds
       .map((r) => {
@@ -569,7 +442,7 @@ export function buildPlanDebatePrompt({
   return sections.join('\n\n');
 }
 
-function parseStructuredOutput(rawText, requiredField = 'findings') {
+function parseStructuredOutput(rawText, requiredField) {
   const trimmed = String(rawText || '').trim();
   if (!trimmed) throw new Error('Reviewer returned empty output');
 
@@ -605,339 +478,59 @@ function parseStructuredOutput(rawText, requiredField = 'findings') {
   throw new Error(`Could not parse structured reviewer JSON from output: ${trimmed.slice(0, 260)}`);
 }
 
-async function runOpenAiCompatible({ prompt, systemHint, model, requiredField, timeoutMs }) {
-  const baseUrl = process.env.COUNSEL_VERIFIER_URL.replace(/\/+$/, '');
-  const apiKey = process.env.COUNSEL_VERIFIER_API_KEY;
-  const usedModel = model || 'gpt-4o-mini';
-
-  const res = await fetch(`${baseUrl}/chat/completions`, {
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${apiKey}`,
-      'Content-Type': 'application/json',
-    },
-    body: JSON.stringify({
-      model: usedModel,
-      temperature: 0,
-      response_format: { type: 'json_object' },
-      messages: [
-        { role: 'system', content: systemHint },
-        { role: 'user', content: prompt },
-      ],
-    }),
-    signal: AbortSignal.timeout(timeoutMs),
-  });
-  if (!res.ok) throw new Error(`Verifier HTTP ${res.status}: ${(await res.text()).slice(0, 260)}`);
-  const data = await res.json();
-  const content = data.choices?.[0]?.message?.content || '';
-  return {
-    parsed: parseStructuredOutput(content, requiredField),
-    model: usedModel,
-    usage: data.usage ?? null,
-  };
-}
-
-async function runSingleBackend({
-  chosen,
-  requested,
-  repoRoot,
-  prompt,
-  schema,
-  schemaHint,
-  requiredField,
-  explicitModel,
-  effort,
-  timeoutMs,
-}) {
-  const t0 = Date.now();
-  const resolvedModel = resolveModelForBackend(chosen, { requested, explicitModel });
-
-  if (chosen === 'openai') {
-    const { parsed, model: usedModel, usage } = await runOpenAiCompatible({
-      prompt,
-      systemHint: `Return ONLY valid JSON matching: ${schemaHint}`,
-      model: resolvedModel,
-      requiredField,
-      timeoutMs,
-    });
-    return {
-      executed: true,
-      backend: 'openai',
-      model: usedModel,
-      latencyMs: Date.now() - t0,
-      usage,
-      ...parsed,
-    };
-  }
-
-  if (chosen === 'claude') {
-    const args = [
-      '-p',
-      '--no-session-persistence',
-      '--output-format',
-      'json',
-      '--tools',
-      'Read,Grep,Glob',
-      '--disable-slash-commands',
-      '--strict-mcp-config',
-      '--mcp-config',
-      '{"mcpServers":{}}',
-      '--effort',
-      effort,
-      '--json-schema',
-      JSON.stringify(schema),
-    ];
-    if (resolvedModel) args.push('--model', resolvedModel);
-
-    const env = { ...process.env };
-    if (process.env.COUNSEL_CLAUDE_CONFIG_DIR) {
-      env.CLAUDE_CONFIG_DIR = process.env.COUNSEL_CLAUDE_CONFIG_DIR;
-    }
-
-    const { stdout } = await runCliAsync('claude', args, {
-      cwd: repoRoot,
-      input: prompt,
-      timeoutMs,
-      env,
-    });
-    const envelope = JSON.parse(stdout);
-    if (envelope.is_error) {
-      throw new Error(
-        `Claude API error (${envelope.api_error || envelope.api_error_type || 'error'}): ${envelope.result || ''}`,
-      );
-    }
-    const parsed = parseStructuredOutput(stdout, requiredField);
-    return {
-      executed: true,
-      backend: 'claude',
-      model: resolvedModel || 'claude-default',
-      latencyMs: Date.now() - t0,
-      costUsd: typeof envelope.total_cost_usd === 'number' ? Number(envelope.total_cost_usd.toFixed(6)) : undefined,
-      numTurns: envelope.num_turns ?? undefined,
-      ...parsed,
-    };
-  }
-
-  if (chosen === 'codex') {
-    const tmpDir = join(getCounselCacheDir(), 'verifier-tmp');
-    mkdirSync(tmpDir, { recursive: true, mode: 0o700 });
-    const outFile = join(tmpDir, `counsel-codex-${randomUUID()}.json`);
-    const args = [
-      'exec',
-      '--sandbox',
-      'read-only',
-      '--ephemeral',
-      '--ignore-user-config',
-      '--skip-git-repo-check',
-      '-c',
-      `model_reasoning_effort="${effort}"`,
-      '--output-last-message',
-      outFile,
-      '-',
-    ];
-    if (resolvedModel) args.push('-m', resolvedModel);
-
-    const env = { ...process.env };
-    if (process.env.COUNSEL_CODEX_HOME) {
-      env.CODEX_HOME = process.env.COUNSEL_CODEX_HOME;
-    }
-
-    const schemaPrompt = `${prompt}\n\nReturn ONLY a single raw JSON object (no prose or markdown outside the JSON) matching:\n${schemaHint}`;
-    try {
-      await runCliAsync('codex', args, {
-        cwd: repoRoot,
-        input: schemaPrompt,
-        timeoutMs,
-        env,
-      });
-      const lastMsg = readFileSync(outFile, 'utf8');
-      const parsed = parseStructuredOutput(lastMsg, requiredField);
-      return {
-        executed: true,
-        backend: 'codex',
-        model: resolvedModel || 'codex-default',
-        latencyMs: Date.now() - t0,
-        ...parsed,
-      };
-    } finally {
-      try {
-        unlinkSync(outFile);
-      } catch {
-        // already removed or never created
-      }
-    }
-  }
-
-  if (chosen === 'gemini') {
-    const args = ['--output-format', 'text'];
-    if (resolvedModel) args.push('-m', resolvedModel);
-    const schemaPrompt = `${prompt}\n\nReturn ONLY a single raw JSON object (no prose or markdown outside the JSON) matching:\n${schemaHint}`;
-    const { stdout } = await runCliAsync('gemini', args, {
-      cwd: repoRoot,
-      input: schemaPrompt,
-      timeoutMs,
-    });
-    const parsed = parseStructuredOutput(stdout, requiredField);
-    return {
-      executed: true,
-      backend: 'gemini',
-      model: resolvedModel || 'gemini-default',
-      latencyMs: Date.now() - t0,
-      ...parsed,
-    };
-  }
-
-  throw new Error(`Unsupported verifier backend: ${chosen}`);
-}
-
-async function runBackendChain({
-  backend = 'auto',
-  repoRoot,
-  prompt,
-  schema,
-  schemaHint,
-  requiredField,
-  model = null,
-  effort = process.env.COUNSEL_VERIFIER_EFFORT || 'medium',
-  timeoutMs = 240_000,
-}) {
-  const chain = resolveVerifierChain(backend);
-  if (chain.length === 0) {
-    return { executed: false, backend: 'none', reason: 'Verifier disabled or no local backend available.' };
-  }
-
-  const errors = [];
-  for (const chosen of chain) {
-    try {
-      const res = await runSingleBackend({
-        chosen,
-        requested: backend,
-        repoRoot,
-        prompt,
-        schema,
-        schemaHint,
-        requiredField,
-        explicitModel: model,
-        effort,
-        timeoutMs,
-      });
-      if (errors.length > 0) res.fallbackFrom = errors;
-      return res;
-    } catch (err) {
-      errors.push({ backend: chosen, error: extractErrorSummary(err) });
-    }
-  }
-
-  return {
-    executed: false,
-    backend: chain[chain.length - 1],
-    attemptedBackends: chain,
-    error: errors.map((e) => `${e.backend}: ${e.error}`).join(' | '),
-  };
-}
-
-const DIFF_SCHEMA_HINT =
+const REVIEW_HINT =
   '{"verdict":"PASS"|"CHANGES_NEEDED","summary":"...","findings":[{"severity":"blocker"|"major"|"minor","category":"bug"|"security"|"cross_file"|"reuse"|"intent"|"over_engineering"|"docs","file":"path","line":1,"title":"...","trigger":"...","wrongOutcome":"...","minimalFix":"..."}]}';
-
-const PLAN_SCHEMA_HINT =
+const PLAN_HINT =
   '{"verdict":"AGREED"|"CHALLENGE"|"ESCALATE_HUMAN","summary":"...","objections":[{"id":"obj-1","severity":"blocker"|"major","category":"wrong_goal"|"reuse_existing"|"flawed_design"|"over_engineering"|"decision_conflict","file":"optional/path","line":0,"title":"...","concern":"...","suggestedAlternative":"..."}],"humanQuestion":""}';
 
-export async function runScopedVerifier({
-  repoRoot,
-  goal,
-  originalGoal = '',
-  planText = '',
-  decisions = [],
-  jevReasons = [],
-  contextGraph,
-  diff,
-  incrementalDiff = '',
-  prevRoundHeadSha = null,
-  round = 1,
-  prePr = false,
-  rebuttal = '',
-  priorRounds = [],
-  fullAudit = false,
-  liveFlags = [],
-  pastMisses = [],
-  backend = 'auto',
-  model = null,
-  effort = process.env.COUNSEL_VERIFIER_EFFORT || 'medium',
-  timeoutMs = 240_000,
-}) {
-  const prompt = buildVerifierPrompt({
-    goal,
-    originalGoal,
-    planText,
-    decisions,
-    jevReasons,
-    contextGraph,
-    diff,
-    incrementalDiff,
-    prevRoundHeadSha,
-    round,
-    prePr,
-    rebuttal,
-    priorRounds,
-    fullAudit,
-    liveFlags,
-    pastMisses,
-  });
-
-  return runBackendChain({
-    backend,
-    repoRoot,
-    prompt,
-    schema: VERIFIER_SCHEMA,
-    schemaHint: DIFF_SCHEMA_HINT,
-    requiredField: 'findings',
-    model,
-    effort,
-    timeoutMs,
-  });
+async function askClaude({ repoRoot, prompt, schema, field }) {
+  const args = ['-p', '--no-session-persistence', '--output-format', 'json', '--tools', 'Read,Grep,Glob', '--disable-slash-commands', '--strict-mcp-config'];
+  args.push('--mcp-config', '{"mcpServers":{}}', '--effort', 'medium', '--json-schema', JSON.stringify(schema));
+  const { stdout } = await run('claude', args, { cwd: repoRoot, input: prompt });
+  const envelope = JSON.parse(stdout);
+  if (envelope.is_error) throw new Error(`Claude API error (${envelope.api_error || envelope.api_error_type || 'error'}): ${envelope.result || ''}`);
+  return parseStructuredOutput(stdout, field);
 }
 
-export async function runPlanDebateReviewer({
-  repoRoot,
-  goal,
-  proposal,
-  rebuttal = '',
-  decisions = [],
-  targetFiles = [],
-  reuseCandidates = [],
-  repoDocs = [],
-  jevFindings = [],
-  priorRounds = [],
-  round = 1,
-  maxRounds = 3,
-  backend = 'auto',
-  model = null,
-  effort = process.env.COUNSEL_VERIFIER_EFFORT || 'medium',
-  timeoutMs = 240_000,
-}) {
-  const prompt = buildPlanDebatePrompt({
-    goal,
-    proposal,
-    rebuttal,
-    decisions,
-    targetFiles,
-    reuseCandidates,
-    repoDocs,
-    jevFindings,
-    priorRounds,
-    round,
-    maxRounds,
-  });
-
-  return runBackendChain({
-    backend,
-    repoRoot,
-    prompt,
-    schema: PLAN_DEBATE_SCHEMA,
-    schemaHint: PLAN_SCHEMA_HINT,
-    requiredField: 'objections',
-    model,
-    effort,
-    timeoutMs,
-  });
+async function askCodex({ repoRoot, prompt, hint, field }) {
+  const dir = join(cacheDir(), 'verifier-tmp');
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const answer = join(dir, `${randomUUID()}.json`);
+  const args = ['exec', '--sandbox', 'read-only', '--ephemeral', '--ignore-user-config', '--skip-git-repo-check'];
+  args.push('-c', 'model_reasoning_effort="medium"', '--output-last-message', answer, '-');
+  try {
+    await run('codex', args, {
+      cwd: repoRoot,
+      input: `${prompt}\n\nReturn ONLY a single raw JSON object (no prose or markdown outside the JSON) matching:\n${hint}`,
+    });
+    return parseStructuredOutput(readFileSync(answer, 'utf8'), field);
+  } finally {
+    rmSync(answer, { force: true });
+  }
 }
+
+const REVIEWERS = { claude: askClaude, codex: askCodex };
+
+/** Asks the chosen reviewer, or with 'auto' the first installed one that answers. */
+async function ask(verifier, question) {
+  const installed = (name) => spawnSync('which', [name], { stdio: 'ignore' }).status === 0;
+  if (verifier !== 'auto' && !REVIEWERS[verifier]) return { executed: false, backend: verifier, error: `Unknown reviewer "${verifier}". Use auto, claude or codex.` };
+  const chain = verifier === 'auto' ? Object.keys(REVIEWERS).filter(installed) : [verifier];
+  const errors = [];
+  for (const backend of chain) {
+    const started = Date.now();
+    try {
+      const answer = await REVIEWERS[backend](question);
+      return { executed: true, backend, latencyMs: Date.now() - started, fallbackFrom: errors.length > 0 ? errors : undefined, ...answer };
+    } catch (err) {
+      errors.push({ backend, error: extractErrorSummary(err) });
+    }
+  }
+  return { executed: false, backend: chain.at(-1) || 'none', error: errors.map((e) => `${e.backend}: ${e.error}`).join(' | ') || 'Install Claude Code or Codex: Counsel uses one of them as the reviewer.' };
+}
+
+export const reviewDiff = ({ repoRoot, verifier, ...about }) =>
+  ask(verifier, { repoRoot, prompt: buildReviewPrompt(about), schema: REVIEW_SCHEMA, hint: REVIEW_HINT, field: 'findings' });
+
+export const reviewPlan = ({ repoRoot, verifier, ...about }) =>
+  ask(verifier, { repoRoot, prompt: buildPlanPrompt(about), schema: PLAN_SCHEMA, hint: PLAN_HINT, field: 'objections' });
