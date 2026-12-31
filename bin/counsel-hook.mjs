@@ -1,16 +1,8 @@
 #!/usr/bin/env node
 /**
- * Ultra-fast dedicated hook entrypoint for Counsel v2.1.
- *
- * Avoids loading CLI/MCP/verifier modules on hot hook invocations:
- *   1. Tries warm local Unix-socket daemon (~/.cache/counsel/guard.sock) with 25ms timeout.
- *   2. Uses the same guard in process if the daemon is absent or predates the approval code.
+ * Hook entrypoint for Counsel. Reads one hook event on stdin and prints the
+ * client's decision JSON, or nothing to let the action through.
  */
-
-import { statSync } from 'node:fs';
-import { connect } from 'node:net';
-import { homedir } from 'node:os';
-import { join } from 'node:path';
 
 function parseFlags(argv) {
   let eventName = null;
@@ -28,66 +20,6 @@ function parseFlags(argv) {
     }
   }
   return { eventName, client, pushGateOnly };
-}
-
-function tryWarmDaemon(sockPath, payload) {
-  // Decide before sending the event. An old daemon cannot consume newer
-  // approval records and replaying the same event locally would race it.
-  try {
-    const socket = statSync(sockPath, { throwIfNoEntry: false });
-    if (!socket) return Promise.resolve({ hit: false, reason: 'no_socket' });
-    const approvals = statSync(new URL('../src/guard-approvals.mjs', import.meta.url));
-    if (socket.mtimeMs < approvals.ctimeMs) return Promise.resolve({ hit: false, reason: 'stale_daemon' });
-  } catch {
-    return Promise.resolve({ hit: false, reason: 'stat_error' });
-  }
-  return new Promise((resolve) => {
-    let done = false;
-    const finish = (v) => {
-      if (done) return;
-      done = true;
-      resolve(v);
-    };
-    const sock = connect(sockPath);
-    let connected = false;
-    const chunks = [];
-    const cTimer = setTimeout(() => {
-      if (!connected) {
-        sock.destroy();
-        finish({ hit: false, reason: 'connect_timeout' });
-      }
-    }, 250);
-    const rTimer = setTimeout(() => {
-      sock.destroy();
-      finish({ hit: false, reason: 'response_timeout' });
-    }, 12_000);
-
-    sock.on('connect', () => {
-      connected = true;
-      clearTimeout(cTimer);
-      sock.end(`${JSON.stringify(payload)}\n`);
-    });
-    sock.on('data', (c) => chunks.push(c));
-    sock.on('end', () => {
-      clearTimeout(cTimer);
-      clearTimeout(rTimer);
-      try {
-        const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8'));
-        if (parsed.ok === false) {
-          finish({ hit: false, reason: 'daemon_error' });
-          return;
-        }
-        finish({ hit: true, response: parsed.response ?? null });
-      } catch {
-        finish({ hit: false, reason: 'invalid_json' });
-      }
-    });
-    sock.on('error', () => {
-      clearTimeout(cTimer);
-      clearTimeout(rTimer);
-      finish({ hit: false, reason: 'socket_error' });
-    });
-  });
 }
 
 async function emitFailClosedIfMutating(event, { eventName, client, reason }) {
@@ -146,49 +78,7 @@ async function main() {
     return;
   }
 
-  const cacheDir = process.env.COUNSEL_CACHE_DIR || join(homedir(), '.cache', 'counsel');
-  const sockPath = join(cacheDir, 'guard.sock');
-  const envOverrides = {};
-  for (const k of [
-    'COUNSEL_SKIP',
-    'COUNSEL_HOOK_DISABLED',
-    'COUNSEL_GUARD_OFF',
-    'COUNSEL_GUARD_MODE',
-    'COUNSEL_GUARD_SCOPE',
-    'COUNSEL_GUARD_FAIL_CLOSED',
-    'COUNSEL_GUARD_MODEL',
-    'COUNSEL_MODEL',
-    'COUNSEL_CONFIG_DIR',
-    'COUNSEL_CACHE_DIR',
-    'JEV_API_URL',
-    'TYPESAFE_AI_API_KEY',
-    'TYPESAFE_API_KEY',
-  ]) {
-    if (process.env[k] !== undefined) envOverrides[k] = process.env[k];
-  }
-
-  const daemonRes = await tryWarmDaemon(sockPath, { event, eventName, client, pushGateOnly, envOverrides });
-  if (daemonRes.hit) {
-    if (daemonRes.response) {
-      process.stdout.write(`${JSON.stringify(daemonRes.response)}\n`);
-    }
-    return;
-  }
-  // Do NOT double-run an in-flight Jev call or ledger mutation if the daemon accepted the request and timed out.
-  // For PreToolUse calls that cannot be proved strictly read-only/lock-exempt via canonical classification
-  // (including edits/patches under lock, non-empty write_stdin, non-readonly shell, and PR/push actions),
-  // fail CLOSED so a busy/timed-out daemon can NEVER silently permit an unverified mutation or publication!
-  if (daemonRes.reason === 'response_timeout') {
-    await emitFailClosedIfMutating(event, {
-      eventName,
-      client,
-      reason:
-        'Counsel Guardrail timed out waiting for daemon verification on a potentially mutating or publication tool call (fail-closed to protect Pre-Push Gate and Accountability Locks). Retry once the daemon is free.',
-    });
-    return;
-  }
-
-  // Fallback: direct lightweight in-process evaluation (fail-closed on unexpected error for mutating PreToolUse calls)
+  // Fail closed on an unexpected error for PreToolUse calls that can change something.
   try {
     const { evaluateHookEvent } = await import('../src/hook.mjs');
     const response = await evaluateHookEvent(event, { eventName, client, pushGateOnly });

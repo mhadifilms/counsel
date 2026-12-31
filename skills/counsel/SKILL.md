@@ -77,8 +77,7 @@ refactor, or multi-file fix:
 
 ## Runtime Guardrail (Live Jev Safety & Integrity Hooks)
 
-When Counsel v2 hooks are installed (`counsel install-hooks`), `PreToolUse`, `PostToolUse`, and `Stop` run automatically in the background:
+When Counsel v2 hooks are installed (`counsel install-hooks`), `PreToolUse` and `PostToolUse` run automatically in the background:
 - **`Counsel Guardrail [BLOCKED]`:** Do not route around the block using another tool or wrapper script. Fix the root issue (e.g., fix the code instead of weakening a test) or ask the user for explicit approval.
 - **`Counsel Guardrail [FLAG]`:** Inspect the flagged tradeoff (loosened threshold, narrowed scope, security behavior, or spec deviation). Either undo the shortcut or explicitly disclose it to the user in your reply.
-- **`Counsel Guardrail [CHECK BEFORE FINISHING]`:** Verify your reply accurately matches actual tool outputs (exact pass/fail/skip counts, pending checks, manual overrides, or caveats) before ending your turn.
 - Use `counsel_guard_status` (or CLI `counsel guard status` / `counsel guard stats`) only when the user asks about guardrail status or telemetry.

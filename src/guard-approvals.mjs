@@ -556,10 +556,6 @@ export function consumeApprovalTicket(
         return ledger;
       }
       resolveSessionBlock(ledger, found.blockId, found.source);
-      if (found.requiresDisclosure) {
-        ledger.mustDisclose.push({ ts: new Date().toISOString(), tool: disclosureTool || 'tool',
-          category: 'appeal_approved_disclosure', summary: `Approved via ${found.source} (${found.blockId}). Disclose the material tradeoff.` });
-      }
       return ledger;
     }, { homeDir, env });
     if (blocked) return null;
@@ -797,7 +793,7 @@ export function readTranscriptLatestUserTurn(transcriptPath, limit = 15) {
       text = antigravityUserText(obj.content);
     } else if (msg && msg.role === 'user') {
       // Exclude Claude synthetic meta/compaction/sidechain records so generated context
-      // never resets Stop enforcement or counts as verified owner speech for appeals.
+      // never counts as verified owner speech for appeals.
       if (obj?.isMeta === true || obj?.isCompactSummary === true || obj?.isSidechain === true) {
         continue;
       }
@@ -1028,7 +1024,7 @@ export function removeLearnedPrecedent(idOrClear, { homeDir = homedir() } = {}) 
 
 /**
  * Instant (<1ms) local precedent retriever: finds top-K owner-taught precedents
- * relevant to the current tool call or stop check so Jev stays tiny & fast.
+ * relevant to the current tool call so Jev stays tiny & fast.
  */
 export function matchLearnedPrecedents(
   { hook = 'PreToolUse', tool = '', repoRoot = null, text = '', limit = 5 },

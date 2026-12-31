@@ -18,7 +18,6 @@
     "./guard": "./src/guard.mjs",
     "./guard-approvals": "./src/guard-approvals.mjs",
     "./guard-config": "./src/guard-config.mjs",
-    "./guard-daemon": "./src/guard-daemon.mjs",
     "./guard-questions": "./src/guard-questions.mjs",
     "./hook": "./src/hook.mjs",
     "./jev": "./src/jev.mjs",

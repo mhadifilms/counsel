@@ -2,8 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFile, execFileSync, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
-import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
-import { createServer } from 'node:net';
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { once } from 'node:events';
 import { join, resolve } from 'node:path';
 import { DEFAULT_GUARD_CONFIG, readSessionLedger, writeSessionLedger } from '../src/guard-config.mjs';
@@ -12,7 +11,7 @@ import {
   readTranscriptUserMessages, recordBlockedIncident, resolveBlockedIncidentByHuman, reviewIncidents,
   updateBlockedIncident, verifyUserQuoteProof,
 } from '../src/guard-approvals.mjs';
-import { evaluatePostToolUse, evaluatePreToolGuard, hasSubstantiveVisibleAck, inspectReferencedScripts, readTranscriptDelta } from '../src/guard.mjs';
+import { evaluatePostToolUse, evaluatePreToolGuard, hasSubstantiveVisibleAck, inspectReferencedScripts } from '../src/guard.mjs';
 import { installHooks } from '../src/hook.mjs';
 
 const bin = resolve('bin/counsel.mjs');
@@ -74,7 +73,6 @@ test('Antigravity uses the actual human request and only a visible reply can ack
   const next = { ...event, toolCall: { name: 'edit_file', args: { Path: 'test/regression.mjs' } } };
   assert.match((await evaluatePreToolGuard(next, opts)).reason, /Accountability Lock/);
   append({ type: 'PLANNER_RESPONSE', source: 'MODEL', content: ack });
-  assert.deepEqual(readTranscriptDelta(transcriptPath).assistantMessages, [ack]);
   assert.equal((await evaluatePreToolGuard(next, opts)).decision, 'allow');
   assert.equal(getBlockedIncident(id, opts).visiblyAcknowledged, true);
   // A repeated denial reuses the request but cannot reuse the earlier disclosure.
@@ -212,40 +210,6 @@ test('existing grants remain usable only by the bound session and rejection revo
   updateBlockedIncident(other.id, { ticket: { ...expired, expiresAt: new Date(0).toISOString() } }, opts);
   assert.equal(resolveBlockedIncidentByHuman(other.id, opts).retry, 'expired');
   assert.equal(reviewIncidents({ ...opts, blockId: other.id })[0].retry, 'expired');
-});
-
-test('the installed hook uses the current guard exactly once when a daemon predates the approval format', async (t) => {
-  const opts = fixture(t);
-  const cache = join(opts.homeDir, '.cache', 'counsel');
-  const path = join(cache, 'guard.sock');
-  mkdirSync(cache, { recursive: true });
-  let requests = 0;
-  const server = createServer({ allowHalfOpen: true }, (socket) => {
-    requests++;
-    socket.resume();
-    socket.on('end', () => socket.end('{"ok":true,"response":null}\n'));
-  });
-  server.listen(path);
-  await once(server, 'listening');
-  t.after(() => server.close());
-  const hook = async (command) => {
-    const child = spawn(process.execPath, [resolve('bin/counsel-hook.mjs'), '--event', 'PreToolUse', '--client', 'claude'], cliOptions(opts));
-    let output = '';
-    child.stdout.on('data', (chunk) => { output += chunk; });
-    child.stdin.end(JSON.stringify(shell(opts, command)));
-    assert.equal((await once(child, 'close'))[0], 0);
-    return output ? JSON.parse(output) : null;
-  };
-  utimesSync(path, 1, 1);
-  const command = 'counsel approve blk-abcdef';
-  const denial = await hook(command);
-  assert.match(reason(denial), /counsel_self_tamper/);
-  assert.equal(requests, 0);
-  assert.equal(listBlockedIncidents(opts).length, 1);
-  const fresh = new Date(Date.now() + 1000);
-  utimesSync(path, fresh, fresh);
-  await hook('git status');
-  assert.equal(requests, 1);
 });
 
 test('the review CLI accepts literal JSON examples only for a standalone trusted review', async (t) => {
