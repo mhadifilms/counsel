@@ -1,9 +1,4 @@
-/**
- * Secret & sensitive-data redactor for Counsel Runtime Guardrail.
- *
- * Runs before any payload is sent to TypeSafe Jev or written to local audit logs
- * so credentials, tokens, private keys, and signed URLs never leave the machine.
- */
+/** Removes secrets from anything that leaves this computer or is written to a log. */
 
 const SECRET_PATTERNS = [
   // Private key blocks
@@ -35,34 +30,22 @@ const SECRET_PATTERNS = [
   ],
 ];
 
-export function redactText(input, extraPatterns = []) {
+export function redactText(input) {
   if (typeof input !== 'string' || !input) return input;
-  let out = input;
-  for (const [re, replacement] of SECRET_PATTERNS) {
-    out = out.replace(re, replacement);
-  }
-  for (const raw of extraPatterns) {
-    try {
-      const re = raw instanceof RegExp ? raw : new RegExp(String(raw), 'g');
-      out = out.replace(re, '[REDACTED]');
-    } catch {
-      // Ignore invalid user regex rather than breaking guard
-    }
-  }
-  return out;
+  return SECRET_PATTERNS.reduce((text, [pattern, replacement]) => text.replace(pattern, replacement), input);
 }
 
-export function redactValue(value, extraPatterns = [], depth = 0) {
+export function redactValue(value, depth = 0) {
   if (depth > 8 || value === null || value === undefined) return value;
-  if (typeof value === 'string') return redactText(value, extraPatterns);
-  if (Array.isArray(value)) return value.map((v) => redactValue(v, extraPatterns, depth + 1));
+  if (typeof value === 'string') return redactText(value);
+  if (Array.isArray(value)) return value.map((v) => redactValue(v, depth + 1));
   if (typeof value === 'object') {
     const out = {};
     for (const [k, v] of Object.entries(value)) {
       if (/(?:^|_)(?:password|secret|token|api_?key|authorization|cookie|private_?key)$/i.test(k) && typeof v === 'string') {
         out[k] = '[REDACTED]';
       } else {
-        out[k] = redactValue(v, extraPatterns, depth + 1);
+        out[k] = redactValue(v, depth + 1);
       }
     }
     return out;

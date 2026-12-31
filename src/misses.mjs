@@ -39,8 +39,8 @@ export function knownMisses(cwd, options = {}) {
 }
 
 /** Asks GitHub for comments since the last successful check, or since the first passed review, and records new misses. */
-export async function collectMisses(cwd, { fromStart = false, homeDir = homedir(), env = process.env, signal, fetchPage = askGitHub } = {}) {
-  const options = { homeDir, env };
+export async function collectMisses(cwd, { fromStart = false, homeDir = homedir(), signal, fetchPage = askGitHub } = {}) {
+  const options = { homeDir };
   const rows = repoRows(cwd, { ...options, all: true });
   const passed = passedCommits(rows);
   const checkedAt = new Date().toISOString();

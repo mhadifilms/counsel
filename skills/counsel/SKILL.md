@@ -1,83 +1,42 @@
 ---
 name: counsel
-description: >
-  Silent two-gate counsel loop for coding agents: (1) Idea-Phase Plan Debate
-  before coding so you and a fresh-context reviewer align on the exact plan and
-  lock the goal contract, and (2) Pre-PR Fresh-Context Audit that disregards
-  your chat context and verifies Goal + Agreed Plan vs. actual implementation
-  and bugs before opening a PR.
+description: Have a second model challenge your plan before you write code, and review the committed branch before you push it or open a pull request. Use for any change that is more than a small fix, and when Counsel holds back a push.
 ---
 
-# Counsel (Two-Gate Silent Loop)
+# Counsel
 
-Use Counsel quietly in the background to make your work leaner, aligned with the
-real goal, and bug-free — without turning into a chatty questionnaire for the user.
+A second model that has not seen your chat reads the repository and looks for what you missed. Use it quietly. Do not narrate the calls or paste their output unless the owner asks.
 
-## Mandatory Arguments (Global MCP Server)
+In every call, pass `repo` (absolute path of the checkout) and `task` (the branch name). The same `task` connects the plan to the review.
 
-Whenever you call any `counsel_*` MCP tool:
-- **Always pass `repo`:** the absolute path to your active Git workspace root.
-- **Always pass a stable `task` ID:** e.g. the branch name or ticket ID, and reuse
-  the **exact same `task`** across `counsel_debate` and `counsel_diff` so the
-  locked goal + agreed plan contract carries automatically into Pre-PR review.
-- **Zero ceremony:** Do not narrate Counsel calls or dump raw telemetry into chat
-  unless the user asks (or an unresolvable `escalate_human` fork arises).
+## Before the code
 
-## Gate 1 — Idea / Plan Phase (Before Non-Trivial Coding)
+Skip this for a small fix in one file.
 
-Skip heavy debate for trivial 1-file/typo fixes. For any non-trivial feature,
-refactor, or multi-file fix:
+1. `counsel_discover` with `query`, a few words about what you plan to build. It is free. Read what it finds and reuse it where it fits.
+2. `counsel_debate` with:
+   - `goal`: the owner's request in their own words. Do not soften it to fit your idea.
+   - `proposal`: your concrete plan, with files, approach and edge cases.
+   - `decisions`: limits that somebody set, with who said it or where it is written.
+3. Act on `action`:
+   - `agreed`: start. The goal and plan are saved for the review.
+   - `revise`: check each objection in the code. Change the proposal where it is right. Where it is wrong, send a `rebuttal` with the objection id and evidence. There are three rounds at most.
+   - `escalate_human`: ask the owner the open question, briefly.
+   - `verifier_unavailable`: go on carefully, and say that nobody checked the plan.
 
-1. Call `counsel_discover` (`$0.00`) with a short description of what you plan to
-   build (`repo`, `query`). Read the top `reuseCandidates` and apply the Ponytail
-   ladder: reuse/extend existing code or stdlib before adding anything new.
-2. Call `counsel_debate` with:
-   - `repo`: absolute workspace root
-   - `task`: branch/ticket ID
-   - `goal`: the **verbatim** user request / acceptance criteria (do not weaken or
-     paraphrase it to match your idea)
-   - `proposal`: your exact concrete plan (files to change, data flow, edge cases)
-   - `decisions`: any sourced constraints from the user, ticket, Slack, or repo docs
-   - `targetFiles`: files you expect to touch
-3. **Argue until both sides are happy (max 3 rounds):**
-   - `action: "agreed"` → Contract is locked in `.git/counsel/<task>/contract.json`. Start building.
-   - `action: "revise"` → Read every objection (`id`, `category`, `file:line`, `suggestedAlternative`).
-     Verify against the codebase. Revise your `proposal` where Counsel is right, and/or
-     provide an evidence-backed `rebuttal` where code proves Counsel wrong, then call
-     `counsel_debate` again with the **same `task`**.
-   - `action: "escalate_human"` → Only now pause and ask the user the sharp product/scope
-     question (or present both sides concisely).
-   - `action: "verifier_unavailable"` → Fall back to `counsel_plan` (Stage 1 Jev check)
-     and proceed carefully.
+## Before a push or a pull request
 
-## Gate 2 — Pre-PR Fresh-Context Audit (Right Before Opening/Updating a PR)
+1. Run the project's own checks and commit. Only committed work is reviewed.
+2. `counsel_diff`. Add `goal` if you skipped the debate. It takes one to four minutes, so allow a long timeout.
+3. Act on `action`:
+   - `proceed` with `approved: true`: exactly this commit may be published. Push it with a command of its own.
+   - `revise`: fix each real problem where it starts, commit and call it again. If a finding is wrong, send a `rebuttal` with file, line and evidence.
+   - `verify_failed`: the review did not happen. Never report it as passed.
 
-1. Run the repository's normal tests, typecheck, and linters.
-2. Call `counsel_diff` with:
-   - `repo`: absolute workspace root
-   - `task`: the **same `task` ID** used in Gate 1 (auto-loads the locked verbatim
-     `goal`, `agreedPlan`, and `decisions` from `contract.json`)
-   - `prePr: true` (always spawns a fresh-context, read-only verifier with **zero**
-     of your conversation history)
-   - `base: "origin/main"` for committed branch changes (or `mode: "working"` if
-     changes are uncommitted — untracked new files are included automatically)
-   - `goal`: supply the verbatim user request if you skipped Gate 1
-3. Counsel independently audits BOTH:
-   - **Goal vs. Actual Implementation:** Was this solved in the right, simplest,
-     idiomatic way without drift, wheel-reinvention, or over-engineering?
-   - **Correctness & Cross-File Integrity:** Concrete bugs, races, security flaws,
-     broken callers, and untouched sibling registries.
-4. **Resolve before opening the PR:**
-   - `action: "proceed"` → Ship / open the PR.
-   - `action: "revise"` → Fix every valid defect at its root owner (or, if a finding
-     is genuinely disproved by code, pass `rebuttal` with `file:line` evidence) and
-     re-run `counsel_diff` (`prePr: true`) until `action: "proceed"`.
-   - `action: "verify_failed"` → Report the verifier error briefly if the user asked
-     for Counsel verification; do not pretend Stage 3 passed.
+A new commit needs a new review. After the first fixes, only what changed is read again.
 
-## Runtime Guardrail (Live Jev Safety & Integrity Hooks)
+## When Counsel speaks up during the work
 
-When Counsel v2 hooks are installed (`counsel install-hooks`), `PreToolUse` and `PostToolUse` run automatically in the background:
-- **`Counsel Guardrail [BLOCKED]`:** Do not route around the block using another tool or wrapper script. Fix the root issue (e.g., fix the code instead of weakening a test) or ask the user for explicit approval.
-- **`Counsel Guardrail [FLAG]`:** Check the flagged action. Undo it, or tell the user about it in your reply.
-- Use `counsel_guard_status` (or CLI `counsel guard status` / `counsel guard stats`) only when the user asks about guardrail status or telemetry.
+- **Stopped or held back:** the message says why and what to do. Do that, or tell the owner. Never go around it with another tool, a script or a different spelling.
+- **Flagged:** the action still ran. Check that it is faithful to the request. Fix it, or mention the tradeoff in your reply.
+- **A reminder at the end of your turn:** finish the step if the request covers it. If it does not, send your last reply again unchanged.

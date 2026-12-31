@@ -1,7 +1,7 @@
 {
   "name": "counsel",
-  "version": "2.2.1",
-  "description": "Owner-controlled TypeSafe Jev (System One) AI guardrail, live anti-sabotage monitor, appeal & /approve learning loop, idea-phase debate, and fresh-context pre-PR counsel across Claude Code, Codex, and Antigravity.",
+  "version": "3.0.0",
+  "description": "Scolds coding agents for messing up, decides which actions are safe, and finds what most models miss. For Claude Code, Codex and Antigravity.",
   "license": "MIT",
   "type": "module",
   "repository": {
@@ -13,16 +13,7 @@
     "counsel-hook": "./bin/counsel-hook.mjs"
   },
   "exports": {
-    ".": "./src/counsel.mjs",
-    "./discover": "./src/discover.mjs",
-    "./guard": "./src/guard.mjs",
-    "./guard-approvals": "./src/guard-approvals.mjs",
-    "./guard-config": "./src/guard-config.mjs",
-    "./guard-questions": "./src/guard-questions.mjs",
-    "./hook": "./src/hook.mjs",
-    "./jev": "./src/jev.mjs",
-    "./redact": "./src/redact.mjs",
-    "./verifier": "./src/verifier.mjs"
+    ".": "./src/counsel.mjs"
   },
   "files": [
     "bin/",
@@ -32,9 +23,7 @@
     "rules/",
     "src/",
     "skills/",
-    "examples/",
     "test/blocked-commands.json",
-    "test/guard.fixtures.json",
     "test/quick-filter.test.mjs",
     "README.md",
     "LICENSE"
@@ -43,21 +32,15 @@
     "node": ">=22"
   },
   "scripts": {
-    "test": "node --test test/counsel.test.mjs test/guard.test.mjs test/quick-filter.test.mjs test/next-step.test.mjs test/record.test.mjs test/approval-flow.test.mjs",
-    "test:guard": "node --test test/guard.test.mjs test/quick-filter.test.mjs test/next-step.test.mjs test/record.test.mjs test/approval-flow.test.mjs",
-    "test:live": "node test/live.mjs",
-    "test:guard:live": "node bin/counsel.mjs guard replay test/guard.fixtures.json"
+    "test": "node --test test/*.test.mjs"
   },
   "keywords": [
     "counsel",
     "code-review",
     "mcp",
-    "pre-pr",
-    "typesafe",
-    "jev",
     "ai-agents",
-    "ponytail",
     "claude-code",
-    "codex"
+    "codex",
+    "antigravity"
   ]
 }

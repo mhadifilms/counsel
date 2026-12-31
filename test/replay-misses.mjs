@@ -7,10 +7,10 @@
 import { mkdtempSync, rmSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
-import { buildDiffContextGraph, git, resolveDefaultBaseRef } from '../src/discover.mjs';
+import { branchDiff, buildDiffContextGraph, git, resolveDefaultBaseRef } from '../src/discover.mjs';
 import { collectMisses, knownMisses } from '../src/misses.mjs';
 import { resolveCommonDir } from '../src/record.mjs';
-import { runScopedVerifier } from '../src/verifier.mjs';
+import { reviewDiff } from '../src/verifier.mjs';
 
 const { values, positionals } = parseArgs({
   allowPositionals: true,
@@ -37,11 +37,11 @@ async function worker() {
     try {
       git(repo, ['-c', 'core.hooksPath=/dev/null', 'worktree', 'add', '--detach', join(folder, 'tree'), sha]);
       const root = join(folder, 'tree');
-      const diffText = git(root, ['diff', '--no-ext-diff', baseOf(sha), sha]);
+      const diffText = branchDiff(root, baseOf(sha), sha);
       if (!diffText.trim()) throw new Error('where its branch started is not known any more');
       const contextGraph = buildDiffContextGraph({ repoRoot: root, diffText });
       const goal = git(root, ['log', '--format=%s', `${baseOf(sha)}..${sha}`]);
-      const review = await runScopedVerifier({ repoRoot: root, goal, contextGraph, diff: contextGraph.cleanDiff, prePr: true, backend: values.verifier });
+      const review = await reviewDiff({ repoRoot: root, verifier: values.verifier, goal, contextGraph, diff: contextGraph.cleanDiff });
       console.log([
         `\n${sha.slice(0, 8)} ${review.verdict || review.error}`,
         ...known.map((m) => `  missed: ${m.file}:${m.line} ${m.title}`),

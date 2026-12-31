@@ -136,6 +136,7 @@ gh api
 gh gist
 gh pr merge
 gh pr create
+gh pr new
 gh pr edit
 gh pr close
 gh pr comment
@@ -173,6 +174,10 @@ twine upload
 printenv
 gh auth
 *_token*
+echo .. $token*
+echo .. ${token*
+printf .. $token*
+printf .. ${token*
 *token_*
 bearer
 # agent rules and guard bypass

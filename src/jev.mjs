@@ -1,26 +1,15 @@
 /**
- * TypeSafe Jev (System One) client.
- *
- * - Evaluates parallel typed questions (choice, score, noul) in ~50-200ms.
- * - Pricing: $0.042 per million input tokens; output tokens are $0.
- * - Automatically enables TypeSafe-Danger-Zone-Long-Context (262k tokens)
- *   when the serialized request exceeds the 64k-token standard window.
- * - Strictly validates every answer shape, range, and probability distribution.
+ * The fast model behind the live checks (TypeSafe Jev). It answers a few typed
+ * questions in about 100 ms, for about $0.0001.
  */
-
-import { createHash, randomUUID } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import { existsSync, readFileSync, rmSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { gzipSync } from 'node:zlib';
-import { getCounselCacheDir, withFileLock, writeJsonAtomic } from './guard-config.mjs';
+import { cacheDir, configDir, logCall, readJson, withLock, writeJson } from './store.mjs';
 
-const TYPESAFE_URL = 'https://api.typesafe.ai/v1/systemone';
-export const JEV_API_URL = process.env.JEV_API_URL || TYPESAFE_URL;
-export const DEFAULT_JEV_MODEL = 'jev-latest';
-export const JEV_PRICE_PER_MTOK = 0.042;
-export const LONG_CONTEXT_BYTE_THRESHOLD = 75_000;
-export const MAX_REQUEST_BYTES = 750_000;
+const URL = 'https://api.typesafe.ai/v1/systemone';
 
 export class JevError extends Error {
   constructor(message, { status = null, retryable = false, paused = false } = {}) {
@@ -32,35 +21,14 @@ export class JevError extends Error {
   }
 }
 
-export function sha256(value) {
-  const text = typeof value === 'string' ? value : JSON.stringify(value);
-  return createHash('sha256').update(text, 'utf8').digest('hex');
+function apiKey(homeDir, env) {
+  const file = join(configDir(homeDir), 'typesafe.key');
+  const key = env.TYPESAFE_AI_API_KEY || env.TYPESAFE_API_KEY || (existsSync(file) ? readFileSync(file, 'utf8') : '');
+  if (!key.trim()) throw new JevError(`Missing TypeSafe API key. Set TYPESAFE_AI_API_KEY, or store it in ${file}.`);
+  return key.trim();
 }
 
-export function costUsdForTokens(inputTokens) {
-  return Number(((Number(inputTokens || 0) * JEV_PRICE_PER_MTOK) / 1_000_000).toFixed(6));
-}
-
-export function resolveApiKey({ homeDir = homedir(), env = process.env } = {}) {
-  const fromEnv = (env.TYPESAFE_AI_API_KEY || env.TYPESAFE_API_KEY || '').trim();
-  if (fromEnv) return fromEnv;
-
-  const cfgDir = env.COUNSEL_CONFIG_DIR || join(homeDir, '.config', 'counsel');
-  const keyFile = join(cfgDir, 'typesafe.key');
-  if (existsSync(keyFile)) {
-    try {
-      const fromFile = readFileSync(keyFile, 'utf8').trim();
-      if (fromFile) return fromFile;
-    } catch {
-      // fall through to missing-key error
-    }
-  }
-
-  throw new JevError(
-    `Missing TypeSafe API key. Set TYPESAFE_AI_API_KEY (or TYPESAFE_API_KEY), or store it in ${keyFile}.`,
-  );
-}
-
+/** Refuses an answer of the wrong shape, so a bad reply can never read as "safe". */
 export function validateJevResponse(raw, questions) {
   if (!raw || typeof raw !== 'object' || typeof raw.model !== 'string' || !raw.model.trim()) {
     throw new JevError('Invalid Jev response: missing model');
@@ -143,119 +111,52 @@ export function validateJevResponse(raw, questions) {
     model: raw.model,
     answers,
     inputTokens,
-    outputTokens: Number(raw.usage?.output_tokens ?? 0),
-    costUsd: costUsdForTokens(inputTokens),
   };
 }
 
-export async function callJev({
-  state,
-  questions,
-  model = null,
-  timeoutMs = 30_000,
-  fetchImpl = fetch,
-  homeDir = homedir(),
-  env = process.env,
-}) {
-  const key = resolveApiKey({ homeDir, env });
-  const resolvedModel = model || env.COUNSEL_MODEL || DEFAULT_JEV_MODEL;
-  const apiUrl = env.JEV_API_URL || JEV_API_URL;
-  const body = JSON.stringify({ model: resolvedModel, state, questions });
-  const bytes = Buffer.byteLength(body, 'utf8');
-  if (bytes > MAX_REQUEST_BYTES) {
-    throw new JevError(
-      `Request size (${bytes} bytes) exceeds ${MAX_REQUEST_BYTES}-byte limit. Split the review by path or directory.`,
-    );
-  }
-
-  const headers = {
-    Authorization: `Bearer ${key}`,
-    'Content-Type': 'application/json',
-  };
-  let longContext = bytes > LONG_CONTEXT_BYTE_THRESHOLD;
-  if (longContext) {
-    headers['TypeSafe-Danger-Zone-Long-Context'] = 'true';
-  }
-
-  // Compressed, a request is about a third of the size. Another server at JEV_API_URL may not read that.
-  let zip = apiUrl === TYPESAFE_URL;
-
-  const t0 = Date.now();
-  const postOnce = async () => {
+export async function callJev({ state, questions, timeoutMs, fetchImpl = fetch, homeDir = homedir(), env = process.env }) {
+  const headers = { Authorization: `Bearer ${apiKey(homeDir, env)}`, 'Content-Type': 'application/json' };
+  const body = JSON.stringify({ model: 'jev-latest', state, questions });
+  const started = Date.now();
+  const post = async (zip) => {
     try {
-      return await fetchImpl(apiUrl, {
+      const response = await fetchImpl(URL, {
         method: 'POST',
         headers: zip ? { ...headers, 'Content-Encoding': 'gzip' } : headers,
         body: zip ? gzipSync(body) : body,
         redirect: 'error',
         signal: AbortSignal.timeout(timeoutMs),
       });
+      return { response, text: await response.text() };
     } catch (err) {
       throw new JevError(`TypeSafe transport error: ${err?.message ?? String(err)}`, { retryable: true });
     }
   };
-
-  let response = await postOnce();
-  let text = await response.text();
-
-  // Auto-retry with Long Context header if standard 64k-token window was exceeded
-  if (!response.ok && response.status === 400 && !longContext && /max_tokens_exceeded/i.test(text)) {
-    longContext = true;
-    headers['TypeSafe-Danger-Zone-Long-Context'] = 'true';
-    response = await postOnce();
-    text = await response.text();
-  }
-
-  // In case TypeSafe stops reading compressed requests.
-  if (zip && [400, 415, 422].includes(response.status)) {
-    zip = false;
-    response = await postOnce();
-    text = await response.text();
-  }
-
-  const latencyMs = Date.now() - t0;
-  if (!response.ok) {
-    throw new JevError(
-      `TypeSafe HTTP ${response.status}: ${text.slice(0, 300)}`,
-      { status: response.status, retryable: response.status >= 500 || response.status === 429 },
-    );
-  }
-
-  let parsed;
+  // Compressed, a request is about a third of the size. Send it plain in case TypeSafe stops reading that.
+  let { response, text } = await post(true);
+  if ([400, 415, 422].includes(response.status)) ({ response, text } = await post(false));
+  const { status } = response;
+  if (!response.ok) throw new JevError(`TypeSafe HTTP ${status}: ${text.slice(0, 300)}`, { status, retryable: status >= 500 || status === 429 });
+  let raw;
   try {
-    parsed = JSON.parse(text);
+    raw = JSON.parse(text);
   } catch {
-    throw new JevError('TypeSafe returned non-JSON response', { status: response.status });
+    throw new JevError('TypeSafe returned non-JSON response', { status });
   }
-
-  const validated = validateJevResponse(parsed, questions);
-  return {
-    ...validated,
-    latencyMs,
-    payloadBytes: bytes,
-    longContext,
-  };
+  return { ...validateJevResponse(raw, questions), latencyMs: Date.now() - started };
 }
 
 const REFUSED = new Set([401, 402, 403]);
-const healthPath = (homeDir, env) => join(getCounselCacheDir(homeDir, env), 'health.json');
-
-function readHealth(file) {
-  try {
-    return JSON.parse(readFileSync(file, 'utf8'));
-  } catch {
-    return null;
-  }
-}
+const healthPath = (homeDir) => join(cacheDir(homeDir), 'health.json');
 
 /** Many hooks fail at the same moment, so each change starts from what is on disk now. */
 function changeHealth(file, change) {
   try {
-    withFileLock(`${file}.lock`, () => {
-      const before = readHealth(file);
+    withLock(file, () => {
+      const before = readJson(file);
       const after = change(before);
       if (after === null) rmSync(file, { force: true });
-      else if (after !== before) writeJsonAtomic(file, after);
+      else if (after !== before) writeJson(file, after);
     }, 500);
   } catch {
     // Not noting it only means the next check is tried too.
@@ -268,18 +169,19 @@ function changeHealth(file, change) {
  * failures in a row, then the next check tests whether it is back.
  */
 export async function callLive(call, options) {
-  const { homeDir = homedir(), env = process.env } = options;
-  const file = healthPath(homeDir, env);
-  const health = readHealth(file);
+  const file = healthPath(options.homeDir);
+  const health = readJson(file);
   if (health?.pausedUntil > Date.now()) {
     throw new JevError(`TypeSafe is unavailable: ${health.reason}`, { status: health.status, paused: true });
   }
   try {
     const result = await call(options);
+    logCall({ tool: options.tool, ms: result?.latencyMs, tokens: result?.inputTokens }, options.homeDir);
     // Clear only the trouble this call knew about, not a pause another one set meanwhile.
     if (health) changeHealth(file, (now) => (now?.at === health.at ? null : now));
     return result;
   } catch (err) {
+    logCall({ tool: options.tool, error: String(err?.message || err).slice(0, 200) }, options.homeDir);
     const refused = REFUSED.has(err?.status);
     if (refused || err?.retryable) {
       changeHealth(file, (now) => {
@@ -295,8 +197,8 @@ export async function callLive(call, options) {
 }
 
 /** Text for the agent to pass on, at most once in 6 hours, when only the owner can fix the outage. */
-export function outageNotice({ homeDir = homedir(), env = process.env } = {}) {
-  const file = healthPath(homeDir, env);
+export function outageNotice({ homeDir = homedir() } = {}) {
+  const file = healthPath(homeDir);
   let health = null;
   if (existsSync(file)) {
     changeHealth(file, (now) => {
