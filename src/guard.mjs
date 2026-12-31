@@ -35,6 +35,10 @@ import {
   mutateSessionLedger,
   readAuditRecords,
   readSessionLedger,
+  resolveHookSessionId,
+  resolveRepoRoot,
+  switchedOff,
+  workspaceCwd,
 } from './guard-config.mjs';
 import {
   buildAppealQuestions,
@@ -2358,25 +2362,6 @@ function getClient(event, explicitClient) {
   return explicitClient || 'claude';
 }
 
-/**
- * Shared canonical session ID resolver across ALL hook lifecycle events
- * (`UserPromptSubmit`, `PreToolUse`, `PostToolUse`, `PostToolUseFailure`,
- * and interactive `write_stdin` state).
- */
-export function resolveHookSessionId(event, cwd = null) {
-  const effectiveCwd =
-    cwd ||
-    event?.cwd ||
-    (Array.isArray(event?.workspacePaths) ? event.workspacePaths[0] : null) ||
-    process.cwd();
-  const id = event?.session_id || event?.sessionId || event?.conversation_id || event?.conversationId;
-  return id ? String(id) : `cwd:${effectiveCwd}`;
-}
-
-function workspaceCwd(event) {
-  return event?.cwd || (Array.isArray(event?.workspacePaths) && event.workspacePaths[0]) || process.cwd();
-}
-
 export function toolWorkingDirectory(event, rawName, input) {
   const workspace = workspaceCwd(event);
   if (event?.toolCall && rawName === 'run_command' && typeof input.Cwd === 'string' && input.Cwd) {
@@ -4179,18 +4164,6 @@ export function formatPreToolHookOutput(client, verdict, message) {
   return null;
 }
 
-function resolveRepoRoot(cwd) {
-  if (!cwd) return null;
-  let dir = resolve(cwd);
-  for (let i = 0; i < 24; i += 1) {
-    if (existsSync(join(dir, '.git'))) return dir;
-    const parent = dirname(dir);
-    if (parent === dir) break;
-    dir = parent;
-  }
-  return null;
-}
-
 function resolveGitDir(repoRoot) {
   if (!repoRoot) return null;
   const dotGit = join(repoRoot, '.git');
@@ -4275,16 +4248,15 @@ export function evaluateUserPromptSubmit(event, { homeDir = homedir(), env = pro
   // Ignore purely synthetic harness notifications (Claude <task-notification>, T3 PR updates,
   // old Codex Stop retries) while preserving real human instructions wrapped in reminders.
   if (!prompt) {
-    if (transcriptPath) {
-      mutateSessionLedger(
-        sessionId,
-        (prev) => {
-          if (!prev.transcriptPath) prev.transcriptPath = transcriptPath;
-          return prev;
-        },
-        { homeDir, env },
-      );
-    }
+    mutateSessionLedger(
+      sessionId,
+      (prev) => {
+        if (transcriptPath && !prev.transcriptPath) prev.transcriptPath = transcriptPath;
+        prev.turnOrigin = 'automated';
+        return prev;
+      },
+      { homeDir, env },
+    );
     return null;
   }
 
@@ -4344,6 +4316,7 @@ export function evaluateUserPromptSubmit(event, { homeDir = homedir(), env = pro
       return {
         ...prev,
         turnId: (prev.turnId || 0) + 1,
+        turnOrigin: 'owner',
         sessionGoal: nextGoal,
         lastUserPrompt: prompt.slice(0, 2500),
         lastUserPromptFingerprint: promptFingerprint(prompt),
@@ -6314,7 +6287,7 @@ export async function evaluatePreToolGuard(
   } = {},
 ) {
   const client = getClient(event, explicitClient);
-  if (env.COUNSEL_SKIP === '1' || env.COUNSEL_HOOK_DISABLED === '1' || env.COUNSEL_GUARD_OFF === '1') {
+  if (switchedOff(env)) {
     return formatPreToolHookOutput(client, 'allow', '');
   }
 

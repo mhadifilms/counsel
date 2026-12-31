@@ -43,6 +43,7 @@ import {
   tokenizeSegment,
   toolWorkingDirectory,
 } from './guard.mjs';
+import { suggestNextStep } from './next-step.mjs';
 import { saveGlobalGuardConfig, VALID_MODES, VALID_SCOPES } from './guard-config.mjs';
 
 export { analyzeShellPublications, splitShellSegments, tokenizeSegment };
@@ -1233,7 +1234,9 @@ export async function evaluateHookEvent(
     });
   }
 
-  // Sessions started before an upgrade still send Stop, which Counsel no longer checks.
+  if (resolvedEvent === 'Stop' && client !== 'antigravity') {
+    return suggestNextStep(event, { homeDir, env, callJevImpl });
+  }
   if (resolvedEvent !== 'PreToolUse') {
     return client === 'antigravity' && resolvedEvent === 'Stop' ? { decision: 'allow' } : null;
   }
@@ -1305,6 +1308,9 @@ export function installHooks({
   includeRuntimeGuard = true,
 } = {}) {
   const resolvedBin = resolve(binPath);
+  const stopEntry = (client) => ({
+    hooks: [{ type: 'command', command: buildHookCommand(resolvedBin, 'Stop', client), timeout: 15 }],
+  });
   const installed = { hooks: [], rules: [], symlinks: [], guardConfig: null };
 
   if (guardMode || guardScope) {
@@ -1363,7 +1369,7 @@ export function installHooks({
           },
         ],
       });
-      removeCounselEventHook(resolvedHooksTarget, 'Stop');
+      upsertEventHook(resolvedHooksTarget, 'Stop', stopEntry('codex'));
     } else {
       for (const ev of ['UserPromptSubmit', 'PostToolUse', 'PostToolUseFailure', 'Stop']) {
         removeCounselEventHook(resolvedHooksTarget, ev);
@@ -1428,7 +1434,7 @@ export function installHooks({
               matcher: '(^|.*[_.])(Bash|bash|exec|exec_command|write_stdin|shell|shell_command|Edit|Write|MultiEdit|apply_patch|ApplyPatch)$|^mcp__.*',
               hooks: [{ type: 'command', command: buildHookCommand(resolvedBin, 'PostToolUse', 'codex'), timeout: 5 }],
             });
-            removeCounselEventHook(upsertTarget, 'Stop');
+            upsertEventHook(upsertTarget, 'Stop', stopEntry('codex'));
           } else {
             for (const ev of ['UserPromptSubmit', 'PostToolUse', 'PostToolUseFailure', 'Stop']) {
               removeCounselEventHook(upsertTarget, ev);
@@ -1507,7 +1513,7 @@ export function installHooks({
           },
         ],
       });
-      removeCounselEventHook(settingsPath, 'Stop');
+      upsertEventHook(settingsPath, 'Stop', stopEntry('claude'));
       if (approveCmdBody) {
         const cmdDir = join(dir, 'commands');
         mkdirSync(cmdDir, { recursive: true });

@@ -38,8 +38,8 @@
     "node": ">=22"
   },
   "scripts": {
-    "test": "node --test test/counsel.test.mjs test/guard.test.mjs test/quick-filter.test.mjs test/approval-flow.test.mjs",
-    "test:guard": "node --test test/guard.test.mjs test/quick-filter.test.mjs test/approval-flow.test.mjs",
+    "test": "node --test test/counsel.test.mjs test/guard.test.mjs test/quick-filter.test.mjs test/next-step.test.mjs test/approval-flow.test.mjs",
+    "test:guard": "node --test test/guard.test.mjs test/quick-filter.test.mjs test/next-step.test.mjs test/approval-flow.test.mjs",
     "test:live": "node test/live.mjs",
     "test:guard:live": "node bin/counsel.mjs guard replay test/guard.fixtures.json"
   },

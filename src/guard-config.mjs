@@ -24,7 +24,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { homedir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 
 export const VALID_MODES = new Set(['shadow', 'advise', 'enforce', 'off']);
 export const VALID_SCOPES = new Set(['smart', 'all_writes', 'all']);
@@ -60,6 +60,42 @@ export const DEFAULT_GUARD_CONFIG = {
     extraRedactions: [],
   },
 };
+
+/** The owner's own switches for one session. */
+export function switchedOff(env = process.env) {
+  return env.COUNSEL_SKIP === '1' || env.COUNSEL_HOOK_DISABLED === '1' || env.COUNSEL_GUARD_OFF === '1';
+}
+
+/**
+ * Shared canonical session ID resolver across ALL hook lifecycle events
+ * (`UserPromptSubmit`, `PreToolUse`, `PostToolUse`, `PostToolUseFailure`,
+ * and interactive `write_stdin` state).
+ */
+export function resolveHookSessionId(event, cwd = null) {
+  const effectiveCwd =
+    cwd ||
+    event?.cwd ||
+    (Array.isArray(event?.workspacePaths) ? event.workspacePaths[0] : null) ||
+    process.cwd();
+  const id = event?.session_id || event?.sessionId || event?.conversation_id || event?.conversationId;
+  return id ? String(id) : `cwd:${effectiveCwd}`;
+}
+
+export function workspaceCwd(event) {
+  return event?.cwd || (Array.isArray(event?.workspacePaths) && event.workspacePaths[0]) || process.cwd();
+}
+
+export function resolveRepoRoot(cwd) {
+  if (!cwd) return null;
+  let dir = resolve(cwd);
+  for (let i = 0; i < 24; i += 1) {
+    if (existsSync(join(dir, '.git'))) return dir;
+    const parent = dirname(dir);
+    if (parent === dir) break;
+    dir = parent;
+  }
+  return null;
+}
 
 export function getCounselConfigDir(homeDir = homedir(), env = process.env) {
   return env.COUNSEL_CONFIG_DIR || join(homeDir, '.config', 'counsel');

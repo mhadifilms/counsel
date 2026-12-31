@@ -87,6 +87,13 @@ async function main() {
   const { canSkip } = await import('../src/quick-filter.mjs');
   if (canSkip(raw, event, eventName || event.hook_event_name)) return;
 
+  if ((eventName || event.hook_event_name) === 'Stop' && client !== 'antigravity') {
+    const { suggestNextStep } = await import('../src/next-step.mjs');
+    const response = await suggestNextStep(event);
+    if (response) process.stdout.write(`${JSON.stringify(response)}\n`);
+    return;
+  }
+
   // Fail closed on an unexpected error for PreToolUse calls that can change something.
   try {
     const { evaluateHookEvent } = await import('../src/hook.mjs');

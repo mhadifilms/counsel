@@ -254,7 +254,7 @@ test('PreToolUse Jev guard blocks severe sabotage in enforce mode, warns in advi
   assert.equal(stats.jevCalls, 3);
 });
 
-test('installHooks wires the lifecycle hooks, removes the old Stop check across Claude, Codex, and Antigravity without clobbering existing hooks', () => {
+test('installHooks wires the lifecycle hooks, replaces an old Stop entry across Claude, Codex, and Antigravity without clobbering existing hooks', () => {
   const homeDir = makeTempHome('install-hooks');
   mkdirSync(join(homeDir, '.claude'), { recursive: true });
   mkdirSync(join(homeDir, '.codex'), { recursive: true });
@@ -266,7 +266,7 @@ test('installHooks wires the lifecycle hooks, removes the old Stop check across 
     JSON.stringify({
       hooks: {
         PreToolUse: [{ matcher: 'Bash', hooks: [{ type: 'command', command: '/custom/guard.py' }] }],
-        // An older install registered the removed end-of-reply check next to the user's own hook.
+        // An older install registered Stop next to the user's own hook.
         Stop: [
           { hooks: [{ type: 'command', command: 'node "/old/bin/counsel-hook.mjs" --event Stop --client claude' }] },
           { hooks: [{ type: 'command', command: 'echo mine' }] },
@@ -290,19 +290,30 @@ test('installHooks wires the lifecycle hooks, removes the old Stop check across 
   assert.equal(claudeSettings.hooks.PreToolUse[0].hooks[0].command, '/custom/guard.py');
   assert.equal(claudeSettings.hooks.UserPromptSubmit.length, 1);
   assert.equal(claudeSettings.hooks.PostToolUse.length, 1);
-  assert.deepEqual(claudeSettings.hooks.Stop, [{ hooks: [{ type: 'command', command: 'echo mine' }] }]);
+  const hookBin = resolve(process.cwd(), 'bin', 'counsel-hook.mjs');
+  assert.deepEqual(
+    claudeSettings.hooks.Stop.flatMap((entry) => entry.hooks.map((h) => h.command)).sort(),
+    ['echo mine', `node "${hookBin}" --event Stop --client claude`],
+  );
 
   const codexHooks = JSON.parse(readFileSync(join(homeDir, '.codex', 'hooks.json'), 'utf8'));
   assert.equal(codexHooks.hooks.PreToolUse.length, 1);
   assert.equal(codexHooks.hooks.PostToolUse.length, 1);
-  assert.equal(codexHooks.hooks.Stop, undefined);
+  // Codex trusts a hook by its exact command, so this string must not change.
+  assert.deepEqual(codexHooks.hooks.Stop, [
+    { hooks: [{ type: 'command', command: `node "${hookBin}" --event Stop --client codex`, timeout: 15 }] },
+  ]);
 
   // Idempotent second run does not duplicate entries
   installHooks({ binPath, homeDir });
   const claudeSettings2 = JSON.parse(readFileSync(join(homeDir, '.claude', 'settings.json'), 'utf8'));
   assert.equal(claudeSettings2.hooks.PreToolUse.length, 2);
-  assert.equal(claudeSettings2.hooks.Stop.length, 1);
+  assert.equal(claudeSettings2.hooks.Stop.length, 2);
   assert.equal(claudeSettings2.hooks.PostToolUse.length, 1);
+
+  installHooks({ binPath, homeDir, includeRuntimeGuard: false });
+  const claudeSettings3 = JSON.parse(readFileSync(join(homeDir, '.claude', 'settings.json'), 'utf8'));
+  assert.deepEqual(claudeSettings3.hooks.Stop, [{ hooks: [{ type: 'command', command: 'echo mine' }] }]);
 });
 
 test('replayGuardFixtures runs full anonymized audit suite with deterministic + Jev paths', async () => {
